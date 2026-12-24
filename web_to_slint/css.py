@@ -24,17 +24,25 @@ def parse_css(css_text: str) -> list[tuple[str, dict[str, str]]]:
     return rules
 
 
-def load_all_styles(soup: BeautifulSoup, base_dir: Path) -> list[tuple[str, dict[str, str]]]:
+def load_all_styles(
+    soup: BeautifulSoup,
+    base_dir: Path | None,
+    warnings: list[str] | None = None,
+) -> list[tuple[str, dict[str, str]]]:
     rules = []
     for tag in soup.find_all(["link", "style"]):
         if tag.name == "link" and "stylesheet" in (tag.get("rel") or []):
             href = tag.get("href")
-            if href and not href.startswith(("http://", "https://")):
+            if base_dir is not None and href and not href.startswith(("http://", "https://")):
                 css_path = (base_dir / href).resolve()
                 if css_path.exists():
                     rules.extend(parse_css(css_path.read_text(encoding="utf-8")))
                 else:
-                    print(f"Warning: CSS file not found: {css_path}")
+                    msg = f"CSS file not found: {css_path}"
+                    if warnings is not None:
+                        warnings.append(msg)
+                    else:
+                        print(f"Warning: {msg}")
         elif tag.name == "style" and tag.string:
             rules.extend(parse_css(tag.string))
     return rules

@@ -1,7 +1,47 @@
 import json
 from pathlib import Path
 
+from .ir import ConversionStrategy
+
 MAPPINGS_DIR = Path(__file__).parent / "mappings"
+
+_DIRECT_ROLES = frozenset({"text", "widget", "media", "void", "input"})
+_COMPOSITE_ROLES = frozenset(
+    {
+        "container",
+        "decorated",
+        "link",
+        "list",
+        "list_item",
+        "select",
+        "fieldset",
+        "table",
+        "table_group",
+        "table_row",
+        "table_cell",
+    }
+)
+
+
+def parse_attr_mapping(spec: str) -> tuple[str, str]:
+    """Split an attr_map spec like 'str:placeholder-text' into (kind, prop)."""
+    kind, prop = spec.split(":", 1)
+    return kind, prop
+
+
+def strategy_for_role(role: str | None) -> ConversionStrategy:
+    """Map an element role (or None for unknown tags) to its ConversionStrategy."""
+    if role is None:
+        return ConversionStrategy.UNKNOWN
+    if role == "ignore":
+        return ConversionStrategy.IGNORE
+    if role == "unsupported":
+        return ConversionStrategy.UNSUPPORTED
+    if role in _DIRECT_ROLES:
+        return ConversionStrategy.DIRECT
+    if role in _COMPOSITE_ROLES:
+        return ConversionStrategy.COMPOSITE
+    return ConversionStrategy.UNKNOWN
 
 
 class Registry:
