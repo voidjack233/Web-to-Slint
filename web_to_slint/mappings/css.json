@@ -1,0 +1,62 @@
+{
+  "width":         { "target": "paint", "slint": "width" },
+  "height":        { "target": "paint", "slint": "height" },
+  "min-width":     { "target": "paint", "slint": "min-width" },
+  "min-height":    { "target": "paint", "slint": "min-height" },
+  "max-width":     { "target": "paint", "slint": "max-width" },
+  "max-height":    { "target": "paint", "slint": "max-height" },
+  "background":    { "target": "paint", "slint": "background" },
+  "border-radius": { "target": "paint", "slint": "border-radius" },
+  "border-width":  { "target": "paint", "slint": "border-width" },
+  "border-color":  { "target": "paint", "slint": "border-color" },
+  "opacity":       { "target": "paint", "slint": "opacity" },
+  "z-index":       { "target": "paint", "slint": "z" },
+  "top":           { "target": "paint", "slint": "y" },
+  "left":          { "target": "paint", "slint": "x" },
+
+  "padding":        { "target": "layout", "slint": "padding" },
+  "padding-top":    { "target": "layout", "slint": "padding-top" },
+  "padding-bottom": { "target": "layout", "slint": "padding-bottom" },
+  "padding-left":   { "target": "layout", "slint": "padding-left" },
+  "padding-right":  { "target": "layout", "slint": "padding-right" },
+  "gap":            { "target": "layout", "slint": "spacing" },
+  "row-gap":        { "target": "layout", "slint": "spacing-vertical" },
+  "column-gap":     { "target": "layout", "slint": "spacing-horizontal" },
+  "justify-content": {
+    "target": "layout",
+    "slint": "alignment",
+    "values": {
+      "center": "center",
+      "flex-start": "start",
+      "start": "start",
+      "flex-end": "end",
+      "end": "end",
+      "space-between": "space-between",
+      "space-around": "space-around",
+      "stretch": "stretch"
+    }
+  },
+
+  "color":          { "target": "text", "slint": "color" },
+  "font-size":      { "target": "text", "slint": "font-size" },
+  "font-weight":    { "target": "text", "slint": "font-weight" },
+  "letter-spacing": { "target": "text", "slint": "letter-spacing" },
+  "text-align": {
+    "target": "text",
+    "slint": "horizontal-alignment",
+    "values": {
+      "left": "left",
+      "center": "center",
+      "right": "right"
+    }
+  },
+  "white-space": {
+    "target": "text",
+    "slint": "wrap",
+    "values": {
+      "nowrap": "no-wrap",
+      "normal": "word-wrap",
+      "pre-wrap": "word-wrap"
+    }
+  }
+}
