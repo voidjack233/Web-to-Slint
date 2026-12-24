@@ -29,6 +29,7 @@ class IRNode:
     styles: dict[str, str] = field(default_factory=dict)
     text: str = ""
     children: list[IRNode] = field(default_factory=list)
+    responsive_styles: list[tuple[str, dict[str, str]]] = field(default_factory=list)
 
 
 @dataclass

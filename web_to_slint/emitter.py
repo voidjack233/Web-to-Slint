@@ -36,14 +36,16 @@ def _emit_item(item: SlintNode | SlintComment, level: int) -> list[str]:
     if isinstance(item, SlintComment):
         return [f"{pad}// {item.text}"]
 
+    prefix = f"if {item.condition} : " if item.condition else ""
+
     if item.inline and not item.handlers and not item.children:
         if item.properties:
             props = " ".join(_format_property(p) for p in item.properties)
-            return [f"{pad}{item.element} {{ {props} }}"]
-        return [f"{pad}{item.element} {{}}"]
+            return [f"{pad}{prefix}{item.element} {{ {props} }}"]
+        return [f"{pad}{prefix}{item.element} {{}}"]
 
     inner_pad = INDENT * (level + 1)
-    lines = [f"{pad}{item.element} {{"]
+    lines = [f"{pad}{prefix}{item.element} {{"]
     for prop in item.properties:
         lines.append(f"{inner_pad}{_format_property(prop)}")
     for handler in item.handlers:

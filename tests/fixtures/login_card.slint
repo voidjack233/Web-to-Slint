@@ -1,0 +1,46 @@
+import { Button, LineEdit, Palette } from "std-widgets.slint";
+
+export component App inherits Window {
+    title: "Login";
+    width: 360px;
+    height: 300px;
+    background: #f3f4f6;
+    init => { Palette.color-scheme = ColorScheme.light; }
+
+    VerticalLayout {
+        alignment: center;
+        padding: 24px;
+        Rectangle {
+            background: #ffffff;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: #e5e7eb;
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                Text {
+                    text: "Welcome Back";
+                    font-size: 24px;
+                    font-weight: 700;
+                    color: #111827;
+                }
+                Text {
+                    text: "Sign in to your account";
+                    wrap: word-wrap;
+                    font-size: 14px;
+                    color: #6b7280;
+                }
+                LineEdit {
+                    placeholder-text: "Email";
+                }
+                LineEdit {
+                    input-type: password;
+                    placeholder-text: "Password";
+                }
+                Button {
+                    text: "Sign In";
+                }
+            }
+        }
+    }
+}

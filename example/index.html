@@ -1,16 +1,248 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
-  <title>Login</title>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PulseUI — Analytics Dashboard</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <div class="card">
-    <h2>Welcome Back</h2>
-    <p>Sign in to your account</p>
-    <input type="email" placeholder="Email" />
-    <input type="password" placeholder="Password" />
-    <button>Sign In</button>
-  </div>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">P</div>
+      <div class="brand-text">
+        <span class="brand-name">PulseUI</span>
+        <span class="brand-sub">Analytics Suite</span>
+      </div>
+    </div>
+
+    <div class="nav-group">
+      <span class="nav-label">Overview</span>
+      <nav class="nav">
+        <a class="nav-link active" href="#overview"><span class="nav-dot"></span>Dashboard</a>
+        <a class="nav-link" href="#revenue"><span class="nav-dot"></span>Revenue</a>
+        <a class="nav-link" href="#customers"><span class="nav-dot"></span>Customers</a>
+        <a class="nav-link" href="#activity"><span class="nav-dot"></span>Activity</a>
+      </nav>
+    </div>
+
+    <div class="nav-group">
+      <span class="nav-label">Workspace</span>
+      <nav class="nav">
+        <a class="nav-link" href="#reports"><span class="nav-dot"></span>Reports</a>
+        <a class="nav-link" href="#integrations"><span class="nav-dot"></span>Integrations</a>
+        <a class="nav-link" href="#settings"><span class="nav-dot"></span>Settings</a>
+      </nav>
+    </div>
+
+    <div class="sidebar-footer">
+      <div class="workspace-card">
+        <span class="status-dot status-success"></span>
+        <div class="workspace-info">
+          <span class="workspace-name">Production</span>
+          <span class="workspace-meta">us-east-1 • Healthy</span>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="toolbar">
+      <div class="toolbar-title">
+        <h1>Dashboard</h1>
+        <p class="subtitle">Real-time system &amp; revenue overview</p>
+      </div>
+      <div class="toolbar-actions">
+        <input class="search" type="search" placeholder="Search metrics..." />
+        <select class="range-select" aria-label="Date range">
+          <option>Last 30 days</option>
+          <option>Last 7 days</option>
+          <option>Quarter to date</option>
+        </select>
+        <button class="primary-btn" type="button">+ New Report</button>
+      </div>
+    </header>
+
+    <div class="content">
+      <section class="kpi-grid">
+        <div class="card kpi-card kpi-accent">
+          <span class="badge-live">Live</span>
+          <p class="kpi-label">Monthly Revenue</p>
+          <h2 class="kpi-value">$84,210</h2>
+          <div class="kpi-footer">
+            <span class="pill pill-accent">+12.4%</span>
+            <span class="kpi-compare">vs last month</span>
+          </div>
+        </div>
+
+        <div class="card kpi-card">
+          <p class="kpi-label">Active Users</p>
+          <h2 class="kpi-value">14,392</h2>
+          <div class="kpi-footer">
+            <span class="pill pill-success">+8.1%</span>
+            <span class="kpi-compare">vs last month</span>
+          </div>
+        </div>
+
+        <div class="card kpi-card">
+          <p class="kpi-label">Conversion Rate</p>
+          <h2 class="kpi-value">4.7%</h2>
+          <div class="kpi-footer">
+            <span class="pill pill-success">+0.6pp</span>
+            <span class="kpi-compare">vs last month</span>
+          </div>
+        </div>
+
+        <div class="card kpi-card">
+          <p class="kpi-label">Error Budget</p>
+          <h2 class="kpi-value">99.94%</h2>
+          <div class="kpi-footer">
+            <span class="pill pill-success">Healthy</span>
+            <span class="kpi-compare">SLA target 99.9%</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="details-grid">
+        <div class="card panel">
+          <div class="panel-header">
+            <div class="panel-heading">
+              <h3>Recent Activity</h3>
+              <p class="panel-sub">Latest workspace and platform events</p>
+            </div>
+            <a class="panel-link" href="#activity">View all</a>
+          </div>
+
+          <ul class="activity-list">
+            <li class="activity-row">
+              <span class="status-dot status-info"></span>
+              <div class="activity-body">
+                <span class="activity-title">Enterprise plan upgraded by Northwind Labs</span>
+                <span class="activity-meta">Billing • +$1,400/mo recurring</span>
+              </div>
+              <span class="activity-time">2m ago</span>
+            </li>
+            <li class="activity-row">
+              <span class="status-dot status-success"></span>
+              <div class="activity-body">
+                <span class="activity-title">Weekly digest dispatched to 3,420 subscribers</span>
+                <span class="activity-meta">Notifications • 99.2% delivered</span>
+              </div>
+              <span class="activity-time">18m ago</span>
+            </li>
+            <li class="activity-row">
+              <span class="status-dot status-success"></span>
+              <div class="activity-body">
+                <span class="activity-title">API gateway latency dropped to 42ms p95</span>
+                <span class="activity-meta">Infrastructure • Down from 58ms</span>
+              </div>
+              <span class="activity-time">1h ago</span>
+            </li>
+            <li class="activity-row">
+              <span class="status-dot status-warning"></span>
+              <div class="activity-body">
+                <span class="activity-title">New webhook endpoint registered for billing</span>
+                <span class="activity-meta">Webhooks • Awaiting first retry check</span>
+              </div>
+              <span class="activity-time">3h ago</span>
+            </li>
+          </ul>
+        </div>
+
+        <div class="card panel">
+          <div class="panel-header">
+            <div class="panel-heading">
+              <h3>Service Health</h3>
+              <p class="panel-sub">Rolling 24-hour uptime</p>
+            </div>
+            <span class="pill pill-success">Operational</span>
+          </div>
+
+          <div class="scroll-panel-body">
+            <div class="health-item">
+              <div class="health-meta">
+                <span class="health-name">API Gateway</span>
+                <span class="health-value">98%</span>
+              </div>
+              <progress class="health-bar" value="0.98" max="1"></progress>
+            </div>
+
+            <div class="health-item">
+              <div class="health-meta">
+                <span class="health-name">Auth Service</span>
+                <span class="health-value">95%</span>
+              </div>
+              <progress class="health-bar" value="0.95" max="1"></progress>
+            </div>
+
+            <div class="health-item">
+              <div class="health-meta">
+                <span class="health-name">Search Index</span>
+                <span class="health-value warn-text">87%</span>
+              </div>
+              <progress class="health-bar warn" value="0.87" max="1"></progress>
+            </div>
+
+            <div class="health-item">
+              <div class="health-meta">
+                <span class="health-name">Background Jobs</span>
+                <span class="health-value">92%</span>
+              </div>
+              <progress class="health-bar" value="0.92" max="1"></progress>
+            </div>
+
+            <div class="health-item">
+              <div class="health-meta">
+                <span class="health-name">Webhook Dispatcher</span>
+                <span class="health-value">99%</span>
+              </div>
+              <progress class="health-bar" value="0.99" max="1"></progress>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card panel">
+        <div class="panel-header">
+          <div class="panel-heading">
+            <h3>Recent Account Activity</h3>
+            <p class="panel-sub">Newest plan changes and renewals</p>
+          </div>
+          <span class="muted">Updated just now</span>
+        </div>
+
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Account</th>
+              <th>Plan</th>
+              <th>Status</th>
+              <th class="align-right">MRR</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="cell-strong">Northwind Labs</td>
+              <td>Enterprise</td>
+              <td><span class="pill pill-success">Active</span></td>
+              <td class="align-right cell-strong">$2,800</td>
+            </tr>
+            <tr>
+              <td class="cell-strong">Acme Cloud</td>
+              <td>Growth</td>
+              <td><span class="pill pill-success">Active</span></td>
+              <td class="align-right cell-strong">$940</td>
+            </tr>
+            <tr>
+              <td class="cell-strong">Kestrel Systems</td>
+              <td>Pro</td>
+              <td><span class="pill pill-warning">Pending</span></td>
+              <td class="align-right cell-strong">$420</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+    </div>
+  </main>
 </body>
 </html>

@@ -10,7 +10,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 
 from web_to_slint import CompileResult, compile_file, compile_html, translate
-from web_to_slint.converter import SlintConverter
+from web_to_slint.converter import RECTANGLE_ONLY_PROPS, SlintConverter, SlintNode
 from web_to_slint.emitter import emit_slint
 from web_to_slint.ir import ConversionStrategy, Diagnostic, IRDocument, IRNode
 from web_to_slint.parser import parse_html
@@ -18,22 +18,59 @@ from web_to_slint.registry import parse_attr_mapping, strategy_for_role
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE_HTML = REPO_ROOT / "example" / "index.html"
-APP_SLINT = REPO_ROOT / "app.slint"
+LOGIN_FIXTURE = REPO_ROOT / "tests" / "fixtures" / "login_card.slint"
 
 
 class TestLoginExampleAndCLI(unittest.TestCase):
-    def test_compile_file_matches_app_slint_byte_for_byte(self) -> None:
-        expected = APP_SLINT.read_bytes()
+    def test_compile_file_matches_login_fixture_byte_for_byte(self) -> None:
+        login_html = """<!DOCTYPE html>
+<html>
+<head>
+  <title>Login</title>
+  <style>
+    body {
+      width: 360px;
+      height: 300px;
+      background: #f3f4f6;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 24px;
+    }
+    .card {
+      background: #ffffff;
+      border-radius: 12px;
+      border: 1px solid #e5e7eb;
+      display: flex;
+      flex-direction: column;
+      padding: 24px;
+      gap: 12px;
+    }
+    h2 { font-size: 24px; font-weight: 700; color: #111827; }
+    p  { font-size: 14px; color: #6b7280; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Welcome Back</h2>
+    <p>Sign in to your account</p>
+    <input type="email" placeholder="Email" />
+    <input type="password" placeholder="Password" />
+    <button>Sign In</button>
+  </div>
+</body>
+</html>"""
+        expected = LOGIN_FIXTURE.read_bytes()
         buf = io.StringIO()
         with redirect_stdout(buf):
-            result = compile_file(EXAMPLE_HTML)
+            result = compile_html(login_html)
         self.assertIsInstance(result, CompileResult)
         self.assertEqual(buf.getvalue(), "")
         self.assertEqual(result.diagnostics, [])
         self.assertEqual(result.code.encode("utf-8"), expected)
 
     def test_cli_writes_identical_bytes_to_temp_file(self) -> None:
-        expected = APP_SLINT.read_bytes()
+        expected = compile_file(EXAMPLE_HTML).code.encode("utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             out_path = Path(tmp) / "out.slint"
             proc = subprocess.run(
@@ -489,6 +526,705 @@ class TestIRInspectionAndBoundaries(unittest.TestCase):
         self.assertNotIn("bs4", emit_mods)
         self.assertNotIn("css", emit_mods)
         self.assertNotIn("registry", emit_mods)
+
+
+class TestBoxModelAndUnits(unittest.TestCase):
+    def test_relative_units_calc_box_sizing_and_circle_radius(self) -> None:
+        html = """
+        <!DOCTYPE html>
+        <html style="font-size: 16px;">
+        <head>
+            <style>
+                .box {
+                    box-sizing: content-box;
+                    width: 100px;
+                    height: 50px;
+                    padding: 10px 20px;
+                    border: 2px solid #000;
+                    margin: 8px 12px 16px 4px;
+                }
+                .units {
+                    font-size: 1.5rem;
+                    padding-left: 2em;
+                    width: 50vw;
+                    height: 25vh;
+                    max-width: calc(100% - 32px);
+                    border-radius: 50%;
+                }
+                .centered {
+                    width: 200px;
+                    margin: 0 auto;
+                }
+                .pt {
+                    font-size: 12pt;
+                }
+            </style>
+        </head>
+        <body>
+            <div class="box"><p>Box</p></div>
+            <div class="units"><p>Units</p></div>
+            <div class="centered"><p>Center</p></div>
+            <p class="pt">PT</p>
+        </body>
+        </html>
+        """
+        result = compile_html(html)
+        box, units, centered, pt = result.ir.root.children
+        # content-box: 100 + 20 + 20 + 2 + 2 = 144px; 50 + 10 + 10 + 2 + 2 = 74px
+        self.assertEqual(box.styles["width"], "144px")
+        self.assertEqual(box.styles["height"], "74px")
+        self.assertEqual(units.styles["font-size"], "24px")
+        self.assertEqual(units.styles["padding-left"], "48px")
+        self.assertEqual(units.styles["width"], "root.width * 0.5")
+        self.assertEqual(units.styles["height"], "root.height * 0.25")
+        self.assertEqual(units.styles["max-width"], "parent.width - 32px")
+        self.assertEqual(units.styles["border-radius"], "min(self.width, self.height) / 2")
+        self.assertEqual(pt.styles["font-size"], "16px")
+
+        code = result.code
+        self.assertIn("padding-top: 8px;", code)
+        self.assertIn("padding-right: 12px;", code)
+        self.assertIn("padding-bottom: 16px;", code)
+        self.assertIn("padding-left: 4px;", code)
+        self.assertIn("HorizontalLayout {\n            alignment: center;", code)
+
+
+class TestFlexboxFeatures(unittest.TestCase):
+    def test_flex_grow_basis_order_reverse_align_and_auto_margin(self) -> None:
+        html = """
+        <style>
+            .row {
+                display: flex;
+                flex-direction: row;
+                align-items: center;
+                justify-content: space-evenly;
+                column-gap: 10px;
+            }
+            .a { order: 2; flex: 1 2 120px; }
+            .b { order: 1; margin-left: auto; }
+            .wrap {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 8px 16px;
+            }
+            .half { flex-basis: 50%; }
+            .rev { display: flex; flex-direction: column-reverse; }
+        </style>
+        <div class="row">
+            <div class="a"><span>Second</span></div>
+            <div class="b"><span>First</span></div>
+        </div>
+        <div class="wrap">
+            <div class="half"><span>1</span></div>
+            <div class="half"><span>2</span></div>
+            <div class="half"><span>3</span></div>
+        </div>
+        <div class="rev">
+            <span>Bottom</span>
+            <span>Top</span>
+        </div>
+        """
+        result = compile_html(html)
+        code = result.code
+        # space-evenly -> space-around + info diagnostic
+        self.assertIn("alignment: space-around;", code)
+        self.assertIn("spacing: 10px;", code)
+        self.assertIn("horizontal-stretch: 1;", code)
+        self.assertIn("preferred-width: 120px;", code)
+        self.assertIn("Rectangle { horizontal-stretch: 1; }", code)
+        # Order: "First" emitted before "Second"
+        self.assertLess(code.index('"First"'), code.index('"Second"'))
+        # Reverse: "Top" emitted before "Bottom"
+        self.assertLess(code.index('"Top"'), code.index('"Bottom"'))
+        # Wrap with 50% basis -> GridLayout with 2 columns
+        self.assertIn("GridLayout {", code)
+        msgs = [d.message for d in result.diagnostics]
+        self.assertTrue(any("space-evenly" in m for m in msgs))
+        self.assertTrue(any("flex-shrink" in m for m in msgs))
+        self.assertTrue(any("flex-wrap" in m for m in msgs))
+
+
+class TestCSSGridFeatures(unittest.TestCase):
+    def test_grid_templates_tracks_spanning_and_auto_fit(self) -> None:
+        html = """
+        <style>
+            .grid {
+                display: grid;
+                grid-template-columns: 200px 1fr 2fr;
+                grid-template-rows: 60px minmax(80px, 1fr);
+                gap: 8px;
+            }
+            .wide { grid-column: 1 / -1; }
+            .tall { grid-row: span 2; }
+            .auto {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+            }
+        </style>
+        <div class="grid">
+            <div class="wide"><span>Header</span></div>
+            <div class="tall"><span>Side</span></div>
+            <div><span>Main</span></div>
+            <div><span>Right</span></div>
+        </div>
+        <div class="auto">
+            <div><span>A</span></div>
+            <div><span>B</span></div>
+        </div>
+        """
+        result = compile_html(html)
+        code = result.code
+        self.assertIn("colspan: 3;", code)
+        self.assertIn("rowspan: 2;", code)
+        self.assertIn("width: 200px;", code)
+        self.assertIn("horizontal-stretch: 1;", code)
+        self.assertIn("horizontal-stretch: 2;", code)
+        self.assertIn("min-height: 80px;", code)
+        self.assertTrue(
+            any("auto-fit" in d.message for d in result.diagnostics)
+        )
+
+
+class TestInheritanceAndCustomProperties(unittest.TestCase):
+    def test_root_vars_fallback_inheritance_and_keywords(self) -> None:
+        html = """
+        <!DOCTYPE html>
+        <html>
+        <head>
+            <style>
+                :root {
+                    --primary: #2563eb;
+                    --nested: var(--primary);
+                }
+                body {
+                    color: #111827;
+                    font-family: "Inter", sans-serif;
+                }
+                .accent { color: var(--nested); }
+                .fallback { color: var(--missing, #16a34a); }
+                .broken { color: var(--no-such-var); }
+                .child-inherit { color: inherit; }
+                .child-initial { color: initial; }
+            </style>
+        </head>
+        <body>
+            <p class="accent">Primary</p>
+            <p class="fallback">Fallback</p>
+            <p class="broken">Broken</p>
+            <div style="color: #dc2626;">
+                <p class="child-inherit">Inherit</p>
+                <p class="child-initial">Initial</p>
+            </div>
+        </body>
+        </html>
+        """
+        result = compile_html(html)
+        accent, fallback, broken, box = result.ir.root.children
+        self.assertEqual(accent.styles["color"], "#2563eb")
+        self.assertEqual(accent.styles["font-family"], '"Inter", sans-serif')
+        self.assertEqual(fallback.styles["color"], "#16a34a")
+        self.assertEqual(box.children[0].styles["color"], "#dc2626")
+        self.assertNotIn("color", box.children[1].styles)
+        self.assertIn('font-family: "Inter";', result.code)
+        self.assertTrue(
+            any(
+                d.level == "warning" and "--no-such-var" in d.message
+                for d in result.diagnostics
+            )
+        )
+
+
+class TestMediaQueriesAndPositioning(unittest.TestCase):
+    def test_media_queries_display_toggle_flip_and_unsupported(self) -> None:
+        html = """
+        <style>
+            .sidebar { width: 200px; }
+            .bar { display: flex; flex-direction: row; }
+            .grid { display: grid; grid-template-columns: repeat(4, 1fr); }
+            @media (max-width: 768px) {
+                .sidebar { display: none; }
+                .bar { flex-direction: column; }
+                .grid { grid-template-columns: 1fr; }
+            }
+            @media (prefers-color-scheme: dark) {
+                .bar { background: #111827; }
+            }
+            @media print {
+                .bar { opacity: 0.5; }
+            }
+        </style>
+        <div class="sidebar"><span>Nav</span></div>
+        <div class="bar"><span>L</span><span>R</span></div>
+        <div class="grid"><div>1</div><div>2</div></div>
+        """
+        result = compile_html(html)
+        code = result.code
+        self.assertIn("if !(root.width <= 768px) :", code)
+        self.assertIn("root.width <= 768px ? 1 : 0", code)
+        self.assertIn("Palette.color-scheme == ColorScheme.dark ? #111827 : transparent", code)
+        self.assertTrue(
+            any("unsupported @media condition 'print'" in d.message for d in result.diagnostics)
+        )
+
+    def test_absolute_relative_fixed_and_sticky_positioning(self) -> None:
+        html = """
+        <style>
+            .host { width: 300px; height: 200px; }
+            .abs { position: absolute; top: 8px; right: 12px; }
+            .stretch { position: absolute; left: 10px; right: 10px; top: 20px; bottom: 20px; }
+            .rel { position: relative; left: 5px; top: 6px; }
+            .fix { position: fixed; bottom: 4px; right: 4px; }
+            .stk { position: sticky; top: 0; }
+        </style>
+        <div class="host">
+            <span class="abs">Badge</span>
+            <div class="stretch"><span>Fill</span></div>
+            <span class="rel">Offset</span>
+            <span class="fix">Toast</span>
+            <span class="stk">Header</span>
+        </div>
+        """
+        result = compile_html(html)
+        code = result.code
+        self.assertIn("x: parent.width - self.width - 12px;", code)
+        self.assertIn("y: 8px;", code)
+        self.assertIn("width: parent.width - 10px - 10px;", code)
+        self.assertIn("height: parent.height - 20px - 20px;", code)
+        self.assertIn("x: 5px;", code)
+        self.assertIn("y: 6px;", code)
+        msgs = [d.message for d in result.diagnostics]
+        self.assertTrue(any("position: fixed" in m for m in msgs))
+        self.assertTrue(any("position: sticky" in m for m in msgs))
+
+
+class TestTypographyBordersBackgroundsOverflow(unittest.TestCase):
+    def test_gradients_shadows_side_borders_text_props_and_mixed_overflow(self) -> None:
+        html = """
+        <style>
+            .grad {
+                background: linear-gradient(135deg, #2563eb, #4f46e5);
+                box-shadow: 0 2px 8px #00000022;
+                border-bottom: 1px solid #cbd5e1;
+                border-radius: 4px 8px 12px 16px;
+                overflow-x: hidden;
+                overflow-y: auto;
+            }
+            .rad { background: radial-gradient(circle, #fff, #000); }
+            .dashed { border: 2px dashed #94a3b8; }
+            .title {
+                text-transform: uppercase;
+                text-decoration: underline;
+                text-overflow: ellipsis;
+                font-style: italic;
+                line-height: 1.5;
+            }
+        </style>
+        <div class="grad">
+            <span class="title">Hello</span>
+        </div>
+        <div class="rad"><span>Rad</span></div>
+        <div class="dashed"><span>Dash</span></div>
+        """
+        result = compile_html(html)
+        code = result.code
+        self.assertIn("@linear-gradient(135deg, #2563eb 0%, #4f46e5 100%)", code)
+        self.assertIn("@radial-gradient(circle, #fff 0%, #000 100%)", code)
+        self.assertIn("drop-shadow-offset-y: 2px;", code)
+        self.assertIn("drop-shadow-blur: 8px;", code)
+        self.assertIn("border-top-left-radius: 4px;", code)
+        self.assertIn("border-bottom-right-radius: 12px;", code)
+        self.assertIn("content-width: self.visible-width;", code)
+        self.assertIn("y: parent.height - 1px;", code)
+        self.assertIn('text: "HELLO";', code)
+        self.assertIn("overflow: elide;", code)
+        self.assertIn("font-italic: true;", code)
+        msgs = [d.message for d in result.diagnostics]
+        self.assertTrue(any("overflow-x: hidden" in m for m in msgs))
+        self.assertTrue(any("border-style 'dashed'" in m for m in msgs))
+        self.assertTrue(any("line-height" in m for m in msgs))
+
+
+def _walk_slint_nodes(nodes: list) -> list[SlintNode]:
+    found: list[SlintNode] = []
+    for node in nodes:
+        if isinstance(node, SlintNode):
+            found.append(node)
+            found.extend(_walk_slint_nodes(node.children))
+    return found
+
+
+class TestRectangleOnlySurfaceProps(unittest.TestCase):
+    _FORBIDDEN_TARGETS = frozenset(
+        {
+            "Text",
+            "Image",
+            "LineEdit",
+            "Button",
+            "ComboBox",
+            "ProgressIndicator",
+            "CheckBox",
+            "Slider",
+            "SpinBox",
+            "TextEdit",
+            "TouchArea",
+        }
+    )
+
+    def _assert_no_rect_only_props_on_non_rect(self, nodes: list) -> None:
+        for node in _walk_slint_nodes(nodes):
+            if node.element in self._FORBIDDEN_TARGETS:
+                bad = [p.name for p in node.properties if p.name in RECTANGLE_ONLY_PROPS]
+                self.assertEqual(
+                    bad,
+                    [],
+                    f"{node.element} received Rectangle-only properties: {bad}",
+                )
+
+    def test_styled_span_pill_and_empty_status_dot(self) -> None:
+        html = """
+        <style>
+            .pill {
+                background: #ecfdf5;
+                color: #059669;
+                border-radius: 999px;
+                padding: 2px 8px;
+                font-size: 12px;
+            }
+            .status-dot {
+                width: 8px;
+                height: 8px;
+                border-radius: 999px;
+                background: #059669;
+            }
+            .badge {
+                position: absolute;
+                top: 10px;
+                right: 12px;
+                background: #2563eb;
+                color: #ffffff;
+                border-radius: 999px;
+            }
+        </style>
+        <div class="host">
+            <span class="pill">Active</span>
+            <span class="status-dot"></span>
+            <span class="badge">Live</span>
+        </div>
+        """
+        result = compile_html(html)
+        self._assert_no_rect_only_props_on_non_rect(result.slint_doc.children)
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+
+        # Styled pill: Rectangle -> HorizontalLayout(padding) -> Text
+        pill_rect = next(
+            n
+            for n in nodes
+            if n.element == "Rectangle"
+            and any(p.name == "background" and p.value == "#ecfdf5" for p in n.properties)
+        )
+        self.assertEqual(len(pill_rect.children), 1)
+        pill_pad = pill_rect.children[0]
+        self.assertEqual(pill_pad.element, "HorizontalLayout")
+        self.assertTrue(any(p.name == "padding-left" for p in pill_pad.properties))
+        pill_text = pill_pad.children[0]
+        self.assertEqual(pill_text.element, "Text")
+        self.assertTrue(any(p.name == "color" and p.value == "#059669" for p in pill_text.properties))
+
+        # Empty status dot: Rectangle only, no Text child
+        dot_rect = next(
+            n
+            for n in nodes
+            if n.element == "Rectangle"
+            and any(p.name == "width" and p.value == "8px" for p in n.properties)
+        )
+        self.assertEqual(dot_rect.children, [])
+
+        # Positioned badge: x/y and background live on outer Rectangle
+        badge_rect = next(
+            n
+            for n in nodes
+            if n.element == "Rectangle"
+            and any(p.name == "background" and p.value == "#2563eb" for p in n.properties)
+        )
+        self.assertTrue(any(p.name == "y" and p.value == "10px" for p in badge_rect.properties))
+        self.assertTrue(any(p.name == "x" and "parent.width - self.width - 12px" in str(p.value) for p in badge_rect.properties))
+        self.assertEqual(badge_rect.children[0].element, "Text")
+
+    def test_responsive_and_conditional_wrappers_preserve_bindings(self) -> None:
+        html = """
+        <style>
+            .tag { background: #ffffff; color: #111111; }
+            @media (max-width: 768px) {
+                .tag { display: none; background: #000000; }
+            }
+        </style>
+        <span class="tag">Info</span>
+        """
+        result = compile_html(html)
+        self._assert_no_rect_only_props_on_non_rect(result.slint_doc.children)
+        tag_rect = next(
+            n for n in _walk_slint_nodes(result.slint_doc.children) if n.element == "Rectangle"
+        )
+        self.assertEqual(tag_rect.condition, "!(root.width <= 768px)")
+        bg_prop = next(p for p in tag_rect.properties if p.name == "background")
+        self.assertEqual(bg_prop.value, "root.width <= 768px ? #000000 : #ffffff")
+
+    def test_styled_widgets_link_and_image(self) -> None:
+        html = """
+        <style>
+            .ctrl {
+                width: 180px;
+                height: 36px;
+                background: #f8fafc;
+                border: 1px solid #e2e8f0;
+                border-radius: 8px;
+                box-shadow: 0 1px 2px #00000022;
+            }
+            .nav-link {
+                background: #eff6ff;
+                border-radius: 8px;
+                padding: 8px 12px;
+                color: #2563eb;
+            }
+            .avatar {
+                width: 40px;
+                height: 40px;
+                border-radius: 999px;
+                background: #cbd5e1;
+            }
+        </style>
+        <input class="ctrl" type="search" placeholder="Search" />
+        <button class="ctrl">Save</button>
+        <select class="ctrl"><option>A</option><option>B</option></select>
+        <progress class="ctrl" value="0.5"></progress>
+        <a class="nav-link" href="#home">Home</a>
+        <img class="avatar" src="avatar.png" alt="Avatar" />
+        """
+        result = compile_html(html)
+        self._assert_no_rect_only_props_on_non_rect(result.slint_doc.children)
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+
+        for widget in ("LineEdit", "Button", "ComboBox", "ProgressIndicator"):
+            wnode = next(n for n in nodes if n.element == widget)
+            pnames = {p.name for p in wnode.properties}
+            self.assertIn("width", pnames)
+            self.assertIn("height", pnames)
+            self.assertEqual(pnames & RECTANGLE_ONLY_PROPS, set())
+            self.assertTrue(
+                any(
+                    d.level == "info"
+                    and f"omitted unsupported surface properties" in d.message
+                    and widget in d.message
+                    for d in result.diagnostics
+                ),
+                f"Expected info diagnostic for {widget}",
+            )
+
+        # Styled link wraps TouchArea in Rectangle and preserves callback handler
+        link_rect = next(
+            n
+            for n in nodes
+            if n.element == "Rectangle"
+            and any(p.name == "background" and p.value == "#eff6ff" for p in n.properties)
+        )
+        touch = link_rect.children[0]
+        self.assertEqual(touch.element, "TouchArea")
+        self.assertEqual(touch.handlers[0].name, "clicked")
+        self.assertEqual(touch.children[0].element, "HorizontalLayout")
+
+        # Styled image wraps Image in clipped Rectangle
+        img_rect = next(
+            n
+            for n in nodes
+            if n.element == "Rectangle"
+            and any(p.name == "background" and p.value == "#cbd5e1" for p in n.properties)
+        )
+        self.assertTrue(any(p.name == "clip" and p.value == "true" for p in img_rect.properties))
+        self.assertEqual(img_rect.children[0].element, "Image")
+
+
+class TestResponsiveDashboardExample(unittest.TestCase):
+    def test_dashboard_compiles_with_valid_structure(self) -> None:
+        import shutil
+
+        result = compile_file(EXAMPLE_HTML)
+        code = result.code
+
+        # Balanced braces sanity check.
+        self.assertEqual(code.count("{"), code.count("}"))
+        self.assertIn("import {", code)
+        self.assertIn("ScrollView", result.slint_doc.imports)
+        self.assertIn("ProgressIndicator", result.slint_doc.imports)
+        self.assertIn("LineEdit", result.slint_doc.imports)
+        self.assertIn("Button", result.slint_doc.imports)
+        self.assertIn("ComboBox", result.slint_doc.imports)
+        self.assertIn("if !(root.width <= 768px) :", code)
+        self.assertIn("root.width <= 768px ? 1 : 0", code)
+        self.assertIn("@linear-gradient(135deg, #2563eb 0%, #4338ca 100%)", code)
+        self.assertIn("callback open-link(string);", code)
+
+        # Structural AST check: no non-Rectangle element receives Rectangle-only props.
+        for node in _walk_slint_nodes(result.slint_doc.children):
+            if node.element in TestRectangleOnlySurfaceProps._FORBIDDEN_TARGETS:
+                bad = [p.name for p in node.properties if p.name in RECTANGLE_ONLY_PROPS]
+                self.assertEqual(bad, [], f"{node.element} received {bad}")
+
+        compiler = shutil.which("slint-compiler") or shutil.which("slint-viewer")
+        if compiler:
+            with tempfile.TemporaryDirectory() as tmp:
+                out_path = Path(tmp) / "dashboard.slint"
+                out_path.write_text(code, encoding="utf-8")
+                proc = subprocess.run(
+                    [compiler, "--check", str(out_path)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+
+class TestSizingAndBindingSemantics(unittest.TestCase):
+    def test_window_drops_self_referencing_responsive_and_auto_percent_dims(self) -> None:
+        html = """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <style>
+            body { width: 1280px; height: 800px; background: #ffffff; }
+            @media (max-width: 1024px) {
+                body { width: 100%; height: auto; background: #0f172a; }
+            }
+        </style>
+        </head>
+        <body><p>Hi</p></body>
+        </html>
+        """
+        result = compile_html(html)
+        wprops = {p.name: str(p.value) for p in result.slint_doc.properties}
+        self.assertEqual(wprops["width"], "1280px")
+        self.assertEqual(wprops["height"], "800px")
+        self.assertNotIn("root.width", wprops["width"])
+        self.assertNotIn("auto", wprops["height"])
+        self.assertEqual(
+            wprops["background"], "root.width <= 1024px ? #0f172a : #ffffff"
+        )
+        self.assertTrue(
+            any("window dimensions" in d.message for d in result.diagnostics)
+        )
+
+    def test_no_literal_auto_and_compatible_ternary_types(self) -> None:
+        html = """
+        <style>
+            .panel { width: 240px; height: auto; top: auto; }
+            .responsive-full { padding: 8px; }
+            @media (max-width: 768px) {
+                .panel { width: 100%; height: 200px; }
+                .responsive-full { width: 100%; }
+            }
+        </style>
+        <div class="panel"><span>Panel</span></div>
+        <div class="responsive-full"><span>Full</span></div>
+        """
+        result = compile_html(html)
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+        for node in nodes:
+            for p in node.properties:
+                if isinstance(p.value, str):
+                    self.assertNotEqual(p.value.strip(), "auto")
+                    if "?" in p.value:
+                        self.assertNotIn("%", p.value)
+        self.assertTrue(
+            any(
+                p.name == "width" and p.value == "root.width <= 768px ? parent.width : 240px"
+                for n in nodes
+                for p in n.properties
+            )
+        )
+        self.assertTrue(
+            any(
+                p.name == "horizontal-stretch" and p.value == "root.width <= 768px ? 1 : 0"
+                for n in nodes
+                for p in n.properties
+            )
+        )
+
+    def test_conflicting_dimensions_and_circular_layout_children(self) -> None:
+        html = """
+        <style>
+            .search { width: 240px; min-width: 180px; height: 36px; max-height: 48px; }
+            .bar { width: 100%; height: 8px; }
+            .row { display: flex; flex-direction: row; }
+        </style>
+        <div class="row">
+            <input class="search" type="search" />
+            <progress class="bar" value="0.5"></progress>
+        </div>
+        """
+        result = compile_html(html)
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+        line_edit = next(n for n in nodes if n.element == "LineEdit")
+        le_props = {p.name for p in line_edit.properties}
+        self.assertNotIn("width", le_props)
+        self.assertIn("preferred-width", le_props)
+        self.assertIn("min-width", le_props)
+        self.assertNotIn("height", le_props)
+        self.assertIn("preferred-height", le_props)
+        self.assertIn("max-height", le_props)
+
+        prog = next(n for n in nodes if n.element == "ProgressIndicator")
+        p_props = {p.name: p.value for p in prog.properties}
+        self.assertNotIn("width", p_props)
+        self.assertEqual(p_props.get("horizontal-stretch"), "1")
+
+    def test_content_width_and_redundant_wrap_removed(self) -> None:
+        html = """
+        <style>
+            .scroll { overflow-x: hidden; overflow-y: auto; max-height: 200px; }
+            .nowrap-span { white-space: nowrap; }
+            .nowrap-p { white-space: nowrap; }
+        </style>
+        <div class="scroll">
+            <span class="nowrap-span">2m ago</span>
+            <p class="nowrap-p">Single line</p>
+        </div>
+        """
+        result = compile_html(html)
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+        scroll = next(n for n in nodes if n.element == "ScrollView")
+        scroll_names = {p.name for p in scroll.properties}
+        self.assertIn("content-width", scroll_names)
+        self.assertNotIn("viewport-width", scroll_names)
+        for text_node in (n for n in nodes if n.element == "Text"):
+            self.assertFalse(any(p.name == "wrap" for p in text_node.properties))
+
+    def test_example_index_has_no_sizing_or_binding_defects(self) -> None:
+        result = compile_file(EXAMPLE_HTML)
+        # Window properties must never self-reference root.width/height or use auto/%
+        for p in result.slint_doc.properties:
+            if p.name in ("width", "height"):
+                val = str(p.value)
+                self.assertNotIn("root.width", val)
+                self.assertNotIn("root.height", val)
+                self.assertNotEqual(val, "auto")
+                self.assertFalse(val.endswith("%"))
+
+        all_nodes = _walk_slint_nodes(result.slint_doc.children)
+        for node in all_nodes:
+            pnames = {p.name for p in node.properties}
+            self.assertNotIn("viewport-width", pnames)
+            self.assertNotIn("viewport-height", pnames)
+            self.assertFalse("width" in pnames and ("min-width" in pnames or "max-width" in pnames))
+            self.assertFalse("height" in pnames and ("min-height" in pnames or "max-height" in pnames))
+            for p in node.properties:
+                if isinstance(p.value, str):
+                    self.assertNotEqual(p.value.strip(), "auto")
+                    if "?" in p.value:
+                        self.assertNotIn("%", p.value)
+            if node.element in ("VerticalLayout", "HorizontalLayout", "GridLayout"):
+                for child in node.children:
+                    if isinstance(child, SlintNode):
+                        for cp in child.properties:
+                            if cp.name in ("width", "height") and isinstance(cp.value, str):
+                                self.assertNotIn(cp.value, ("100%", "parent.width", "parent.height"))
 
 
 if __name__ == "__main__":

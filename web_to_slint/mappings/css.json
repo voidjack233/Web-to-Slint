@@ -1,18 +1,38 @@
 {
-  "width":         { "target": "paint", "slint": "width" },
-  "height":        { "target": "paint", "slint": "height" },
-  "min-width":     { "target": "paint", "slint": "min-width" },
-  "min-height":    { "target": "paint", "slint": "min-height" },
-  "max-width":     { "target": "paint", "slint": "max-width" },
-  "max-height":    { "target": "paint", "slint": "max-height" },
-  "background":    { "target": "paint", "slint": "background" },
-  "border-radius": { "target": "paint", "slint": "border-radius" },
-  "border-width":  { "target": "paint", "slint": "border-width" },
-  "border-color":  { "target": "paint", "slint": "border-color" },
-  "opacity":       { "target": "paint", "slint": "opacity" },
-  "z-index":       { "target": "paint", "slint": "z" },
-  "top":           { "target": "paint", "slint": "y" },
-  "left":          { "target": "paint", "slint": "x" },
+  "width":                    { "target": "paint", "slint": "width" },
+  "height":                   { "target": "paint", "slint": "height" },
+  "min-width":                { "target": "paint", "slint": "min-width" },
+  "min-height":               { "target": "paint", "slint": "min-height" },
+  "max-width":                { "target": "paint", "slint": "max-width" },
+  "max-height":               { "target": "paint", "slint": "max-height" },
+  "preferred-width":          { "target": "paint", "slint": "preferred-width" },
+  "preferred-height":         { "target": "paint", "slint": "preferred-height" },
+  "horizontal-stretch":       { "target": "paint", "slint": "horizontal-stretch" },
+  "vertical-stretch":         { "target": "paint", "slint": "vertical-stretch" },
+  "background":               { "target": "paint", "slint": "background" },
+  "border-radius":            { "target": "paint", "slint": "border-radius" },
+  "border-top-left-radius":   { "target": "paint", "slint": "border-top-left-radius" },
+  "border-top-right-radius":  { "target": "paint", "slint": "border-top-right-radius" },
+  "border-bottom-right-radius": { "target": "paint", "slint": "border-bottom-right-radius" },
+  "border-bottom-left-radius":  { "target": "paint", "slint": "border-bottom-left-radius" },
+  "border-width":             { "target": "paint", "slint": "border-width" },
+  "border-color":             { "target": "paint", "slint": "border-color" },
+  "drop-shadow-offset-x":     { "target": "paint", "slint": "drop-shadow-offset-x" },
+  "drop-shadow-offset-y":     { "target": "paint", "slint": "drop-shadow-offset-y" },
+  "drop-shadow-blur":         { "target": "paint", "slint": "drop-shadow-blur" },
+  "drop-shadow-color":        { "target": "paint", "slint": "drop-shadow-color" },
+  "opacity":                  { "target": "paint", "slint": "opacity" },
+  "z-index":                  { "target": "paint", "slint": "z" },
+  "top":                      { "target": "paint", "slint": "y" },
+  "left":                     { "target": "paint", "slint": "x" },
+  "visibility": {
+    "target": "paint",
+    "slint": "visible",
+    "values": {
+      "hidden": "false",
+      "visible": "true"
+    }
+  },
 
   "padding":        { "target": "layout", "slint": "padding" },
   "padding-top":    { "target": "layout", "slint": "padding-top" },
@@ -40,6 +60,15 @@
   "color":          { "target": "text", "slint": "color" },
   "font-size":      { "target": "text", "slint": "font-size" },
   "font-weight":    { "target": "text", "slint": "font-weight" },
+  "font-style": {
+    "target": "text",
+    "slint": "font-italic",
+    "values": {
+      "italic": "true",
+      "oblique": "true",
+      "normal": "false"
+    }
+  },
   "letter-spacing": { "target": "text", "slint": "letter-spacing" },
   "text-align": {
     "target": "text",
@@ -50,13 +79,33 @@
       "right": "right"
     }
   },
+  "vertical-align": {
+    "target": "text",
+    "slint": "vertical-alignment",
+    "values": {
+      "top": "top",
+      "middle": "center",
+      "center": "center",
+      "bottom": "bottom"
+    }
+  },
+  "text-overflow": {
+    "target": "text",
+    "slint": "overflow",
+    "values": {
+      "ellipsis": "elide",
+      "clip": "clip"
+    }
+  },
   "white-space": {
     "target": "text",
     "slint": "wrap",
     "values": {
       "nowrap": "no-wrap",
       "normal": "word-wrap",
-      "pre-wrap": "word-wrap"
+      "pre": "no-wrap",
+      "pre-wrap": "word-wrap",
+      "pre-line": "word-wrap"
     }
   }
 }
