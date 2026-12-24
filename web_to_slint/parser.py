@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from .css import (
     INHERITED_PROPERTIES,
@@ -10,6 +10,7 @@ from .css import (
     apply_box_sizing,
     compute_media_styles,
     compute_raw_styles,
+    compute_state_styles,
     expand_shorthands,
     extract_root_vars,
     load_all_styles_with_media,
@@ -19,6 +20,19 @@ from .css import (
 )
 from .ir import ConversionStrategy, Diagnostic, IRDocument, IRNode
 from .registry import Registry, strategy_for_role
+
+_SHORTHAND_LONGHANDS: dict[str, tuple[str, ...]] = {
+    "padding": ("padding-top", "padding-right", "padding-bottom", "padding-left"),
+    "border-radius": (
+        "border-top-left-radius",
+        "border-top-right-radius",
+        "border-bottom-right-radius",
+        "border-bottom-left-radius",
+    ),
+    "gap": ("row-gap", "column-gap"),
+}
+
+_MIXED_CONTENT_ROLES = frozenset({"container", "link", "list_item", "table_cell"})
 
 
 def _normalize_attributes(tag: Tag) -> dict[str, str]:
@@ -61,14 +75,19 @@ def _resolve_node_styles(
             else:
                 merged_inherited[prop] = val
 
-    # Apply defaults first, then inherited values for inherited props not overridden
-    # directly by the element, then element's own authored styles.
-    # For defaults, own declarations win; for inherited props, authored ancestor values
-    # beat nothing and yield to element's own authored values.
+    # Apply defaults first, then element's own authored styles, then inherited values.
     expanded_own = expand_shorthands(resolved_own)
     expanded_defaults = expand_shorthands(defaults)
 
     combined: dict[str, str] = dict(expanded_defaults)
+    # Any authored shorthand (1-value or multi-value, e.g. padding: 0 or padding: 12px 0)
+    # overrides both the default shorthand and all default longhands.
+    for shorthand, longhands in _SHORTHAND_LONGHANDS.items():
+        if shorthand in resolved_own:
+            combined.pop(shorthand, None)
+            for lh in longhands:
+                combined.pop(lh, None)
+
     for prop, val in expanded_own.items():
         low = val.strip().lower()
         if low == "inherit":
@@ -88,6 +107,20 @@ def _resolve_node_styles(
     for prop, val in inherited_styles.items():
         if prop in INHERITED_PROPERTIES and prop not in expanded_own and prop not in expanded_defaults:
             combined[prop] = val
+
+    # Drop synthetic default gap on unstyled lists (list-style: none) and collapsed tables
+    # when the author did not explicitly declare gap/row-gap/column-gap.
+    if (
+        "gap" not in expanded_own
+        and "row-gap" not in expanded_own
+        and "column-gap" not in expanded_own
+    ):
+        list_style = (combined.get("list-style-type") or combined.get("list-style") or "").strip().lower()
+        if (
+            (tag_name in ("ul", "ol") and ("none" in list_style.split() or list_style == "none"))
+            or (tag_name == "table" and combined.get("border-collapse", "").strip().lower() == "collapse")
+        ):
+            combined.pop("gap", None)
 
     # Compute current font size in px for em units.
     current_fs = parent_font_size
@@ -148,6 +181,33 @@ def _resolve_media_styles(
     return resolved_list
 
 
+def _resolve_state_styles(
+    raw_states: dict[str, dict[str, str]],
+    base_vars: dict[str, str],
+    root_font_size: float,
+    current_font_size: float,
+    parent_font_size: float,
+    diagnostics: list[Diagnostic],
+    tag_name: str,
+) -> dict[str, dict[str, str]]:
+    resolved_states: dict[str, dict[str, str]] = {}
+    for state_key, decls in raw_states.items():
+        var_warnings: list[str] = []
+        resolved = resolve_var_references(decls, base_vars, warnings=var_warnings)
+        for msg in var_warnings:
+            diagnostics.append(Diagnostic(level="warning", message=msg, tag=tag_name))
+        expanded = expand_shorthands(resolved)
+        normalized = normalize_length_values(
+            expanded,
+            root_font_size=root_font_size,
+            current_font_size=current_font_size,
+            parent_font_size=parent_font_size,
+        )
+        if normalized:
+            resolved_states[state_key] = normalized
+    return resolved_states
+
+
 def _build_node(
     tag: Tag,
     rules: list[tuple[str, dict[str, str]]],
@@ -192,25 +252,67 @@ def _build_node(
         tag_name=tag.name,
     )
 
+    raw_states = compute_state_styles(tag, rules)
+    state_styles = _resolve_state_styles(
+        raw_states=raw_states,
+        base_vars=node_vars,
+        root_font_size=root_font_size,
+        current_font_size=current_fs,
+        parent_font_size=parent_font_size,
+        diagnostics=diagnostics,
+        tag_name=tag.name,
+    )
+
     preserve_ws = bool(spec and spec.get("preserve_whitespace", False))
     raw_text = tag.get_text()
     text = raw_text if preserve_ws else " ".join(raw_text.split())
 
-    children = [
-        _build_node(
-            child,
-            rules,
-            media_rules,
-            registry,
-            next_inherited,
-            node_vars,
-            root_font_size,
-            current_fs,
-            diagnostics,
-        )
-        for child in tag.children
-        if isinstance(child, Tag)
-    ]
+    has_tag_children = any(isinstance(c, Tag) for c in tag.children)
+    emit_text_children = role == "container" or (
+        has_tag_children and (role in _MIXED_CONTENT_ROLES or role == "text")
+    )
+
+    children: list[IRNode] = []
+    for child in tag.children:
+        if isinstance(child, Tag):
+            children.append(
+                _build_node(
+                    child,
+                    rules,
+                    media_rules,
+                    registry,
+                    next_inherited,
+                    node_vars,
+                    root_font_size,
+                    current_fs,
+                    diagnostics,
+                )
+            )
+        elif (
+            emit_text_children
+            and isinstance(child, NavigableString)
+            and not isinstance(child, Comment)
+        ):
+            raw_chunk = str(child)
+            chunk = raw_chunk if preserve_ws else " ".join(raw_chunk.split())
+            if chunk:
+                # Inherit text styling from the enclosing element for direct text nodes.
+                text_node_styles = {
+                    k: v
+                    for k, v in styles.items()
+                    if k in INHERITED_PROPERTIES or k == "text-transform"
+                }
+                children.append(
+                    IRNode(
+                        tag="#text",
+                        role="text_node",
+                        strategy=ConversionStrategy.DIRECT,
+                        attributes={},
+                        styles=text_node_styles,
+                        text=chunk,
+                        children=[],
+                    )
+                )
 
     return IRNode(
         tag=tag.name,
@@ -221,6 +323,7 @@ def _build_node(
         text=text,
         children=children,
         responsive_styles=responsive_styles,
+        state_styles=state_styles,
     )
 
 

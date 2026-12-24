@@ -17,6 +17,8 @@ INHERITED_PROPERTIES: frozenset[str] = frozenset(
         "text-align",
         "white-space",
         "visibility",
+        "list-style",
+        "list-style-type",
     }
 )
 
@@ -850,73 +852,222 @@ def media_condition_to_slint(condition: str, root_font_size: float = 16.0) -> st
     return " && ".join(exprs)
 
 
-def _match_compound(tag: Tag, part: str) -> int:
-    """Match a single compound selector like 'div.card#main' and return specificity."""
+_STATE_PSEUDO_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("::-webkit-progress-value", "progress-value"),
+    ("::-webkit-progress-bar", "progress-bar"),
+    ("::-moz-progress-bar", "progress-value"),
+    (":hover", "hover"),
+    (":focus", "focus"),
+)
+
+
+def _match_nth(expr: str, index_1based: int) -> bool:
+    s = expr.strip().lower().replace(" ", "")
+    if s == "odd":
+        return index_1based % 2 == 1
+    if s == "even":
+        return index_1based % 2 == 0
+    if re.match(r"^[+-]?\d+$", s):
+        return index_1based == int(s)
+    m = re.match(r"^([+-]?\d*)n([+-]\d+)?$", s)
+    if not m:
+        return False
+    a_raw = m.group(1)
+    if a_raw in ("", "+"):
+        a = 1
+    elif a_raw == "-":
+        a = -1
+    else:
+        a = int(a_raw)
+    b = int(m.group(2)) if m.group(2) else 0
+    if a == 0:
+        return index_1based == b
+    diff = index_1based - b
+    return diff % a == 0 and (diff // a) >= 0
+
+
+def _match_structural_pseudo(tag: Tag, pseudo: str) -> bool:
+    parent = tag.parent
+    if not isinstance(parent, Tag):
+        return False
+    siblings = [c for c in parent.children if isinstance(c, Tag)]
+    if tag not in siblings:
+        return False
+    idx = siblings.index(tag)
+
+    low = pseudo.strip().lower()
+    if low == "first-child":
+        return idx == 0
+    if low == "last-child":
+        return idx == len(siblings) - 1
+    if low == "only-child":
+        return len(siblings) == 1
+    if low == "first-of-type":
+        same = [c for c in siblings if c.name == tag.name]
+        return bool(same) and same[0] is tag
+    if low == "last-of-type":
+        same = [c for c in siblings if c.name == tag.name]
+        return bool(same) and same[-1] is tag
+    if low == "empty":
+        return not any(
+            isinstance(c, Tag) or (isinstance(c, str) and c.strip())
+            for c in tag.children
+        )
+    if low.startswith("nth-child(") and low.endswith(")"):
+        return _match_nth(low[10:-1], idx + 1)
+    return False
+
+
+def _match_compound(tag: Tag, part: str) -> tuple[int, int, int] | None:
+    """Match a compound selector like 'div.card#main:last-child' -> (ids, classes, tags) or None."""
     if not isinstance(tag, Tag) or not tag.name:
-        return 0
+        return None
 
     if part == ":root":
-        return 10 if tag.name == "html" else 0
+        return (0, 1, 0) if tag.name == "html" else None
 
-    tokens = re.findall(r"([#.]?[a-zA-Z0-9_-]+|\*)", part)
-    if not tokens:
-        return 0
+    if "::" in part:
+        return None
 
-    score = 0
-    for tok in tokens:
-        if tok == "*":
-            continue
-        elif tok.startswith("#"):
-            if tag.get("id") != tok[1:]:
-                return 0
-            score += 100
-        elif tok.startswith("."):
-            if tok[1:] not in (tag.get("class") or []):
-                return 0
-            score += 10
+    # Split off any :pseudo-class segments (supporting parens like :nth-child(2n+1)).
+    base_chars: list[str] = []
+    pseudos: list[str] = []
+    i = 0
+    n = len(part)
+    while i < n:
+        if part[i] == ":":
+            j = i + 1
+            depth = 0
+            while j < n:
+                if part[j] == "(":
+                    depth += 1
+                elif part[j] == ")":
+                    depth = max(0, depth - 1)
+                elif part[j] == ":" and depth == 0:
+                    break
+                j += 1
+            pseudos.append(part[i + 1 : j])
+            i = j
         else:
-            if tag.name != tok:
-                return 0
-            score += 1
-    return score
+            base_chars.append(part[i])
+            i += 1
+
+    base = "".join(base_chars)
+    ids = 0
+    classes = 0
+    tags = 0
+
+    if base:
+        tokens = re.findall(r"([#.]?[a-zA-Z0-9_-]+|\*)", base)
+        if not tokens or "".join(tokens) != base:
+            return None
+        for tok in tokens:
+            if tok == "*":
+                continue
+            elif tok.startswith("#"):
+                if tag.get("id") != tok[1:]:
+                    return None
+                ids += 1
+            elif tok.startswith("."):
+                if tok[1:] not in (tag.get("class") or []):
+                    return None
+                classes += 1
+            else:
+                if tag.name != tok:
+                    return None
+                tags += 1
+    elif not pseudos:
+        return None
+
+    for pseudo in pseudos:
+        if not _match_structural_pseudo(tag, pseudo):
+            return None
+        classes += 1
+
+    return (ids, classes, tags)
 
 
-def _specificity(tag: Tag, selector: str) -> int:
-    """Support simple, compound ('div.card'), and descendant ('.card h2') selectors."""
-    # Support :root while ignoring other pseudo-classes/elements.
-    if ":" in selector and selector.strip() != ":root":
-        return 0
+def _tokenize_selector_chain(selector: str) -> list[tuple[str, str]]:
+    """Parse selector into [(combinator, compound), ...] where combinator is '' | ' ' | '>'."""
+    s = selector.strip()
+    if not s:
+        return []
+    # Normalize spaces around '>' outside parens.
+    tokens: list[tuple[str, str]] = []
+    comb = ""
+    cur: list[str] = []
+    depth = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "(":
+            depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif depth == 0 and ch == ">":
+            if cur:
+                tokens.append((comb, "".join(cur)))
+                cur = []
+            comb = ">"
+        elif depth == 0 and ch.isspace():
+            if cur:
+                tokens.append((comb, "".join(cur)))
+                cur = []
+                comb = " "
+        else:
+            cur.append(ch)
+        i += 1
+    if cur:
+        tokens.append((comb, "".join(cur)))
+    return tokens
 
-    parts = selector.replace(">", " ").split()
-    if not parts:
-        return 0
 
-    total = _match_compound(tag, parts[-1])
-    if total == 0:
-        return 0
+def _specificity(tag: Tag, selector: str) -> tuple[int, int, int] | None:
+    """Match simple, compound, descendant, child ('>'), and structural pseudo selectors."""
+    chain = _tokenize_selector_chain(selector)
+    if not chain:
+        return None
 
+    last_spec = _match_compound(tag, chain[-1][1])
+    if last_spec is None:
+        return None
+
+    tot_id, tot_cls, tot_tag = last_spec
     current = tag.parent
-    for part in reversed(parts[:-1]):
-        matched_score = 0
-        while isinstance(current, Tag):
-            s = _match_compound(current, part)
-            if s > 0:
-                matched_score = s
-                current = current.parent
-                break
-            current = current.parent
-        if matched_score == 0:
-            return 0
-        total += matched_score
+    next_comb = chain[-1][0]
 
-    return total
+    for comb, part in reversed(chain[:-1]):
+        matched_spec: tuple[int, int, int] | None = None
+        if next_comb == ">":
+            if isinstance(current, Tag):
+                matched_spec = _match_compound(current, part)
+                current = current.parent
+        else:
+            while isinstance(current, Tag):
+                s = _match_compound(current, part)
+                if s is not None:
+                    matched_spec = s
+                    current = current.parent
+                    break
+                current = current.parent
+        if matched_spec is None:
+            return None
+        tot_id += matched_spec[0]
+        tot_cls += matched_spec[1]
+        tot_tag += matched_spec[2]
+        next_comb = comb
+
+    return (tot_id, tot_cls, tot_tag)
 
 
 def compute_styles(tag: Tag, rules: list[tuple[str, dict[str, str]]]) -> dict[str, str]:
-    matched = []
+    matched: list[tuple[tuple[int, int, int], int, dict[str, str]]] = []
     for index, (selector, decls) in enumerate(rules):
         spec = _specificity(tag, selector)
-        if spec > 0:
+        if spec is not None:
             matched.append((spec, index, decls))
 
     matched.sort(key=lambda x: (x[0], x[1]))
@@ -933,10 +1084,10 @@ def compute_styles(tag: Tag, rules: list[tuple[str, dict[str, str]]]) -> dict[st
 
 def compute_raw_styles(tag: Tag, rules: list[tuple[str, dict[str, str]]]) -> dict[str, str]:
     """Compute matched CSS declarations (including custom properties) before expansion."""
-    matched = []
+    matched: list[tuple[tuple[int, int, int], int, dict[str, str]]] = []
     for index, (selector, decls) in enumerate(rules):
         spec = _specificity(tag, selector)
-        if spec > 0:
+        if spec is not None:
             matched.append((spec, index, decls))
 
     matched.sort(key=lambda x: (x[0], x[1]))
@@ -951,6 +1102,63 @@ def compute_raw_styles(tag: Tag, rules: list[tuple[str, dict[str, str]]]) -> dic
     return final_styles
 
 
+def compute_state_styles(
+    tag: Tag, rules: list[tuple[str, dict[str, str]]]
+) -> dict[str, dict[str, str]]:
+    """Compute matched raw declarations for interactive (:hover/:focus) and progress pseudo-elements."""
+    # Compute base cascade rank per expanded property so :hover/:focus cannot
+    # override higher-specificity or later equal-specificity base rules (e.g. .nav-link.active).
+    base_rank: dict[str, tuple[tuple[int, int, int], int]] = {}
+    for index, (selector, decls) in enumerate(rules):
+        spec = _specificity(tag, selector)
+        if spec is None:
+            continue
+        rank = (spec, index)
+        for prop in expand_shorthands(decls):
+            prev = base_rank.get(prop)
+            if prev is None or rank >= prev:
+                base_rank[prop] = rank
+    if tag.get("style"):
+        inline_rank = ((1000, 0, 0), len(rules))
+        for prop in expand_shorthands(parse_declarations(tag["style"])):
+            base_rank[prop] = inline_rank
+
+    grouped: dict[str, list[tuple[tuple[int, int, int], int, dict[str, str]]]] = {}
+    for index, (selector, decls) in enumerate(rules):
+        stripped = selector.strip()
+        for suffix, state_key in _STATE_PSEUDO_SUFFIXES:
+            if stripped.endswith(suffix):
+                base_sel = stripped[: -len(suffix)].strip()
+                if not base_sel:
+                    break
+                spec = _specificity(tag, base_sel)
+                if spec is not None:
+                    eff_spec = (
+                        (spec[0], spec[1] + 1, spec[2])
+                        if state_key in ("hover", "focus")
+                        else spec
+                    )
+                    grouped.setdefault(state_key, []).append((eff_spec, index, decls))
+                break
+
+    result: dict[str, dict[str, str]] = {}
+    for state_key, matches in grouped.items():
+        matches.sort(key=lambda x: (x[0], x[1]))
+        decls_out: dict[str, str] = {}
+        for eff_spec, index, d in matches:
+            rank = (eff_spec, index)
+            if state_key in ("hover", "focus"):
+                for prop, val in expand_shorthands(d).items():
+                    prev = base_rank.get(prop)
+                    if prev is None or rank >= prev:
+                        decls_out[prop] = val
+            else:
+                decls_out.update(d)
+        if decls_out:
+            result[state_key] = decls_out
+    return result
+
+
 def compute_media_styles(
     tag: Tag, media_rules: list[MediaRule]
 ) -> list[tuple[str, dict[str, str]]]:
@@ -958,10 +1166,10 @@ def compute_media_styles(
     if not media_rules:
         return []
     cond_order: list[str] = []
-    grouped: dict[str, list[tuple[int, int, dict[str, str]]]] = {}
+    grouped: dict[str, list[tuple[tuple[int, int, int], int, dict[str, str]]]] = {}
     for index, mrule in enumerate(media_rules):
         spec = _specificity(tag, mrule.selector)
-        if spec > 0:
+        if spec is not None:
             if mrule.condition not in grouped:
                 cond_order.append(mrule.condition)
                 grouped[mrule.condition] = []

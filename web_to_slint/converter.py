@@ -125,6 +125,240 @@ _VERTICAL_LENGTH_PROPS = frozenset(
 
 _STRETCH_PROPS = frozenset({"horizontal-stretch", "vertical-stretch"})
 
+_WIDGET_STYLE_TRIGGER_PROPS = frozenset(
+    {
+        "background",
+        "border-width",
+        "border-color",
+        "border-radius",
+        "border-top-left-radius",
+        "border-top-right-radius",
+        "border-bottom-right-radius",
+        "border-bottom-left-radius",
+        "drop-shadow-offset-x",
+        "drop-shadow-offset-y",
+        "drop-shadow-blur",
+        "drop-shadow-color",
+        "padding",
+        "padding-top",
+        "padding-right",
+        "padding-bottom",
+        "padding-left",
+        "accent-color",
+    }
+)
+
+_NON_STRETCH_VERTICAL_LEAVES = frozenset(
+    {
+        "Text",
+        "LineEdit",
+        "Button",
+        "ComboBox",
+        "CheckBox",
+        "Slider",
+        "SpinBox",
+        "ProgressIndicator",
+    }
+)
+
+_HELPER_COMPONENTS: dict[str, str] = {
+    "WebButton": """component WebButton inherits Rectangle {
+    in property <string> text;
+    in property <color> text-color: #0f172a;
+    in property <length> font-size: 14px;
+    in property <int> font-weight: 400;
+    in property <string> font-family: "";
+    in property <brush> normal-background: transparent;
+    in property <brush> hover-background: root.normal-background;
+    in property <length> pad-top: 0px;
+    in property <length> pad-right: 0px;
+    in property <length> pad-bottom: 0px;
+    in property <length> pad-left: 0px;
+    callback clicked;
+
+    background: ta.has-hover ? root.hover-background : root.normal-background;
+
+    HorizontalLayout {
+        alignment: center;
+        padding-top: root.pad-top;
+        padding-right: root.pad-right;
+        padding-bottom: root.pad-bottom;
+        padding-left: root.pad-left;
+        Text {
+            text: root.text;
+            color: root.text-color;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            font-family: root.font-family;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}""",
+    "WebTextInput": """component WebTextInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder-text;
+    in property <color> text-color: #0f172a;
+    in property <color> placeholder-color: #94a3b8;
+    in property <length> font-size: 14px;
+    in property <int> font-weight: 400;
+    in property <string> font-family: "";
+    in property <InputType> input-type: InputType.text;
+    in property <brush> normal-background: #ffffff;
+    in property <brush> focus-background: root.normal-background;
+    in property <brush> normal-border-color: transparent;
+    in property <brush> focus-border-color: root.normal-border-color;
+    in property <length> pad-top: 0px;
+    in property <length> pad-right: 0px;
+    in property <length> pad-bottom: 0px;
+    in property <length> pad-left: 0px;
+
+    clip: true;
+    background: ti.has-focus ? root.focus-background : root.normal-background;
+    border-color: ti.has-focus ? root.focus-border-color : root.normal-border-color;
+
+    HorizontalLayout {
+        padding-top: root.pad-top;
+        padding-right: root.pad-right;
+        padding-bottom: root.pad-bottom;
+        padding-left: root.pad-left;
+        Rectangle {
+            clip: true;
+            horizontal-stretch: 1;
+            preferred-height: ti.preferred-height;
+            if root.text == "" : Text {
+                width: 100%;
+                height: 100%;
+                text: root.placeholder-text;
+                color: root.placeholder-color;
+                font-size: root.font-size;
+                font-weight: root.font-weight;
+                font-family: root.font-family;
+                vertical-alignment: center;
+                overflow: clip;
+            }
+            ti := TextInput {
+                width: 100%;
+                height: 100%;
+                text <=> root.text;
+                color: root.text-color;
+                font-size: root.font-size;
+                font-weight: root.font-weight;
+                font-family: root.font-family;
+                input-type: root.input-type;
+                single-line: true;
+                vertical-alignment: center;
+            }
+        }
+    }
+}""",
+    "WebSelect": """component WebSelect inherits Rectangle {
+    in property <[string]> model: [];
+    in-out property <int> current-index: 0;
+    in property <color> text-color: #0f172a;
+    in property <length> font-size: 14px;
+    in property <int> font-weight: 400;
+    in property <string> font-family: "";
+    in property <length> pad-top: 0px;
+    in property <length> pad-right: 10px;
+    in property <length> pad-bottom: 0px;
+    in property <length> pad-left: 10px;
+    callback selected(string);
+
+    HorizontalLayout {
+        spacing: 8px;
+        padding-top: root.pad-top;
+        padding-right: root.pad-right;
+        padding-bottom: root.pad-bottom;
+        padding-left: root.pad-left;
+        Text {
+            horizontal-stretch: 1;
+            text: root.model[root.current-index];
+            color: root.text-color;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            font-family: root.font-family;
+            vertical-alignment: center;
+        }
+        Text {
+            horizontal-stretch: 0;
+            text: "▾";
+            color: root.text-color;
+            font-size: root.font-size;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { popup.show(); }
+    }
+
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: root.width;
+        Rectangle {
+            background: #ffffff;
+            border-width: 1px;
+            border-color: #e2e8f0;
+            border-radius: root.border-radius;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #0f172a1a;
+            VerticalLayout {
+                padding: 4px;
+                spacing: 2px;
+                for item[idx] in root.model : Rectangle {
+                    height: 30px;
+                    border-radius: 6px;
+                    background: item-ta.has-hover ? #f1f5f9 : (idx == root.current-index ? #eff6ff : transparent);
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: item;
+                            color: root.text-color;
+                            font-size: root.font-size;
+                            font-weight: idx == root.current-index ? 600 : root.font-weight;
+                            font-family: root.font-family;
+                            vertical-alignment: center;
+                        }
+                    }
+                    item-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.current-index = idx;
+                            root.selected(item);
+                            popup.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}""",
+    "WebProgress": """component WebProgress inherits Rectangle {
+    in property <float> progress: 0;
+    in property <brush> fill-color: #2563eb;
+    clip: true;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width * max(0.0, min(1.0, root.progress));
+        height: parent.height;
+        background: root.fill-color;
+        border-radius: root.border-radius;
+    }
+}""",
+}
+
 
 @dataclass
 class SlintProperty:
@@ -152,6 +386,7 @@ class SlintNode:
     children: list[SlintNode | SlintComment] = field(default_factory=list)
     inline: bool = False
     condition: str | None = None
+    node_id: str | None = None
 
 
 @dataclass
@@ -159,6 +394,7 @@ class SlintDocument:
     title: str
     component_name: str = "App"
     imports: list[str] = field(default_factory=list)
+    helper_components: list[str] = field(default_factory=list)
     callbacks: list[str] = field(default_factory=list)
     properties: list[SlintProperty] = field(default_factory=list)
     handlers: list[SlintHandler] = field(default_factory=list)
@@ -171,7 +407,13 @@ class _ConvertContext:
     imports: set[str]
     callbacks: set[str]
     diagnostics: list[Diagnostic]
+    helpers: set[str] = field(default_factory=set)
     warned_media: set[str] = field(default_factory=set)
+    id_counter: int = 0
+
+    def next_id(self, prefix: str) -> str:
+        self.id_counter += 1
+        return f"{prefix}-{self.id_counter}"
 
 
 @dataclass
@@ -912,8 +1154,6 @@ class SlintConverter:
         styles = node.styles
         ml = styles.get("margin-left")
         mr = styles.get("margin-right")
-        mt = styles.get("margin-top")
-        mb = styles.get("margin-bottom")
 
         # Horizontal centering via margin: 0 auto.
         if ml == "auto" and mr == "auto":
@@ -936,6 +1176,11 @@ class SlintConverter:
 
         if pad_props:
             wrapper = SlintNode(element="VerticalLayout", properties=pad_props)
+            # Prevent a margin wrapper around a fixed-size element from stealing flex space.
+            if _get_prop_value(inner, "width") is not None and _get_prop_value(inner, "horizontal-stretch") is None:
+                _set_or_replace_prop(wrapper, SlintProperty("horizontal-stretch", "0", "raw"))
+            if _get_prop_value(inner, "height") is not None and _get_prop_value(inner, "vertical-stretch") is None:
+                _set_or_replace_prop(wrapper, SlintProperty("vertical-stretch", "0", "raw"))
             inner = _wrap_preserving_hoisted(wrapper, inner)
 
         return [inner]
@@ -994,34 +1239,56 @@ class SlintConverter:
         top = None if styles.get("top") == "auto" else styles.get("top")
         bottom = None if styles.get("bottom") == "auto" else styles.get("bottom")
 
-        if left is not None and right is not None:
-            _set_or_replace_prop(target, SlintProperty("x", left, "raw"))
+        has_both_x = left is not None and right is not None
+        has_both_y = top is not None and bottom is not None
+
+        if has_both_x:
+            _set_or_replace_prop(target, SlintProperty("x", str(left), "raw"))
             if _get_prop_value(target, "width") is None:
                 _set_or_replace_prop(
                     target,
                     SlintProperty("width", f"parent.width - {left} - {right}", "raw"),
                 )
         elif left is not None:
-            _set_or_replace_prop(target, SlintProperty("x", left, "raw"))
+            _set_or_replace_prop(target, SlintProperty("x", str(left), "raw"))
         elif right is not None:
             _set_or_replace_prop(
                 target,
                 SlintProperty("x", f"parent.width - self.width - {right}", "raw"),
             )
 
-        if top is not None and bottom is not None:
-            _set_or_replace_prop(target, SlintProperty("y", top, "raw"))
+        if has_both_y:
+            _set_or_replace_prop(target, SlintProperty("y", str(top), "raw"))
             if _get_prop_value(target, "height") is None:
                 _set_or_replace_prop(
                     target,
                     SlintProperty("height", f"parent.height - {top} - {bottom}", "raw"),
                 )
         elif top is not None:
-            _set_or_replace_prop(target, SlintProperty("y", top, "raw"))
+            _set_or_replace_prop(target, SlintProperty("y", str(top), "raw"))
         elif bottom is not None:
             _set_or_replace_prop(
                 target,
                 SlintProperty("y", f"parent.height - self.height - {bottom}", "raw"),
+            )
+
+        # CSS shrink-to-fit for absolutely positioned elements without explicit dimensions
+        # or opposing edge insets (prevents Slint Rectangle from defaulting to 100% of parent).
+        if (
+            not has_both_x
+            and _get_prop_value(target, "width") is None
+            and target.element != "Text"
+        ):
+            _set_or_replace_prop(
+                target, SlintProperty("width", "self.preferred-width", "raw")
+            )
+        if (
+            not has_both_y
+            and _get_prop_value(target, "height") is None
+            and target.element != "Text"
+        ):
+            _set_or_replace_prop(
+                target, SlintProperty("height", "self.preferred-height", "raw")
             )
 
         return rendered
@@ -1033,23 +1300,46 @@ class SlintConverter:
         is_row: bool,
         container_align: str | None,
         ctx: _ConvertContext,
+        child_resp: list[tuple[str, dict[str, str]]] | None = None,
     ) -> list[SlintNode | SlintComment]:
         if len(child_nodes) != 1 or not isinstance(child_nodes[0], SlintNode):
             return child_nodes
 
         out = child_nodes[0]
         styles = child.styles
+        c_resp = child_resp if child_resp is not None else self._translate_responsive(child, ctx)
 
         stretch_prop = "horizontal-stretch" if is_row else "vertical-stretch"
         basis_prop = "preferred-width" if is_row else "preferred-height"
 
+        base_grow_val = "0"
+        has_base_grow = False
         grow = styles.get("flex-grow")
         if grow is not None:
             try:
                 if float(grow) > 0:
-                    _set_or_replace_prop(out, SlintProperty(stretch_prop, grow, "raw"))
+                    base_grow_val = grow
+                    has_base_grow = True
             except ValueError:
                 pass
+
+        resp_grows: list[tuple[str, str]] = []
+        for cond, rstyles in c_resp:
+            if "flex-grow" in rstyles:
+                rg = rstyles["flex-grow"]
+                try:
+                    float(rg)
+                    resp_grows.append((cond, rg))
+                except ValueError:
+                    pass
+
+        if has_base_grow or resp_grows:
+            stretch_expr = (
+                _build_ternary(base_grow_val, resp_grows)
+                if resp_grows
+                else base_grow_val
+            )
+            _set_or_replace_prop(out, SlintProperty(stretch_prop, stretch_expr, "raw"))
 
         shrink = styles.get("flex-shrink")
         if shrink is not None and shrink not in ("0", "1"):
@@ -1093,6 +1383,16 @@ class SlintConverter:
                         element=cross_layout,
                         properties=[SlintProperty("alignment", slint_align, "raw")],
                     )
+                    # Preserve non-stretching main-axis sizing when wrapping in a cross-axis layout.
+                    if _get_prop_value(out, stretch_prop) is None and not has_base_grow and not resp_grows:
+                        if is_row and _get_prop_value(out, "width") is not None:
+                            _set_or_replace_prop(
+                                wrapper, SlintProperty("horizontal-stretch", "0", "raw")
+                            )
+                        elif not is_row and _get_prop_value(out, "height") is not None:
+                            _set_or_replace_prop(
+                                wrapper, SlintProperty("vertical-stretch", "0", "raw")
+                            )
                     out = _wrap_preserving_hoisted(wrapper, out)
 
         return [out]
@@ -1326,8 +1626,10 @@ class SlintConverter:
         if styles.get("justify-content") == "space-evenly":
             layout_props.append(SlintProperty("alignment", "space-around", "raw"))
 
-        direction = styles.get("flex-direction", "column")
-        is_grid = styles.get("display") == "grid"
+        display = styles.get("display", "")
+        default_dir = "row" if display in ("flex", "inline-flex") else "column"
+        direction = styles.get("flex-direction", default_dir)
+        is_grid = display == "grid"
         is_row = direction in ("row", "row-reverse") and not is_grid
         is_reverse = direction in ("row-reverse", "column-reverse")
 
@@ -1364,6 +1666,7 @@ class SlintConverter:
 
         flex_wrap = styles.get("flex-wrap", "")
         is_wrap = flex_wrap in ("wrap", "wrap-reverse") and not is_grid
+        has_main_spacer = False
 
         if is_grid:
             layout_node = self._convert_grid_container(
@@ -1371,13 +1674,29 @@ class SlintConverter:
             )
         elif cross_axis_flip:
             # Lower flipping row<->column container to a single GridLayout with reactive row/col.
+            container_align = styles.get("align-items")
+            align_map = {
+                "center": "center",
+                "flex-start": "start",
+                "start": "start",
+                "flex-end": "end",
+                "end": "end",
+            }
+            slint_align = align_map.get((container_align or "").strip().lower())
             grid_children: list[SlintNode | SlintComment] = []
+            rendered_cells: list[tuple[IRNode, SlintNode]] = []
             for idx, child in enumerate(flow_children):
                 rendered = self._convert_node(child, ctx)
                 if not rendered:
                     continue
                 if len(rendered) == 1 and isinstance(rendered[0], SlintNode):
                     cell = rendered[0]
+                    if slint_align and is_row:
+                        wrapper = SlintNode(
+                            element="VerticalLayout",
+                            properties=[SlintProperty("alignment", slint_align, "raw")],
+                        )
+                        cell = _wrap_preserving_hoisted(wrapper, cell)
                     base_r = "0" if is_row else str(idx)
                     base_c = str(idx) if is_row else "0"
                     r_over = [
@@ -1396,9 +1715,36 @@ class SlintConverter:
                         cell,
                         SlintProperty("col", _build_ternary(base_c, c_over), "raw"),
                     )
+                    rendered_cells.append((child, cell))
                     grid_children.append(cell)
                 else:
                     grid_children.extend(rendered)
+
+            # Preserve margin-left: auto push when row flips to column across @media.
+            if is_row and len(rendered_cells) >= 2:
+                col_flip_conds = [
+                    cond for cond, fd in dir_flips if fd not in ("row", "row-reverse")
+                ]
+                for i in range(1, len(rendered_cells)):
+                    child_ir, cell_node = rendered_cells[i]
+                    if child_ir.styles.get("margin-left") == "auto":
+                        prev_cell = rendered_cells[i - 1][1]
+                        if _get_prop_value(prev_cell, "horizontal-stretch") is None:
+                            stretch_expr = (
+                                _build_ternary("1", [(c, "0") for c in col_flip_conds])
+                                if col_flip_conds
+                                else "1"
+                            )
+                            _set_or_replace_prop(
+                                prev_cell,
+                                SlintProperty("horizontal-stretch", stretch_expr, "raw"),
+                            )
+                        if _get_prop_value(cell_node, "horizontal-stretch") is None:
+                            _set_or_replace_prop(
+                                cell_node,
+                                SlintProperty("horizontal-stretch", "0", "raw"),
+                            )
+
             layout_node = SlintNode(
                 element="GridLayout",
                 properties=layout_props,
@@ -1457,6 +1803,7 @@ class SlintConverter:
                     ml_auto = child.styles.get("margin-left") == "auto"
                     mr_auto = child.styles.get("margin-right") == "auto"
                     if ml_auto and not mr_auto:
+                        has_main_spacer = True
                         built_children.append(
                             SlintNode(
                                 element="Rectangle",
@@ -1468,6 +1815,7 @@ class SlintConverter:
                         )
                     built_children.extend(rendered)
                     if mr_auto and not ml_auto:
+                        has_main_spacer = True
                         built_children.append(
                             SlintNode(
                                 element="Rectangle",
@@ -1478,7 +1826,31 @@ class SlintConverter:
                             )
                         )
                 else:
+                    mt_auto = child.styles.get("margin-top") == "auto"
+                    mb_auto = child.styles.get("margin-bottom") == "auto"
+                    if mt_auto and not mb_auto:
+                        has_main_spacer = True
+                        built_children.append(
+                            SlintNode(
+                                element="Rectangle",
+                                properties=[
+                                    SlintProperty("vertical-stretch", "1", "raw")
+                                ],
+                                inline=True,
+                            )
+                        )
                     built_children.extend(rendered)
+                    if mb_auto and not mt_auto:
+                        has_main_spacer = True
+                        built_children.append(
+                            SlintNode(
+                                element="Rectangle",
+                                properties=[
+                                    SlintProperty("vertical-stretch", "1", "raw")
+                                ],
+                                inline=True,
+                            )
+                        )
 
             layout_node = SlintNode(
                 element=layout_type,
@@ -1491,6 +1863,52 @@ class SlintConverter:
                 _sanitize_layout_child_sizing(child_item, layout_node.element)
                 _reconcile_dimension_constraints(child_item)
 
+        # Enforce CSS flex-start / flex-grow: 0 main-axis defaults instead of Slint's
+        # default alignment: stretch (which evenly expands non-growing children).
+        if layout_node.element in ("HorizontalLayout", "VerticalLayout") and layout_node.children:
+            has_explicit_alignment = any(
+                p.name == "alignment" for p in layout_node.properties
+            )
+            if not has_explicit_alignment:
+                main_stretch = (
+                    "horizontal-stretch"
+                    if layout_node.element == "HorizontalLayout"
+                    else "vertical-stretch"
+                )
+                child_nodes = [
+                    c for c in layout_node.children if isinstance(c, SlintNode)
+                ]
+                has_growing_child = has_main_spacer or any(
+                    (sv := _get_prop_value(c, main_stretch)) is not None
+                    and sv not in ("0", "0.0")
+                    for c in child_nodes
+                )
+                if has_growing_child:
+                    # Keep Slint's stretch alignment so growing/spacer children absorb
+                    # free space, while pinning non-growing siblings to stretch: 0.
+                    for c in child_nodes:
+                        if _get_prop_value(c, main_stretch) is None and c.element != "Text":
+                            _set_or_replace_prop(
+                                c, SlintProperty(main_stretch, "0", "raw")
+                            )
+                elif layout_node.element == "HorizontalLayout":
+                    layout_node.properties.append(
+                        SlintProperty("alignment", "start", "raw")
+                    )
+                else:
+                    has_stretchable_child = any(
+                        c.element not in _NON_STRETCH_VERTICAL_LEAVES
+                        for c in child_nodes
+                    )
+                    has_v_constraint = is_scrollable or any(
+                        k in styles
+                        for k in ("height", "min-height", "max-height", "vertical-stretch")
+                    )
+                    if has_stretchable_child or has_v_constraint:
+                        layout_node.properties.append(
+                            SlintProperty("alignment", "start", "raw")
+                        )
+
         # Build positioned overlay nodes and per-side border dividers.
         overlay_nodes: list[SlintNode | SlintComment] = []
         for ochild in overlay_children:
@@ -1499,6 +1917,9 @@ class SlintConverter:
 
         only_stretch_paint = bool(paint_props) and all(
             p.name in _STRETCH_PROPS for p in paint_props
+        )
+        only_box_paint = bool(paint_props) and all(
+            p.name in _WRAPPER_BOX_PROPS for p in paint_props
         )
 
         if is_scrollable:
@@ -1515,6 +1936,10 @@ class SlintConverter:
                         tag=node.tag,
                     )
                 )
+            elif overflow_y in ("scroll", "auto") and overflow_x not in ("scroll", "auto"):
+                scroll_props.append(
+                    SlintProperty("content-width", "self.visible-width", "raw")
+                )
             elif overflow_y == "hidden" and overflow_x in ("scroll", "auto"):
                 scroll_props.append(
                     SlintProperty("content-height", "self.visible-height", "raw")
@@ -1526,14 +1951,26 @@ class SlintConverter:
                         tag=node.tag,
                     )
                 )
+
             scroll_node = SlintNode(
                 element="ScrollView",
                 properties=scroll_props,
                 children=[layout_node],
             )
-            if only_stretch_paint and not side_dividers and not overlay_nodes:
+            if (only_stretch_paint or only_box_paint) and not side_dividers and not overlay_nodes:
                 for p in paint_props:
                     _set_or_replace_prop(scroll_node, p)
+                max_h = _get_prop_value(scroll_node, "max-height")
+                if (
+                    max_h is not None
+                    and _get_prop_value(scroll_node, "height") is None
+                    and _get_prop_value(scroll_node, "preferred-height") is None
+                    and _get_prop_value(scroll_node, "vertical-stretch") is None
+                ):
+                    _set_or_replace_prop(
+                        scroll_node,
+                        SlintProperty("preferred-height", max_h, "raw"),
+                    )
                 return [scroll_node]
             if paint_props or side_dividers or overlay_nodes:
                 return [
@@ -1600,6 +2037,190 @@ class SlintConverter:
                 remaining_props.append(prop)
         return wrapper_props, remaining_props
 
+    def _has_widget_styling(self, node: IRNode) -> bool:
+        if any(k in _WIDGET_STYLE_TRIGGER_PROPS for k in node.styles):
+            return True
+        if any(k in node.state_styles for k in ("hover", "focus", "progress-bar", "progress-value")):
+            return True
+        return False
+
+    def _extract_widget_padding_props(
+        self,
+        node: IRNode,
+        resp: list[tuple[str, dict[str, str]]],
+    ) -> list[SlintProperty]:
+        raw_pads = [
+            p
+            for p in self._collect_css_props(node.styles, "layout", responsive=resp)
+            if p.name in _PADDING_PROPS
+        ]
+        by_side: dict[str, SlintProperty] = {}
+        for p in raw_pads:
+            if p.name == "padding":
+                for side in ("pad-top", "pad-right", "pad-bottom", "pad-left"):
+                    by_side.setdefault(side, SlintProperty(side, p.value, p.kind))
+            else:
+                side = "pad-" + p.name[len("padding-") :]
+                by_side[side] = SlintProperty(side, p.value, p.kind)
+        ordered = ["pad-top", "pad-right", "pad-bottom", "pad-left"]
+        return [by_side[k] for k in ordered if k in by_side]
+
+    def _extract_widget_text_props(
+        self,
+        node: IRNode,
+        resp: list[tuple[str, dict[str, str]]],
+        ctx: _ConvertContext,
+    ) -> list[SlintProperty]:
+        out: list[SlintProperty] = []
+        if "font-family" in node.styles:
+            primary_font = _extract_primary_font(node.styles["font-family"])
+            if primary_font:
+                out.append(SlintProperty("font-family", primary_font, "string"))
+        for p in self._collect_css_props(
+            node.styles, "text", responsive=resp, ctx=ctx, tag_name=node.tag
+        ):
+            if p.name == "color":
+                out.append(SlintProperty("text-color", p.value, p.kind))
+            elif p.name in ("font-size", "font-weight"):
+                out.append(p)
+        return out
+
+    def _normalize_progress_value(self, node: IRNode) -> str:
+        raw_val = (node.attributes.get("value") or "0").strip()
+        raw_max = (node.attributes.get("max") or "").strip()
+        try:
+            v = float(raw_val)
+            m = float(raw_max) if raw_max else 1.0
+            ratio = (v / m) if m > 0 else 0.0
+            ratio = max(0.0, min(1.0, ratio))
+            return f"{ratio:g}"
+        except ValueError:
+            return raw_val or "0"
+
+    def _convert_text_node(
+        self,
+        node: IRNode,
+        ctx: _ConvertContext,
+    ) -> list[SlintNode]:
+        raw_text = _apply_text_transform(node.text, node.styles.get("text-transform"))
+        props: list[SlintProperty] = [SlintProperty("text", raw_text, "string")]
+        if "font-family" in node.styles:
+            primary_font = _extract_primary_font(node.styles["font-family"])
+            if primary_font:
+                props.append(SlintProperty("font-family", primary_font, "string"))
+        text_css = self._collect_css_props(
+            node.styles, "text", ctx=ctx, tag_name=node.tag
+        )
+        props, text_css = _merge_text_wrap_props(props, text_css)
+        props.extend(text_css)
+        return [SlintNode(element="Text", properties=props)]
+
+    def _convert_styled_button(
+        self,
+        node: IRNode,
+        spec: dict,
+        ctx: _ConvertContext,
+        resp: list[tuple[str, dict[str, str]]],
+        paint_props: list[SlintProperty],
+    ) -> list[SlintNode]:
+        ctx.helpers.add("WebButton")
+        props: list[SlintProperty] = []
+        raw_label = node.text or node.attributes.get("value", "")
+        raw_label = _apply_text_transform(raw_label, node.styles.get("text-transform"))
+        props.append(SlintProperty("text", raw_label, "string"))
+
+        hover_bg = node.state_styles.get("hover", {}).get("background")
+        for p in paint_props:
+            if p.name == "background":
+                props.append(SlintProperty("normal-background", p.value, p.kind))
+            else:
+                props.append(p)
+        if hover_bg:
+            props.append(SlintProperty("hover-background", hover_bg, "raw"))
+
+        props.extend(self._extract_widget_padding_props(node, resp))
+        props.extend(self._extract_widget_text_props(node, resp, ctx))
+        return [SlintNode(element="WebButton", properties=props)]
+
+    def _convert_styled_text_input(
+        self,
+        node: IRNode,
+        spec: dict,
+        ctx: _ConvertContext,
+        resp: list[tuple[str, dict[str, str]]],
+        paint_props: list[SlintProperty],
+    ) -> list[SlintNode]:
+        ctx.helpers.add("WebTextInput")
+        props: list[SlintProperty] = []
+        for k, v in spec.get("props", {}).items():
+            if k == "input-type":
+                props.append(SlintProperty(k, v, "raw"))
+        props.extend(self._collect_attr_props(node, spec.get("attr_map", {})))
+
+        focus_styles = node.state_styles.get("focus", {})
+        focus_bg = focus_styles.get("background")
+        focus_border = focus_styles.get("border-color")
+        for p in paint_props:
+            if p.name == "background":
+                props.append(SlintProperty("normal-background", p.value, p.kind))
+            elif p.name == "border-color":
+                props.append(SlintProperty("normal-border-color", p.value, p.kind))
+            else:
+                props.append(p)
+        if focus_bg:
+            props.append(SlintProperty("focus-background", focus_bg, "raw"))
+        if focus_border:
+            props.append(SlintProperty("focus-border-color", focus_border, "raw"))
+
+        props.extend(self._extract_widget_padding_props(node, resp))
+        props.extend(self._extract_widget_text_props(node, resp, ctx))
+        return [SlintNode(element="WebTextInput", properties=props)]
+
+    def _convert_styled_select(
+        self,
+        node: IRNode,
+        ctx: _ConvertContext,
+        resp: list[tuple[str, dict[str, str]]],
+        paint_props: list[SlintProperty],
+    ) -> list[SlintNode]:
+        ctx.helpers.add("WebSelect")
+        options = _collect_options(node)
+        props: list[SlintProperty] = [SlintProperty("model", options, "string_list")]
+        props.extend(paint_props)
+        props.extend(self._extract_widget_padding_props(node, resp))
+        props.extend(self._extract_widget_text_props(node, resp, ctx))
+        return [SlintNode(element="WebSelect", properties=props)]
+
+    def _convert_styled_progress(
+        self,
+        node: IRNode,
+        ctx: _ConvertContext,
+        resp: list[tuple[str, dict[str, str]]],
+        paint_props: list[SlintProperty],
+    ) -> list[SlintNode]:
+        ctx.helpers.add("WebProgress")
+        props: list[SlintProperty] = [
+            SlintProperty("progress", self._normalize_progress_value(node), "raw")
+        ]
+        fill_color = (
+            node.state_styles.get("progress-value", {}).get("background")
+            or node.styles.get("accent-color")
+        )
+        if fill_color:
+            props.append(SlintProperty("fill-color", fill_color, "raw"))
+
+        present = {p.name for p in paint_props}
+        props.extend(paint_props)
+
+        bar_styles = node.state_styles.get("progress-bar", {})
+        if "background" not in present and "background" in bar_styles:
+            props.append(SlintProperty("background", bar_styles["background"], "raw"))
+        if "border-radius" not in present and "border-radius" in bar_styles:
+            props.append(
+                SlintProperty("border-radius", bar_styles["border-radius"], "raw")
+            )
+        return [SlintNode(element="WebProgress", properties=props)]
+
     def _convert_simple_element(
         self,
         node: IRNode,
@@ -1607,16 +2228,53 @@ class SlintConverter:
         ctx: _ConvertContext,
         responsive: list[tuple[str, dict[str, str]]] | None = None,
     ) -> list[SlintNode]:
-        if "import" in spec:
-            ctx.imports.add(spec["import"])
-
         element = spec["slint"]
         role = spec["role"]
         resp = responsive if responsive is not None else self._translate_responsive(node, ctx)
         paint_props = self._collect_css_props(
             node.styles, "paint", responsive=resp, ctx=ctx, tag_name=node.tag
         )
+
+        # Styled native controls use reusable Rectangle-backed Slint components so CSS
+        # surface properties (background, border, radius, padding, accent/focus/hover) survive.
+        if self._has_widget_styling(node):
+            if element == "Button":
+                return self._convert_styled_button(node, spec, ctx, resp, paint_props)
+            if element == "LineEdit":
+                return self._convert_styled_text_input(node, spec, ctx, resp, paint_props)
+            if element == "ProgressIndicator":
+                return self._convert_styled_progress(node, ctx, resp, paint_props)
+
+        if "import" in spec:
+            ctx.imports.add(spec["import"])
+
         has_surface = any(p.name in RECTANGLE_ONLY_PROPS for p in paint_props)
+
+        if role == "text" and node.children:
+            inner_children = self._convert_children(node, ctx)
+            padding_props = [
+                p
+                for p in self._collect_css_props(node.styles, "layout", responsive=resp)
+                if p.name in _PADDING_PROPS
+                and not (isinstance(p.value, str) and p.value.strip() in _ZERO_VALUES)
+            ]
+            row_node = SlintNode(
+                element="HorizontalLayout",
+                properties=[SlintProperty("alignment", "start", "raw"), *padding_props],
+                children=inner_children,
+            )
+            if has_surface:
+                wrapper_props, _ = self._partition_surface_props(paint_props)
+                return [
+                    SlintNode(
+                        element="Rectangle",
+                        properties=wrapper_props,
+                        children=[row_node],
+                    )
+                ]
+            if paint_props:
+                row_node.properties.extend(paint_props)
+            return [row_node]
 
         if role == "text" and has_surface:
             wrapper_props, remaining_paint = self._partition_surface_props(paint_props)
@@ -1722,7 +2380,16 @@ class SlintConverter:
         for k, v in spec.get("props", {}).items():
             props.append(SlintProperty(k, v, "raw"))
 
-        props.extend(self._collect_attr_props(node, spec.get("attr_map", {})))
+        if element == "ProgressIndicator" and "max" in node.attributes:
+            props.append(
+                SlintProperty("progress", self._normalize_progress_value(node), "raw")
+            )
+            rest_attr_map = {
+                k: v for k, v in spec.get("attr_map", {}).items() if k != "value"
+            }
+            props.extend(self._collect_attr_props(node, rest_attr_map))
+        else:
+            props.extend(self._collect_attr_props(node, spec.get("attr_map", {})))
         props.extend(paint_props)
 
         if role == "text":
@@ -1751,9 +2418,53 @@ class SlintConverter:
                 ],
                 inline=True,
             )
-            return [SlintNode(element=wrapper, children=[text_node, line_node])]
+            text_node = SlintNode(element=wrapper, children=[text_node, line_node])
+
+        # Preserve non-zero padding on surface-less text elements (e.g. section labels).
+        if role == "text":
+            padding_props = [
+                p
+                for p in self._collect_css_props(node.styles, "layout", responsive=resp)
+                if p.name in _PADDING_PROPS
+                and not (isinstance(p.value, str) and p.value.strip() in _ZERO_VALUES)
+            ]
+            if padding_props:
+                return [
+                    SlintNode(
+                        element="HorizontalLayout",
+                        properties=[
+                            SlintProperty("alignment", "start", "raw"),
+                            *padding_props,
+                        ],
+                        children=[text_node],
+                    )
+                ]
 
         return [text_node]
+
+    def _apply_hover_color(
+        self,
+        nodes: list[SlintNode | SlintComment],
+        ta_id: str,
+        hover_color: str,
+        base_color: str,
+    ) -> None:
+        """Bind hover text color on Text leaves inside a hovered link container."""
+        expr = f"{ta_id}.has-hover ? {hover_color} : {base_color}"
+        for item in nodes:
+            if not isinstance(item, SlintNode):
+                continue
+            if item.element == "Text":
+                replaced = False
+                for i, prop in enumerate(item.properties):
+                    if prop.name == "color":
+                        item.properties[i] = SlintProperty("color", expr, "raw")
+                        replaced = True
+                        break
+                if not replaced:
+                    item.properties.append(SlintProperty("color", expr, "raw"))
+            elif item.element in ("HorizontalLayout", "VerticalLayout", "GridLayout"):
+                self._apply_hover_color(item.children, ta_id, hover_color, base_color)
 
     def _convert_link(
         self,
@@ -1764,35 +2475,78 @@ class SlintConverter:
         ctx.callbacks.add("callback open-link(string);")
         resp = responsive if responsive is not None else self._translate_responsive(node, ctx)
         escaped_href = _escape_literal(node.attributes.get("href", ""))
-        link_text = _apply_text_transform(node.text, node.styles.get("text-transform"))
-        text_node = SlintNode(
-            element="Text",
-            properties=[
-                SlintProperty("text", link_text, "string"),
-                *self._collect_css_props(node.styles, "text", responsive=resp),
-            ],
-        )
         paint_props = self._collect_css_props(node.styles, "paint", responsive=resp)
-        if any(p.name in RECTANGLE_ONLY_PROPS for p in paint_props):
-            wrapper_props, remaining_paint = self._partition_surface_props(paint_props)
+        hover_styles = node.state_styles.get("hover", {})
+        hover_bg = hover_styles.get("background")
+        hover_color = hover_styles.get("color")
+        base_color = node.styles.get("color", "#0f172a")
+        ta_id = ctx.next_id("link-ta") if (hover_bg or hover_color) else None
+
+        has_surface = any(p.name in RECTANGLE_ONLY_PROPS for p in paint_props) or bool(
+            hover_bg
+        )
+
+        # Build interior content: either nested flex/container children or a text leaf.
+        if node.children:
+            content_nodes = self._convert_container(
+                node, ctx, skip_paint=True, responsive=resp
+            )
+            if ta_id and hover_color:
+                self._apply_hover_color(content_nodes, ta_id, hover_color, base_color)
+        else:
+            link_text = _apply_text_transform(
+                node.text, node.styles.get("text-transform")
+            )
+            text_props: list[SlintProperty] = [SlintProperty("text", link_text, "string")]
+            if "font-family" in node.styles:
+                primary_font = _extract_primary_font(node.styles["font-family"])
+                if primary_font:
+                    text_props.append(
+                        SlintProperty("font-family", primary_font, "string")
+                    )
+            text_css = self._collect_css_props(node.styles, "text", responsive=resp)
+            text_props, text_css = _merge_text_wrap_props(text_props, text_css)
+            text_props.extend(text_css)
+            text_node = SlintNode(element="Text", properties=text_props)
+            if ta_id and hover_color:
+                self._apply_hover_color([text_node], ta_id, hover_color, base_color)
+
             padding_props = [
                 p
                 for p in self._collect_css_props(node.styles, "layout", responsive=resp)
                 if p.name in _PADDING_PROPS
+                and not (isinstance(p.value, str) and p.value.strip() in _ZERO_VALUES)
             ]
-            touch_children: list[SlintNode | SlintComment] = (
-                [
-                    SlintNode(
-                        element="HorizontalLayout",
-                        properties=padding_props,
-                        children=[text_node],
-                    )
-                ]
-                if padding_props
-                else [text_node]
-            )
+            content_nodes = [
+                SlintNode(
+                    element="HorizontalLayout",
+                    properties=[
+                        SlintProperty("alignment", "start", "raw"),
+                        *padding_props,
+                    ],
+                    children=[text_node],
+                )
+            ]
+
+        if has_surface:
+            wrapper_props, remaining_paint = self._partition_surface_props(paint_props)
+            if ta_id and hover_bg:
+                base_bg = "transparent"
+                bg_idx: int | None = None
+                for i, p in enumerate(wrapper_props):
+                    if p.name == "background":
+                        base_bg = str(p.value)
+                        bg_idx = i
+                        break
+                hover_expr = f"{ta_id}.has-hover ? {hover_bg} : {base_bg}"
+                if bg_idx is not None:
+                    wrapper_props[bg_idx] = SlintProperty("background", hover_expr, "raw")
+                else:
+                    wrapper_props.insert(0, SlintProperty("background", hover_expr, "raw"))
+
             touch_node = SlintNode(
                 element="TouchArea",
+                node_id=ta_id,
                 properties=[
                     SlintProperty("mouse-cursor", "pointer", "raw"),
                     *remaining_paint,
@@ -1803,19 +2557,19 @@ class SlintConverter:
                         body=f'root.open-link("{escaped_href}");',
                     )
                 ],
-                children=touch_children,
             )
             return [
                 SlintNode(
                     element="Rectangle",
                     properties=wrapper_props,
-                    children=[touch_node],
+                    children=[*content_nodes, touch_node],
                 )
             ]
 
         return [
             SlintNode(
                 element="TouchArea",
+                node_id=ta_id,
                 properties=[
                     SlintProperty("mouse-cursor", "pointer", "raw"),
                     *paint_props,
@@ -1826,7 +2580,7 @@ class SlintConverter:
                         body=f'root.open-link("{escaped_href}");',
                     )
                 ],
-                children=[text_node],
+                children=content_nodes,
             )
         ]
 
@@ -1874,6 +2628,12 @@ class SlintConverter:
         ctx: _ConvertContext,
         responsive: list[tuple[str, dict[str, str]]] | None = None,
     ) -> list[SlintNode]:
+        list_style = (
+            node.styles.get("list-style") or node.styles.get("list-style-type") or ""
+        ).strip().lower()
+        if list_style == "none" or list_style.startswith("none "):
+            return self._convert_container(node, ctx, responsive=responsive)
+
         ordered = spec.get("ordered", False)
         layout_props = self._collect_css_props(
             node.styles, "layout", responsive=responsive
@@ -1890,20 +2650,29 @@ class SlintConverter:
                 properties=[SlintProperty("text", marker, "string")],
                 inline=True,
             )
-            if child.children:
-                body = self._convert_children(child, ctx)
-            else:
-                body = [
+            plain_text_only = not child.children or (
+                len(child.children) == 1 and child.children[0].role == "text_node"
+            )
+            if plain_text_only:
+                text_val = (
+                    child.children[0].text if child.children else child.text
+                )
+                body: list[SlintNode | SlintComment] = [
                     SlintNode(
                         element="Text",
-                        properties=[SlintProperty("text", child.text, "string")],
+                        properties=[SlintProperty("text", text_val, "string")],
                         inline=True,
                     )
                 ]
+            else:
+                body = self._convert_children(child, ctx)
             items.append(
                 SlintNode(
                     element="HorizontalLayout",
-                    properties=[SlintProperty("spacing", "6px", "raw")],
+                    properties=[
+                        SlintProperty("spacing", "6px", "raw"),
+                        SlintProperty("alignment", "start", "raw"),
+                    ],
                     children=[marker_node, *body],
                 )
             )
@@ -1921,10 +2690,14 @@ class SlintConverter:
         ctx: _ConvertContext,
         responsive: list[tuple[str, dict[str, str]]] | None = None,
     ) -> list[SlintNode]:
-        ctx.imports.add("ComboBox")
         resp = responsive if responsive is not None else self._translate_responsive(node, ctx)
+        raw_paint = self._collect_css_props(node.styles, "paint", responsive=resp)
+        if self._has_widget_styling(node):
+            return self._convert_styled_select(node, ctx, resp, raw_paint)
+
+        ctx.imports.add("ComboBox")
         paint_props = self._filter_widget_paint_props(
-            self._collect_css_props(node.styles, "paint", responsive=resp),
+            raw_paint,
             "ComboBox",
             node,
             ctx,
@@ -1998,21 +2771,82 @@ class SlintConverter:
         if rowspan:
             props.append(SlintProperty("rowspan", rowspan, "raw"))
 
+        padding_props = [
+            p
+            for p in self._collect_css_props(node.styles, "layout", responsive=responsive)
+            if p.name in _PADDING_PROPS
+            and not (isinstance(p.value, str) and p.value.strip() in _ZERO_VALUES)
+        ]
+        side_borders = self._build_side_borders(node.styles)
+
+        text_align = node.styles.get("text-align", "").strip().lower()
+        h_align = (
+            "end"
+            if text_align == "right"
+            else "center"
+            if text_align == "center"
+            else "start"
+        )
+
         if node.children:
-            body = self._convert_children(node, ctx)
+            raw_body = self._convert_children(node, ctx)
+            inner_body: list[SlintNode | SlintComment] = []
+            # Keep inline badges/pills inside table cells shrink-to-fit and vertically centered.
+            for child_node in raw_body:
+                if isinstance(child_node, SlintNode) and child_node.element != "Text":
+                    inner_body.append(
+                        SlintNode(
+                            element="VerticalLayout",
+                            properties=[
+                                SlintProperty("alignment", "center", "raw"),
+                                SlintProperty("horizontal-stretch", "0", "raw"),
+                            ],
+                            children=[child_node],
+                        )
+                    )
+                else:
+                    if (
+                        isinstance(child_node, SlintNode)
+                        and not any(p.name == "horizontal-stretch" for p in child_node.properties)
+                    ):
+                        child_node.properties.append(
+                            SlintProperty("horizontal-stretch", "0", "raw")
+                        )
+                    inner_body.append(child_node)
         else:
-            body = [
-                SlintNode(
-                    element="Text",
-                    properties=[
-                        SlintProperty("text", node.text, "string"),
-                        *self._collect_css_props(
-                            node.styles, "text", responsive=responsive
-                        ),
-                    ],
-                )
-            ]
-        return [SlintNode(element="Rectangle", properties=props, children=body)]
+            raw_text = _apply_text_transform(
+                node.text, node.styles.get("text-transform")
+            )
+            text_props: list[SlintProperty] = [SlintProperty("text", raw_text, "string")]
+            if "font-family" in node.styles:
+                primary_font = _extract_primary_font(node.styles["font-family"])
+                if primary_font:
+                    text_props.append(
+                        SlintProperty("font-family", primary_font, "string")
+                    )
+            text_css = self._collect_css_props(
+                node.styles, "text", responsive=responsive
+            )
+            text_props, text_css = _merge_text_wrap_props(text_props, text_css)
+            text_props.extend(text_css)
+            text_props.append(SlintProperty("vertical-alignment", "center", "raw"))
+            inner_body = [SlintNode(element="Text", properties=text_props)]
+
+        cell_children: list[SlintNode | SlintComment]
+        if padding_props or side_borders or len(inner_body) > 1 or text_align in ("right", "center"):
+            layout_node = SlintNode(
+                element="HorizontalLayout",
+                properties=[
+                    *padding_props,
+                    SlintProperty("alignment", h_align, "raw"),
+                ],
+                children=inner_body,
+            )
+            cell_children = [layout_node, *side_borders]
+        else:
+            cell_children = inner_body
+
+        return [SlintNode(element="Rectangle", properties=props, children=cell_children)]
 
     def _convert_node(
         self,
@@ -2020,6 +2854,9 @@ class SlintConverter:
         ctx: _ConvertContext,
         _positioned: bool = False,
     ) -> list[SlintNode | SlintComment]:
+        if node.role == "text_node":
+            return self._convert_text_node(node, ctx)
+
         spec = self.registry.get_element(node.tag)
         if node.strategy == ConversionStrategy.UNKNOWN or spec is None:
             ctx.diagnostics.append(
@@ -2082,7 +2919,7 @@ class SlintConverter:
         elif role == "list":
             out = self._convert_list(node, spec, ctx, responsive=resp)
         elif role == "list_item":
-            return []
+            out = self._convert_container(node, ctx, responsive=resp)
         elif role == "select":
             out = self._convert_select(node, ctx, responsive=resp)
         elif role == "fieldset":
@@ -2190,4 +3027,5 @@ class SlintConverter:
             handlers=window_handlers,
             children=body_children,
             diagnostics=ctx.diagnostics,
+            helper_components=[_HELPER_COMPONENTS[name] for name in sorted(ctx.helpers)],
         )

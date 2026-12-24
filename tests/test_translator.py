@@ -997,6 +997,8 @@ class TestRectangleOnlySurfaceProps(unittest.TestCase):
         <button class="ctrl">Save</button>
         <select class="ctrl"><option>A</option><option>B</option></select>
         <progress class="ctrl" value="0.5"></progress>
+        <input class="ctrl" type="checkbox" />
+        <textarea class="ctrl"></textarea>
         <a class="nav-link" href="#home">Home</a>
         <img class="avatar" src="avatar.png" alt="Avatar" />
         """
@@ -1004,33 +1006,41 @@ class TestRectangleOnlySurfaceProps(unittest.TestCase):
         self._assert_no_rect_only_props_on_non_rect(result.slint_doc.children)
         nodes = _walk_slint_nodes(result.slint_doc.children)
 
-        for widget in ("LineEdit", "Button", "ComboBox", "ProgressIndicator"):
-            wnode = next(n for n in nodes if n.element == widget)
+        # Styled controls lower to reusable Rectangle-backed helper components preserving CSS styling.
+        for helper in ("WebTextInput", "WebButton", "WebSelect", "WebProgress"):
+            wnode = next(n for n in nodes if n.element == helper)
             pnames = {p.name for p in wnode.properties}
             self.assertIn("width", pnames)
             self.assertIn("height", pnames)
+            self.assertIn("border-radius", pnames)
+            self.assertIn(f"component {helper} inherits Rectangle", result.code)
+
+        # Non-customizable std-widgets still omit Rectangle-only surface properties cleanly.
+        for std_widget in ("CheckBox", "TextEdit"):
+            wnode = next(n for n in nodes if n.element == std_widget)
+            pnames = {p.name for p in wnode.properties}
             self.assertEqual(pnames & RECTANGLE_ONLY_PROPS, set())
             self.assertTrue(
                 any(
                     d.level == "info"
-                    and f"omitted unsupported surface properties" in d.message
-                    and widget in d.message
+                    and "omitted unsupported surface properties" in d.message
+                    and std_widget in d.message
                     for d in result.diagnostics
                 ),
-                f"Expected info diagnostic for {widget}",
+                f"Expected info diagnostic for {std_widget}",
             )
 
-        # Styled link wraps TouchArea in Rectangle and preserves callback handler
+        # Styled link wraps padded HorizontalLayout + sibling TouchArea inside Rectangle.
         link_rect = next(
             n
             for n in nodes
             if n.element == "Rectangle"
             and any(p.name == "background" and p.value == "#eff6ff" for p in n.properties)
         )
-        touch = link_rect.children[0]
+        self.assertEqual(link_rect.children[0].element, "HorizontalLayout")
+        touch = link_rect.children[1]
         self.assertEqual(touch.element, "TouchArea")
         self.assertEqual(touch.handlers[0].name, "clicked")
-        self.assertEqual(touch.children[0].element, "HorizontalLayout")
 
         # Styled image wraps Image in clipped Rectangle
         img_rect = next(
@@ -1054,17 +1064,22 @@ class TestResponsiveDashboardExample(unittest.TestCase):
         self.assertEqual(code.count("{"), code.count("}"))
         self.assertIn("import {", code)
         self.assertIn("ScrollView", result.slint_doc.imports)
-        self.assertIn("ProgressIndicator", result.slint_doc.imports)
-        self.assertIn("LineEdit", result.slint_doc.imports)
-        self.assertIn("Button", result.slint_doc.imports)
-        self.assertIn("ComboBox", result.slint_doc.imports)
+        for helper in ("WebButton", "WebProgress", "WebSelect", "WebTextInput"):
+            self.assertIn(f"component {helper} inherits Rectangle", code)
         self.assertIn("if !(root.width <= 768px) :", code)
         self.assertIn("root.width <= 768px ? 1 : 0", code)
         self.assertIn("@linear-gradient(135deg, #2563eb 0%, #4338ca 100%)", code)
         self.assertIn("callback open-link(string);", code)
 
-        # Structural AST check: no non-Rectangle element receives Rectangle-only props.
+        # Structural AST check: no non-Rectangle element receives Rectangle-only props,
+        # and no node emits duplicate property declarations.
         for node in _walk_slint_nodes(result.slint_doc.children):
+            prop_names = [p.name for p in node.properties]
+            self.assertEqual(
+                len(prop_names),
+                len(set(prop_names)),
+                f"Duplicate properties on {node.element}: {prop_names}",
+            )
             if node.element in TestRectangleOnlySurfaceProps._FORBIDDEN_TARGETS:
                 bad = [p.name for p in node.properties if p.name in RECTANGLE_ONLY_PROPS]
                 self.assertEqual(bad, [], f"{node.element} received {bad}")
@@ -1225,6 +1240,239 @@ class TestSizingAndBindingSemantics(unittest.TestCase):
                         for cp in child.properties:
                             if cp.name in ("width", "height") and isinstance(cp.value, str):
                                 self.assertNotIn(cp.value, ("100%", "parent.width", "parent.height"))
+
+
+class TestVisualFidelityAndLayoutSemantics(unittest.TestCase):
+    def test_direct_text_inside_flex_container_and_default_row_direction(self) -> None:
+        html = """
+        <style>
+            .mark {
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                width: 34px;
+                height: 34px;
+                background: #2563eb;
+                color: #ffffff;
+                font-weight: 700;
+            }
+        </style>
+        <div class="mark">P</div>
+        """
+        result = compile_html(html)
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+        mark = next(
+            n
+            for n in nodes
+            if n.element == "Rectangle"
+            and any(p.name == "width" and p.value == "34px" for p in n.properties)
+        )
+        # display: flex defaults to row -> HorizontalLayout, with direct text preserved.
+        self.assertEqual(mark.children[0].element, "HorizontalLayout")
+        txt = next(n for n in _walk_slint_nodes(mark.children) if n.element == "Text")
+        tprops = {p.name: p.value for p in txt.properties}
+        self.assertEqual(tprops["text"], "P")
+        self.assertEqual(tprops["color"], "#ffffff")
+        self.assertEqual(tprops["font-weight"], "700")
+
+    def test_nested_elements_inside_link_and_hover_cascade_precedence(self) -> None:
+        html = """
+        <style>
+            .nav-link {
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                padding: 8px 10px;
+                border-radius: 8px;
+                color: #475569;
+            }
+            .nav-link:hover {
+                background: #f8fafc;
+                color: #0f172a;
+            }
+            .nav-link.active {
+                background: #eff6ff;
+                color: #2563eb;
+            }
+            .dot {
+                width: 6px;
+                height: 6px;
+                border-radius: 999px;
+                background: #cbd5e1;
+            }
+        </style>
+        <a class="nav-link active" href="#overview"><span class="dot"></span>Dashboard</a>
+        <a class="nav-link" href="#revenue"><span class="dot"></span>Revenue</a>
+        """
+        result = compile_html(html)
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+        # Both links preserve their nested dot Rectangle AND text label.
+        dots = [
+            n
+            for n in nodes
+            if n.element == "Rectangle"
+            and any(p.name == "width" and p.value == "6px" for p in n.properties)
+        ]
+        self.assertEqual(len(dots), 2)
+        self.assertIn('text: "Dashboard";', result.code)
+        self.assertIn('text: "Revenue";', result.code)
+        # Active link comes after :hover with equal specificity -> static #eff6ff, no hover override.
+        active_rect = next(
+            n
+            for n in nodes
+            if n.element == "Rectangle"
+            and any(p.name == "background" and p.value == "#eff6ff" for p in n.properties)
+        )
+        self.assertIsNotNone(active_rect)
+        # Inactive link binds hover background and hover text color via TouchArea id.
+        self.assertIn(".has-hover ? #f8fafc : transparent;", result.code)
+        self.assertIn(".has-hover ? #0f172a : #475569;", result.code)
+
+    def test_column_auto_margin_spacer_and_compact_vertical_packing(self) -> None:
+        html = """
+        <style>
+            .sidebar {
+                display: flex;
+                flex-direction: column;
+                gap: 16px;
+                width: 240px;
+            }
+            .footer { margin-top: auto; }
+        </style>
+        <aside class="sidebar">
+            <div class="top"><span>Top</span></div>
+            <div class="footer"><span>Bottom</span></div>
+        </aside>
+        """
+        result = compile_html(html)
+        self.assertIn("Rectangle { vertical-stretch: 1; }", result.code)
+        self.assertIn("vertical-stretch: 0;", result.code)
+
+    def test_positioned_overlay_shrinks_to_preferred_size(self) -> None:
+        html = """
+        <style>
+            .card { position: relative; background: #2563eb; }
+            .badge {
+                position: absolute;
+                top: 14px;
+                right: 14px;
+                padding: 3px 8px;
+                border-radius: 999px;
+                background: #ffffff2e;
+                color: #ffffff;
+                text-transform: uppercase;
+            }
+        </style>
+        <div class="card">
+            <span class="badge">Live</span>
+            <p>Revenue</p>
+        </div>
+        """
+        result = compile_html(html)
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+        badge = next(
+            n
+            for n in nodes
+            if n.element == "Rectangle"
+            and any(p.name == "background" and p.value == "#ffffff2e" for p in n.properties)
+        )
+        bprops = {p.name: p.value for p in badge.properties}
+        self.assertEqual(bprops.get("width"), "self.preferred-width")
+        self.assertEqual(bprops.get("height"), "self.preferred-height")
+        self.assertIn('text: "LIVE";', result.code)
+
+    def test_list_style_none_structural_pseudos_and_shorthand_override(self) -> None:
+        html = """
+        <style>
+            ul { list-style: none; padding: 0; margin: 0; }
+            .row {
+                display: flex;
+                gap: 12px;
+                padding: 12px 0;
+                border-bottom: 1px solid #f1f5f9;
+            }
+            .row:first-child { padding-top: 2px; }
+            .row:last-child { border-bottom: none; padding-bottom: 0; }
+            .dot { width: 8px; height: 8px; margin-top: 6px; background: #059669; }
+            .body { flex: 1; }
+        </style>
+        <ul>
+            <li class="row"><span class="dot"></span><div class="body"><span>One</span></div></li>
+            <li class="row"><span class="dot"></span><div class="body"><span>Two</span></div></li>
+        </ul>
+        """
+        result = compile_html(html)
+        # No bullet markers and no leaked 16px default padding-left.
+        self.assertNotIn('Text { text: "•"; }', result.code)
+        self.assertNotIn("padding-left: 16px;", result.code)
+        # First child overrides padding-top; last child drops the bottom divider.
+        self.assertIn("padding-top: 2px;", result.code)
+        self.assertEqual(
+            result.code.count("y: parent.height - 1px; width: 100%; height: 1px; background: #f1f5f9;"),
+            1,
+        )
+        # Margin wrapper around fixed-size dot does not stretch horizontally.
+        self.assertIn("horizontal-stretch: 0;", result.code)
+
+    def test_progress_colors_normalization_and_table_cell_padding_borders(self) -> None:
+        html = """
+        <style>
+            .bar {
+                height: 8px;
+                border-radius: 999px;
+                background: #f1f5f9;
+                accent-color: #2563eb;
+            }
+            .bar.warn::-webkit-progress-value { background: #d97706; }
+            table { border-collapse: collapse; }
+            th { padding: 0 12px 10px 0; border-bottom: 1px solid #e2e8f0; text-transform: uppercase; }
+            td { padding: 12px 12px 12px 0; border-bottom: 1px solid #f1f5f9; }
+            tbody tr:last-child td { border-bottom: none; }
+            .pill { background: #ecfdf5; color: #059669; border-radius: 999px; padding: 2px 8px; }
+        </style>
+        <progress class="bar" value="45" max="100"></progress>
+        <progress class="bar warn" value="87" max="100"></progress>
+        <table>
+            <thead><tr><th>Status</th></tr></thead>
+            <tbody>
+                <tr><td><span class="pill">Active</span></td></tr>
+                <tr><td><span class="pill">Pending</span></td></tr>
+            </tbody>
+        </table>
+        """
+        result = compile_html(html)
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+        bars = [n for n in nodes if n.element == "WebProgress"]
+        self.assertEqual(len(bars), 2)
+        b0 = {p.name: p.value for p in bars[0].properties}
+        b1 = {p.name: p.value for p in bars[1].properties}
+        self.assertEqual(b0["progress"], "0.45")
+        self.assertEqual(b0["fill-color"], "#2563eb")
+        self.assertEqual(b1["progress"], "0.87")
+        self.assertEqual(b1["fill-color"], "#d97706")
+
+        # Table cell padding shorthand overrides default padding: 6px and applies side borders.
+        self.assertNotIn("padding: 6px;", result.code)
+        self.assertIn('text: "STATUS";', result.code)
+        self.assertIn("background: #e2e8f0;", result.code)
+        self.assertEqual(result.code.count("background: #f1f5f9;"), 3)  # 2 progress tracks + 1 non-last td divider
+
+    def test_text_padding_without_surface_and_scroll_max_height(self) -> None:
+        html = """
+        <style>
+            .label { padding: 0 10px 6px; font-size: 11px; text-transform: uppercase; }
+            .scroll { max-height: 224px; overflow-y: auto; overflow-x: hidden; }
+        </style>
+        <span class="label">Overview</span>
+        <div class="scroll"><p>Item 1</p><p>Item 2</p></div>
+        """
+        result = compile_html(html)
+        self.assertIn("padding-left: 10px;", result.code)
+        self.assertIn("padding-bottom: 6px;", result.code)
+        self.assertIn('text: "OVERVIEW";', result.code)
+        self.assertIn("max-height: 224px;", result.code)
+        self.assertIn("preferred-height: 224px;", result.code)
+        self.assertNotIn(":= VerticalLayout", result.code)
 
 
 if __name__ == "__main__":

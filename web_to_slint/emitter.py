@@ -37,15 +37,16 @@ def _emit_item(item: SlintNode | SlintComment, level: int) -> list[str]:
         return [f"{pad}// {item.text}"]
 
     prefix = f"if {item.condition} : " if item.condition else ""
+    elem_head = f"{item.node_id} := {item.element}" if item.node_id else item.element
 
     if item.inline and not item.handlers and not item.children:
         if item.properties:
             props = " ".join(_format_property(p) for p in item.properties)
-            return [f"{pad}{prefix}{item.element} {{ {props} }}"]
-        return [f"{pad}{prefix}{item.element} {{}}"]
+            return [f"{pad}{prefix}{elem_head} {{ {props} }}"]
+        return [f"{pad}{prefix}{elem_head} {{}}"]
 
     inner_pad = INDENT * (level + 1)
-    lines = [f"{pad}{prefix}{item.element} {{"]
+    lines = [f"{pad}{prefix}{elem_head} {{"]
     for prop in item.properties:
         lines.append(f"{inner_pad}{_format_property(prop)}")
     for handler in item.handlers:
@@ -63,6 +64,10 @@ def emit_slint(doc: SlintDocument) -> str:
         output.append(
             f'import {{ {", ".join(unique_imports)} }} from "std-widgets.slint";'
         )
+        output.append("")
+
+    for comp_src in doc.helper_components:
+        output.append(comp_src.rstrip())
         output.append("")
 
     output.append(f"export component {doc.component_name} inherits Window {{")
