@@ -357,6 +357,162 @@ _HELPER_COMPONENTS: dict[str, str] = {
         border-radius: root.border-radius;
     }
 }""",
+    "WebScrollView": """component WebScrollView {
+    in property <bool> enabled: true;
+    in property <ScrollBarPolicy> vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+    in property <ScrollBarPolicy> horizontal-scrollbar-policy: ScrollBarPolicy.as-needed;
+    out property <length> visible-width <=> flickable.width;
+    out property <length> visible-height <=> flickable.height;
+    out property <length> natural-width: content-box.preferred-width;
+    out property <length> natural-height: content-box.preferred-height;
+    in-out property <length> content-width <=> flickable.content-width;
+    in-out property <length> content-height <=> flickable.content-height;
+    in-out property <length> content-x <=> flickable.content-x;
+    in-out property <length> content-y <=> flickable.content-y;
+    callback scrolled <=> flickable.flicked;
+
+    min-width: 0px;
+    min-height: 0px;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    preferred-width: 100%;
+    preferred-height: 100%;
+
+    private property <length> v-max: max(0px, flickable.content-height - flickable.height);
+    private property <length> h-max: max(0px, flickable.content-width - flickable.width);
+    private property <bool> show-v-bar:
+        (root.vertical-scrollbar-policy == ScrollBarPolicy.always-on)
+        || (root.vertical-scrollbar-policy == ScrollBarPolicy.as-needed && root.v-max > 1px);
+    private property <bool> show-h-bar:
+        (root.horizontal-scrollbar-policy == ScrollBarPolicy.always-on)
+        || (root.horizontal-scrollbar-policy == ScrollBarPolicy.as-needed && root.h-max > 1px);
+    private property <length> v-track: max(0px, root.height - (root.show-h-bar ? 10px : 4px));
+    private property <length> h-track: max(0px, root.width - (root.show-v-bar ? 10px : 4px));
+    private property <length> v-thumb: root.v-max <= 0px
+        ? root.v-track
+        : max(min(24px, root.v-track), root.v-track * (flickable.height / max(1px, flickable.content-height)));
+    private property <length> h-thumb: root.h-max <= 0px
+        ? root.h-track
+        : max(min(24px, root.h-track), root.h-track * (flickable.width / max(1px, flickable.content-width)));
+    private property <length> v-travel: max(0px, root.v-track - root.v-thumb);
+    private property <length> h-travel: max(0px, root.h-track - root.h-thumb);
+
+    flickable := Flickable {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        content-width: max(self.width, content-box.preferred-width);
+        content-height: max(self.height, content-box.preferred-height);
+        interactive: root.enabled && (root.v-max > 1px || root.h-max > 1px);
+
+        content-box := Rectangle {
+            @children
+        }
+    }
+
+    if root.show-v-bar : Rectangle {
+        x: root.width - self.width - 2px;
+        y: 2px;
+        width: 6px;
+        height: root.v-track;
+        border-radius: 3px;
+        background: (v-ta.has-hover || v-ta.pressed || root.vertical-scrollbar-policy == ScrollBarPolicy.always-on)
+            ? #94a3b826
+            : transparent;
+
+        Rectangle {
+            visible: root.v-max > 0px;
+            x: 0px;
+            y: root.v-max > 0px ? root.v-travel * max(0.0, min(1.0, -flickable.content-y / root.v-max)) : 0px;
+            width: parent.width;
+            height: root.v-thumb;
+            border-radius: 3px;
+            background: v-ta.pressed ? #64748b : (v-ta.has-hover ? #64748bcc : #94a3b899);
+        }
+
+        v-ta := TouchArea {
+            enabled: root.enabled && root.v-max > 0px;
+            property <length> press-content-y: 0px;
+            property <length> press-mouse-y: 0px;
+            pointer-event(event) => {
+                if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                    self.press-content-y = flickable.content-y;
+                    self.press-mouse-y = self.mouse-y;
+                }
+            }
+            moved => {
+                if (self.enabled && self.pressed && root.v-travel > 0px) {
+                    flickable.content-y = -max(
+                        0px,
+                        min(
+                            root.v-max,
+                            -self.press-content-y + (self.mouse-y - self.press-mouse-y) * (root.v-max / root.v-travel)
+                        )
+                    );
+                }
+            }
+            scroll-event(event) => {
+                if (event.delta-y != 0px) {
+                    flickable.content-y = max(-root.v-max, min(0px, flickable.content-y + event.delta-y));
+                    return accept;
+                }
+                reject
+            }
+        }
+    }
+
+    if root.show-h-bar : Rectangle {
+        x: 2px;
+        y: root.height - self.height - 2px;
+        width: root.h-track;
+        height: 6px;
+        border-radius: 3px;
+        background: (h-ta.has-hover || h-ta.pressed || root.horizontal-scrollbar-policy == ScrollBarPolicy.always-on)
+            ? #94a3b826
+            : transparent;
+
+        Rectangle {
+            visible: root.h-max > 0px;
+            x: root.h-max > 0px ? root.h-travel * max(0.0, min(1.0, -flickable.content-x / root.h-max)) : 0px;
+            y: 0px;
+            width: root.h-thumb;
+            height: parent.height;
+            border-radius: 3px;
+            background: h-ta.pressed ? #64748b : (h-ta.has-hover ? #64748bcc : #94a3b899);
+        }
+
+        h-ta := TouchArea {
+            enabled: root.enabled && root.h-max > 0px;
+            property <length> press-content-x: 0px;
+            property <length> press-mouse-x: 0px;
+            pointer-event(event) => {
+                if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                    self.press-content-x = flickable.content-x;
+                    self.press-mouse-x = self.mouse-x;
+                }
+            }
+            moved => {
+                if (self.enabled && self.pressed && root.h-travel > 0px) {
+                    flickable.content-x = -max(
+                        0px,
+                        min(
+                            root.h-max,
+                            -self.press-content-x + (self.mouse-x - self.press-mouse-x) * (root.h-max / root.h-travel)
+                        )
+                    );
+                }
+            }
+            scroll-event(event) => {
+                if (event.delta-x != 0px) {
+                    flickable.content-x = max(-root.h-max, min(0px, flickable.content-x + event.delta-x));
+                    return accept;
+                }
+                reject
+            }
+        }
+    }
+}""",
 }
 
 
@@ -1340,6 +1496,31 @@ class SlintConverter:
                 else base_grow_val
             )
             _set_or_replace_prop(out, SlintProperty(stretch_prop, stretch_expr, "raw"))
+            inner_scroll: SlintNode | None = (
+                out
+                if out.element == "WebScrollView"
+                else next(
+                    (
+                        c
+                        for c in out.children
+                        if isinstance(c, SlintNode) and c.element == "WebScrollView"
+                    ),
+                    None,
+                )
+            )
+            if inner_scroll is not None:
+                intrinsic_prop = "preferred-width" if is_row else "preferred-height"
+                intrinsic_val = "self.natural-width" if is_row else "self.natural-height"
+                inner_scroll.properties = [
+                    p
+                    for p in inner_scroll.properties
+                    if not (p.name == intrinsic_prop and p.value == intrinsic_val)
+                    and not (
+                        inner_scroll is not out
+                        and p.name == stretch_prop
+                        and p.value == "0"
+                    )
+                ]
 
         shrink = styles.get("flex-shrink")
         if shrink is not None and shrink not in ("0", "1"):
@@ -1923,8 +2104,27 @@ class SlintConverter:
         )
 
         if is_scrollable:
-            ctx.imports.add("ScrollView")
-            scroll_props: list[SlintProperty] = []
+            ctx.helpers.add("WebScrollView")
+
+            def _policy_for_axis(mode: str) -> str:
+                if mode == "scroll":
+                    return "ScrollBarPolicy.always-on"
+                if mode == "auto":
+                    return "ScrollBarPolicy.as-needed"
+                return "ScrollBarPolicy.always-off"
+
+            scroll_props: list[SlintProperty] = [
+                SlintProperty(
+                    "horizontal-scrollbar-policy",
+                    _policy_for_axis(overflow_x),
+                    "raw",
+                ),
+                SlintProperty(
+                    "vertical-scrollbar-policy",
+                    _policy_for_axis(overflow_y),
+                    "raw",
+                ),
+            ]
             if overflow_x == "hidden" and overflow_y in ("scroll", "auto"):
                 scroll_props.append(
                     SlintProperty("content-width", "self.visible-width", "raw")
@@ -1951,35 +2151,104 @@ class SlintConverter:
                         tag=node.tag,
                     )
                 )
+            elif overflow_x in ("scroll", "auto") and overflow_y not in ("scroll", "auto"):
+                scroll_props.append(
+                    SlintProperty("content-height", "self.visible-height", "raw")
+                )
 
             scroll_node = SlintNode(
-                element="ScrollView",
+                element="WebScrollView",
                 properties=scroll_props,
                 children=[layout_node],
             )
+
+            def _apply_intrinsic_scroll_sizing(
+                target_box: SlintNode, inner_scroll: SlintNode
+            ) -> None:
+                if (
+                    overflow_y in ("scroll", "auto")
+                    and _get_prop_value(target_box, "height") is None
+                    and _get_prop_value(target_box, "preferred-height") is None
+                    and _get_prop_value(target_box, "vertical-stretch") is None
+                ):
+                    max_h = _get_prop_value(target_box, "max-height")
+                    if max_h is not None:
+                        bound_h = f"({max_h})" if "?" in max_h else max_h
+                        _set_or_replace_prop(
+                            inner_scroll,
+                            SlintProperty(
+                                "preferred-height",
+                                f"min(self.natural-height, {bound_h})",
+                                "raw",
+                            ),
+                        )
+                        if inner_scroll is not target_box:
+                            _set_or_replace_prop(
+                                inner_scroll,
+                                SlintProperty("max-height", max_h, "raw"),
+                            )
+                    else:
+                        _set_or_replace_prop(
+                            inner_scroll,
+                            SlintProperty(
+                                "preferred-height", "self.natural-height", "raw"
+                            ),
+                        )
+                    _set_or_replace_prop(
+                        target_box, SlintProperty("vertical-stretch", "0", "raw")
+                    )
+                    if inner_scroll is not target_box:
+                        _set_or_replace_prop(
+                            inner_scroll,
+                            SlintProperty("vertical-stretch", "0", "raw"),
+                        )
+
+                if (
+                    overflow_x in ("scroll", "auto")
+                    and _get_prop_value(target_box, "width") is None
+                    and _get_prop_value(target_box, "preferred-width") is None
+                    and _get_prop_value(target_box, "horizontal-stretch") is None
+                ):
+                    max_w = _get_prop_value(target_box, "max-width")
+                    if max_w is not None:
+                        bound_w = f"({max_w})" if "?" in max_w else max_w
+                        _set_or_replace_prop(
+                            inner_scroll,
+                            SlintProperty(
+                                "preferred-width",
+                                f"min(self.natural-width, {bound_w})",
+                                "raw",
+                            ),
+                        )
+                        if inner_scroll is not target_box:
+                            _set_or_replace_prop(
+                                inner_scroll,
+                                SlintProperty("max-width", max_w, "raw"),
+                            )
+                        _set_or_replace_prop(
+                            target_box,
+                            SlintProperty("horizontal-stretch", "0", "raw"),
+                        )
+                        if inner_scroll is not target_box:
+                            _set_or_replace_prop(
+                                inner_scroll,
+                                SlintProperty("horizontal-stretch", "0", "raw"),
+                            )
+
             if (only_stretch_paint or only_box_paint) and not side_dividers and not overlay_nodes:
                 for p in paint_props:
                     _set_or_replace_prop(scroll_node, p)
-                max_h = _get_prop_value(scroll_node, "max-height")
-                if (
-                    max_h is not None
-                    and _get_prop_value(scroll_node, "height") is None
-                    and _get_prop_value(scroll_node, "preferred-height") is None
-                    and _get_prop_value(scroll_node, "vertical-stretch") is None
-                ):
-                    _set_or_replace_prop(
-                        scroll_node,
-                        SlintProperty("preferred-height", max_h, "raw"),
-                    )
+                _apply_intrinsic_scroll_sizing(scroll_node, scroll_node)
                 return [scroll_node]
             if paint_props or side_dividers or overlay_nodes:
-                return [
-                    SlintNode(
-                        element="Rectangle",
-                        properties=paint_props,
-                        children=[scroll_node, *side_dividers, *overlay_nodes],
-                    )
-                ]
+                outer_rect = SlintNode(
+                    element="Rectangle",
+                    properties=paint_props,
+                    children=[scroll_node, *side_dividers, *overlay_nodes],
+                )
+                _apply_intrinsic_scroll_sizing(outer_rect, scroll_node)
+                return [outer_rect]
+            _apply_intrinsic_scroll_sizing(scroll_node, scroll_node)
             return [scroll_node]
 
         if only_stretch_paint and not side_dividers and not overlay_nodes:

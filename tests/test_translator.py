@@ -206,16 +206,32 @@ class TestLayoutsAndWrapping(unittest.TestCase):
         </html>
         """
         result = compile_html(html)
-        self.assertIn("ScrollView", result.slint_doc.imports)
+        self.assertNotIn("ScrollView", result.slint_doc.imports)
         code = result.code
+        self.assertIn("component WebScrollView {", code)
         self.assertIn(
             "Rectangle {\n            clip: true;\n            VerticalLayout {",
             code,
         )
-        self.assertIn("        ScrollView {\n            VerticalLayout {", code)
         self.assertIn(
-            "        Rectangle {\n            background: #eee;\n"
-            "            ScrollView {\n                VerticalLayout {",
+            "        WebScrollView {\n"
+            "            horizontal-scrollbar-policy: ScrollBarPolicy.always-on;\n"
+            "            vertical-scrollbar-policy: ScrollBarPolicy.always-on;\n"
+            "            preferred-height: self.natural-height;\n"
+            "            vertical-stretch: 0;\n"
+            "            VerticalLayout {",
+            code,
+        )
+        self.assertIn(
+            "        Rectangle {\n"
+            "            background: #eee;\n"
+            "            vertical-stretch: 0;\n"
+            "            WebScrollView {\n"
+            "                horizontal-scrollbar-policy: ScrollBarPolicy.as-needed;\n"
+            "                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;\n"
+            "                preferred-height: self.natural-height;\n"
+            "                vertical-stretch: 0;\n"
+            "                VerticalLayout {",
             code,
         )
 
@@ -867,6 +883,7 @@ class TestRectangleOnlySurfaceProps(unittest.TestCase):
             "SpinBox",
             "TextEdit",
             "TouchArea",
+            "WebScrollView",
         }
     )
 
@@ -1063,7 +1080,8 @@ class TestResponsiveDashboardExample(unittest.TestCase):
         # Balanced braces sanity check.
         self.assertEqual(code.count("{"), code.count("}"))
         self.assertIn("import {", code)
-        self.assertIn("ScrollView", result.slint_doc.imports)
+        self.assertNotIn("ScrollView", result.slint_doc.imports)
+        self.assertIn("component WebScrollView {", code)
         for helper in ("WebButton", "WebProgress", "WebSelect", "WebTextInput"):
             self.assertIn(f"component {helper} inherits Rectangle", code)
         self.assertIn("if !(root.width <= 768px) :", code)
@@ -1204,10 +1222,18 @@ class TestSizingAndBindingSemantics(unittest.TestCase):
         """
         result = compile_html(html)
         nodes = _walk_slint_nodes(result.slint_doc.children)
-        scroll = next(n for n in nodes if n.element == "ScrollView")
-        scroll_names = {p.name for p in scroll.properties}
-        self.assertIn("content-width", scroll_names)
-        self.assertNotIn("viewport-width", scroll_names)
+        scroll = next(n for n in nodes if n.element == "WebScrollView")
+        scroll_props = {p.name: p.value for p in scroll.properties}
+        self.assertEqual(scroll_props.get("content-width"), "self.visible-width")
+        self.assertEqual(
+            scroll_props.get("horizontal-scrollbar-policy"),
+            "ScrollBarPolicy.always-off",
+        )
+        self.assertEqual(
+            scroll_props.get("vertical-scrollbar-policy"),
+            "ScrollBarPolicy.as-needed",
+        )
+        self.assertNotIn("viewport-width", scroll_props)
         for text_node in (n for n in nodes if n.element == "Text"):
             self.assertFalse(any(p.name == "wrap" for p in text_node.properties))
 
@@ -1471,8 +1497,100 @@ class TestVisualFidelityAndLayoutSemantics(unittest.TestCase):
         self.assertIn("padding-bottom: 6px;", result.code)
         self.assertIn('text: "OVERVIEW";', result.code)
         self.assertIn("max-height: 224px;", result.code)
-        self.assertIn("preferred-height: 224px;", result.code)
+        self.assertIn("preferred-height: min(self.natural-height, 224px);", result.code)
+        self.assertNotIn("preferred-height: min(self.content-height", result.code)
+        self.assertIn("vertical-stretch: 0;", result.code)
         self.assertNotIn(":= VerticalLayout", result.code)
+
+    def test_overflow_auto_vs_scroll_policies_and_intrinsic_sizing(self) -> None:
+        html = """
+        <style>
+            .auto-capped {
+                max-height: 224px;
+                overflow-y: auto;
+                overflow-x: hidden;
+                display: flex;
+                flex-direction: column;
+                gap: 14px;
+                padding-right: 4px;
+            }
+            .painted-capped {
+                background: #ffffff;
+                max-height: 180px;
+                overflow-y: auto;
+                overflow-x: hidden;
+            }
+            .flex-scroll {
+                flex: 1;
+                overflow-y: auto;
+            }
+            .horiz-scroll {
+                max-width: 320px;
+                overflow-x: scroll;
+                overflow-y: hidden;
+                display: flex;
+                flex-direction: row;
+            }
+        </style>
+        <div class="auto-capped"><p>A</p><p>B</p></div>
+        <div class="painted-capped"><p>C</p></div>
+        <div class="flex-scroll"><p>D</p></div>
+        <div class="horiz-scroll"><p>E</p><p>F</p></div>
+        """
+        result = compile_html(html)
+        code = result.code
+
+        # WebScrollView uses full viewport without stealing scrollbar gutter space,
+        # and measures natural content size via content-box to avoid Flickable binding loops.
+        self.assertIn("component WebScrollView {", code)
+        self.assertIn("out property <length> natural-height: content-box.preferred-height;", code)
+        self.assertIn("width: 100%;\n        height: 100%;", code)
+        self.assertIn(
+            "(root.vertical-scrollbar-policy == ScrollBarPolicy.always-on)", code
+        )
+        self.assertIn(
+            "(root.vertical-scrollbar-policy == ScrollBarPolicy.as-needed && root.v-max > 1px)",
+            code,
+        )
+
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+        scrolls = [n for n in nodes if n.element == "WebScrollView"]
+        self.assertEqual(len(scrolls), 4)
+
+        # 1. Unpainted max-height + overflow-y: auto + overflow-x: hidden
+        s0 = {p.name: p.value for p in scrolls[0].properties}
+        self.assertEqual(s0["horizontal-scrollbar-policy"], "ScrollBarPolicy.always-off")
+        self.assertEqual(s0["vertical-scrollbar-policy"], "ScrollBarPolicy.as-needed")
+        self.assertEqual(s0["content-width"], "self.visible-width")
+        self.assertEqual(s0["max-height"], "224px")
+        self.assertEqual(s0["preferred-height"], "min(self.natural-height, 224px)")
+        self.assertEqual(s0["vertical-stretch"], "0")
+        inner_v0 = scrolls[0].children[0]
+        v0_props = {p.name: p.value for p in inner_v0.properties}
+        self.assertEqual(v0_props["spacing"], "14px")
+        self.assertEqual(v0_props["padding-right"], "4px")
+
+        # 2. Painted max-height + overflow-y: auto propagates intrinsic sizing to inner WebScrollView
+        s1 = {p.name: p.value for p in scrolls[1].properties}
+        self.assertEqual(s1["max-height"], "180px")
+        self.assertEqual(s1["preferred-height"], "min(self.natural-height, 180px)")
+        self.assertEqual(s1["vertical-stretch"], "0")
+
+        # 3. flex: 1 + overflow-y: auto keeps vertical-stretch: 1 and does not clamp preferred-height
+        s2 = {p.name: p.value for p in scrolls[2].properties}
+        self.assertEqual(s2["vertical-stretch"], "1")
+        self.assertEqual(s2["horizontal-scrollbar-policy"], "ScrollBarPolicy.always-off")
+        self.assertEqual(s2["vertical-scrollbar-policy"], "ScrollBarPolicy.as-needed")
+        self.assertNotIn("preferred-height", s2)
+
+        # 4. Horizontal overflow-x: scroll + overflow-y: hidden + max-width
+        s3 = {p.name: p.value for p in scrolls[3].properties}
+        self.assertEqual(s3["horizontal-scrollbar-policy"], "ScrollBarPolicy.always-on")
+        self.assertEqual(s3["vertical-scrollbar-policy"], "ScrollBarPolicy.always-off")
+        self.assertEqual(s3["content-height"], "self.visible-height")
+        self.assertEqual(s3["max-width"], "320px")
+        self.assertEqual(s3["preferred-width"], "min(self.natural-width, 320px)")
+        self.assertEqual(s3["horizontal-stretch"], "0")
 
 
 if __name__ == "__main__":
