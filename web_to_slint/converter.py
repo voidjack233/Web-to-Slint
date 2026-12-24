@@ -361,154 +361,223 @@ _HELPER_COMPONENTS: dict[str, str] = {
     in property <bool> enabled: true;
     in property <ScrollBarPolicy> vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
     in property <ScrollBarPolicy> horizontal-scrollbar-policy: ScrollBarPolicy.as-needed;
-    out property <length> visible-width <=> flickable.width;
-    out property <length> visible-height <=> flickable.height;
+    in property <bool> vertical-scrolling-enabled: true;
+    in property <bool> horizontal-scrolling-enabled: true;
+    in property <length> scrollbar-size: 6px;
+    in property <length> scrollbar-margin: 2px;
+    in property <length> scrollbar-min-thumb: 24px;
+    in property <length> scrollbar-radius: root.scrollbar-size / 2;
+    in property <brush> scrollbar-track-color: #94a3b826;
+    in property <brush> scrollbar-thumb-color: #94a3b899;
+    in property <brush> scrollbar-thumb-hover-color: #64748bcc;
+    in property <brush> scrollbar-thumb-active-color: #64748b;
+    out property <length> visible-width <=> viewport.width;
+    out property <length> visible-height <=> viewport.height;
     out property <length> natural-width: content-box.preferred-width;
     out property <length> natural-height: content-box.preferred-height;
-    in-out property <length> content-width <=> flickable.content-width;
-    in-out property <length> content-height <=> flickable.content-height;
-    in-out property <length> content-x <=> flickable.content-x;
-    in-out property <length> content-y <=> flickable.content-y;
-    callback scrolled <=> flickable.flicked;
+    in-out property <length> content-width: max(viewport.width, content-box.preferred-width);
+    in-out property <length> content-height: max(viewport.height, content-box.preferred-height);
+    in-out property <length> content-x: 0px;
+    in-out property <length> content-y: 0px;
+    callback scrolled;
 
     min-width: 0px;
     min-height: 0px;
     horizontal-stretch: 1;
     vertical-stretch: 1;
-    preferred-width: 100%;
-    preferred-height: 100%;
 
-    private property <length> v-max: max(0px, flickable.content-height - flickable.height);
-    private property <length> h-max: max(0px, flickable.content-width - flickable.width);
+    private property <length> v-max: max(0px, root.content-height - viewport.height);
+    private property <length> h-max: max(0px, root.content-width - viewport.width);
+    private property <bool> has-v-overflow: root.v-max > 1px;
+    private property <bool> has-h-overflow: root.h-max > 1px;
+    private property <bool> can-scroll-v: root.vertical-scrolling-enabled && root.has-v-overflow;
+    private property <bool> can-scroll-h: root.horizontal-scrolling-enabled && root.has-h-overflow;
     private property <bool> show-v-bar:
         (root.vertical-scrollbar-policy == ScrollBarPolicy.always-on)
-        || (root.vertical-scrollbar-policy == ScrollBarPolicy.as-needed && root.v-max > 1px);
+        || (root.vertical-scrollbar-policy == ScrollBarPolicy.as-needed && root.has-v-overflow);
     private property <bool> show-h-bar:
         (root.horizontal-scrollbar-policy == ScrollBarPolicy.always-on)
-        || (root.horizontal-scrollbar-policy == ScrollBarPolicy.as-needed && root.h-max > 1px);
-    private property <length> v-track: max(0px, root.height - (root.show-h-bar ? 10px : 4px));
-    private property <length> h-track: max(0px, root.width - (root.show-v-bar ? 10px : 4px));
-    private property <length> v-thumb: root.v-max <= 0px
+        || (root.horizontal-scrollbar-policy == ScrollBarPolicy.as-needed && root.has-h-overflow);
+    private property <length> bar-end-gap: root.scrollbar-size + 2 * root.scrollbar-margin;
+    private property <length> v-track: max(0px, root.height - (root.show-h-bar ? root.bar-end-gap : 2 * root.scrollbar-margin));
+    private property <length> h-track: max(0px, root.width - (root.show-v-bar ? root.bar-end-gap : 2 * root.scrollbar-margin));
+    private property <length> v-thumb: !root.has-v-overflow
         ? root.v-track
-        : max(min(24px, root.v-track), root.v-track * (flickable.height / max(1px, flickable.content-height)));
-    private property <length> h-thumb: root.h-max <= 0px
+        : max(min(root.scrollbar-min-thumb, root.v-track), root.v-track * (viewport.height / max(1px, root.content-height)));
+    private property <length> h-thumb: !root.has-h-overflow
         ? root.h-track
-        : max(min(24px, root.h-track), root.h-track * (flickable.width / max(1px, flickable.content-width)));
+        : max(min(root.scrollbar-min-thumb, root.h-track), root.h-track * (viewport.width / max(1px, root.content-width)));
     private property <length> v-travel: max(0px, root.v-track - root.v-thumb);
     private property <length> h-travel: max(0px, root.h-track - root.h-thumb);
 
-    flickable := Flickable {
+    changed v-max => {
+        root.content-y = max(-root.v-max, min(0px, root.content-y));
+    }
+    changed h-max => {
+        root.content-x = max(-root.h-max, min(0px, root.content-x));
+    }
+
+    wheel-ta := TouchArea {
         x: 0px;
         y: 0px;
         width: 100%;
         height: 100%;
-        content-width: max(self.width, content-box.preferred-width);
-        content-height: max(self.height, content-box.preferred-height);
-        interactive: root.enabled && (root.v-max > 1px || root.h-max > 1px);
+        enabled: root.enabled && (root.can-scroll-v || root.can-scroll-h);
+        scroll-event(event) => {
+            if (root.can-scroll-v && event.delta-y != 0px) {
+                let next-y = max(-root.v-max, min(0px, root.content-y + event.delta-y));
+                let next-x = (root.can-scroll-h && event.delta-x != 0px)
+                    ? max(-root.h-max, min(0px, root.content-x + event.delta-x))
+                    : root.content-x;
+                if (next-y != root.content-y || next-x != root.content-x) {
+                    root.content-y = next-y;
+                    root.content-x = next-x;
+                    root.scrolled();
+                    return accept;
+                }
+            }
+            if (root.can-scroll-h && event.delta-x != 0px) {
+                let next-x = max(-root.h-max, min(0px, root.content-x + event.delta-x));
+                if (next-x != root.content-x) {
+                    root.content-x = next-x;
+                    root.scrolled();
+                    return accept;
+                }
+            }
+            return reject;
+        }
 
-        content-box := Rectangle {
-            @children
+        viewport := Rectangle {
+            x: 0px;
+            y: 0px;
+            width: 100%;
+            height: 100%;
+            clip: true;
+
+            content-box := Rectangle {
+                x: root.content-x;
+                y: root.content-y;
+                width: root.content-width;
+                height: root.content-height;
+                @children
+            }
         }
     }
 
     if root.show-v-bar : Rectangle {
-        x: root.width - self.width - 2px;
-        y: 2px;
-        width: 6px;
+        x: root.width - self.width - root.scrollbar-margin;
+        y: root.scrollbar-margin;
+        width: root.scrollbar-size;
         height: root.v-track;
-        border-radius: 3px;
+        border-radius: root.scrollbar-radius;
         background: (v-ta.has-hover || v-ta.pressed || root.vertical-scrollbar-policy == ScrollBarPolicy.always-on)
-            ? #94a3b826
+            ? root.scrollbar-track-color
             : transparent;
 
         Rectangle {
-            visible: root.v-max > 0px;
+            visible: root.has-v-overflow;
             x: 0px;
-            y: root.v-max > 0px ? root.v-travel * max(0.0, min(1.0, -flickable.content-y / root.v-max)) : 0px;
+            y: root.has-v-overflow ? root.v-travel * max(0.0, min(1.0, -root.content-y / root.v-max)) : 0px;
             width: parent.width;
             height: root.v-thumb;
-            border-radius: 3px;
-            background: v-ta.pressed ? #64748b : (v-ta.has-hover ? #64748bcc : #94a3b899);
+            border-radius: root.scrollbar-radius;
+            background: v-ta.pressed ? root.scrollbar-thumb-active-color : (v-ta.has-hover ? root.scrollbar-thumb-hover-color : root.scrollbar-thumb-color);
         }
 
         v-ta := TouchArea {
-            enabled: root.enabled && root.v-max > 0px;
+            enabled: root.enabled && root.has-v-overflow;
             property <length> press-content-y: 0px;
             property <length> press-mouse-y: 0px;
             pointer-event(event) => {
                 if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
-                    self.press-content-y = flickable.content-y;
+                    self.press-content-y = root.content-y;
                     self.press-mouse-y = self.mouse-y;
                 }
             }
             moved => {
                 if (self.enabled && self.pressed && root.v-travel > 0px) {
-                    flickable.content-y = -max(
+                    let next-y = -max(
                         0px,
                         min(
                             root.v-max,
                             -self.press-content-y + (self.mouse-y - self.press-mouse-y) * (root.v-max / root.v-travel)
                         )
                     );
+                    if (next-y != root.content-y) {
+                        root.content-y = next-y;
+                        root.scrolled();
+                    }
                 }
             }
             scroll-event(event) => {
                 if (event.delta-y != 0px) {
-                    flickable.content-y = max(-root.v-max, min(0px, flickable.content-y + event.delta-y));
-                    return accept;
+                    let next-y = max(-root.v-max, min(0px, root.content-y + event.delta-y));
+                    if (next-y != root.content-y) {
+                        root.content-y = next-y;
+                        root.scrolled();
+                        return accept;
+                    }
                 }
-                reject
+                return reject;
             }
         }
     }
 
     if root.show-h-bar : Rectangle {
-        x: 2px;
-        y: root.height - self.height - 2px;
+        x: root.scrollbar-margin;
+        y: root.height - self.height - root.scrollbar-margin;
         width: root.h-track;
-        height: 6px;
-        border-radius: 3px;
+        height: root.scrollbar-size;
+        border-radius: root.scrollbar-radius;
         background: (h-ta.has-hover || h-ta.pressed || root.horizontal-scrollbar-policy == ScrollBarPolicy.always-on)
-            ? #94a3b826
+            ? root.scrollbar-track-color
             : transparent;
 
         Rectangle {
-            visible: root.h-max > 0px;
-            x: root.h-max > 0px ? root.h-travel * max(0.0, min(1.0, -flickable.content-x / root.h-max)) : 0px;
+            visible: root.has-h-overflow;
+            x: root.has-h-overflow ? root.h-travel * max(0.0, min(1.0, -root.content-x / root.h-max)) : 0px;
             y: 0px;
             width: root.h-thumb;
             height: parent.height;
-            border-radius: 3px;
-            background: h-ta.pressed ? #64748b : (h-ta.has-hover ? #64748bcc : #94a3b899);
+            border-radius: root.scrollbar-radius;
+            background: h-ta.pressed ? root.scrollbar-thumb-active-color : (h-ta.has-hover ? root.scrollbar-thumb-hover-color : root.scrollbar-thumb-color);
         }
 
         h-ta := TouchArea {
-            enabled: root.enabled && root.h-max > 0px;
+            enabled: root.enabled && root.has-h-overflow;
             property <length> press-content-x: 0px;
             property <length> press-mouse-x: 0px;
             pointer-event(event) => {
                 if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
-                    self.press-content-x = flickable.content-x;
+                    self.press-content-x = root.content-x;
                     self.press-mouse-x = self.mouse-x;
                 }
             }
             moved => {
                 if (self.enabled && self.pressed && root.h-travel > 0px) {
-                    flickable.content-x = -max(
+                    let next-x = -max(
                         0px,
                         min(
                             root.h-max,
                             -self.press-content-x + (self.mouse-x - self.press-mouse-x) * (root.h-max / root.h-travel)
                         )
                     );
+                    if (next-x != root.content-x) {
+                        root.content-x = next-x;
+                        root.scrolled();
+                    }
                 }
             }
             scroll-event(event) => {
                 if (event.delta-x != 0px) {
-                    flickable.content-x = max(-root.h-max, min(0px, flickable.content-x + event.delta-x));
-                    return accept;
+                    let next-x = max(-root.h-max, min(0px, root.content-x + event.delta-x));
+                    if (next-x != root.content-x) {
+                        root.content-x = next-x;
+                        root.scrolled();
+                        return accept;
+                    }
                 }
-                reject
+                return reject;
             }
         }
     }
@@ -2113,20 +2182,133 @@ class SlintConverter:
                     return "ScrollBarPolicy.as-needed"
                 return "ScrollBarPolicy.always-off"
 
-            scroll_props: list[SlintProperty] = [
-                SlintProperty(
-                    "horizontal-scrollbar-policy",
-                    _policy_for_axis(overflow_x),
-                    "raw",
-                ),
-                SlintProperty(
-                    "vertical-scrollbar-policy",
-                    _policy_for_axis(overflow_y),
-                    "raw",
-                ),
-            ]
+            scroll_node = SlintNode(
+                element="WebScrollView",
+                properties=[
+                    SlintProperty(
+                        "horizontal-scrollbar-policy",
+                        _policy_for_axis(overflow_x),
+                        "raw",
+                    ),
+                    SlintProperty(
+                        "vertical-scrollbar-policy",
+                        _policy_for_axis(overflow_y),
+                        "raw",
+                    ),
+                ],
+                children=[layout_node],
+            )
+            if overflow_x not in ("scroll", "auto"):
+                scroll_node.properties.append(
+                    SlintProperty("horizontal-scrolling-enabled", "false", "raw")
+                )
+            if overflow_y not in ("scroll", "auto"):
+                scroll_node.properties.append(
+                    SlintProperty("vertical-scrolling-enabled", "false", "raw")
+                )
+
+            # CSS-derived scrollbar styling (standard scrollbar-width/color + webkit pseudo-elements).
+            sb_width = styles.get("scrollbar-width", "").strip().lower()
+            if sb_width == "none":
+                _set_or_replace_prop(
+                    scroll_node,
+                    SlintProperty(
+                        "horizontal-scrollbar-policy",
+                        "ScrollBarPolicy.always-off",
+                        "raw",
+                    ),
+                )
+                _set_or_replace_prop(
+                    scroll_node,
+                    SlintProperty(
+                        "vertical-scrollbar-policy",
+                        "ScrollBarPolicy.always-off",
+                        "raw",
+                    ),
+                )
+            elif sb_width == "thin":
+                _set_or_replace_prop(
+                    scroll_node, SlintProperty("scrollbar-size", "6px", "raw")
+                )
+
+            sb_color = styles.get("scrollbar-color", "").strip()
+            if sb_color and sb_color.lower() != "auto":
+                parts = _split_top_level_spaces(sb_color)
+                if len(parts) >= 2:
+                    thumb_col, track_col = parts[0], parts[1]
+                    _set_or_replace_prop(
+                        scroll_node,
+                        SlintProperty("scrollbar-thumb-color", thumb_col, "raw"),
+                    )
+                    _set_or_replace_prop(
+                        scroll_node,
+                        SlintProperty("scrollbar-thumb-hover-color", thumb_col, "raw"),
+                    )
+                    _set_or_replace_prop(
+                        scroll_node,
+                        SlintProperty("scrollbar-thumb-active-color", thumb_col, "raw"),
+                    )
+                    _set_or_replace_prop(
+                        scroll_node,
+                        SlintProperty("scrollbar-track-color", track_col, "raw"),
+                    )
+
+            wk_bar = node.state_styles.get("scrollbar", {})
+            wk_size = wk_bar.get("width") or wk_bar.get("height")
+            if wk_size and wk_size not in ("auto", "none"):
+                _set_or_replace_prop(
+                    scroll_node, SlintProperty("scrollbar-size", wk_size, "raw")
+                )
+            wk_track = node.state_styles.get("scrollbar-track", {})
+            if "background" in wk_track:
+                _set_or_replace_prop(
+                    scroll_node,
+                    SlintProperty("scrollbar-track-color", wk_track["background"], "raw"),
+                )
+            wk_thumb = node.state_styles.get("scrollbar-thumb", {})
+            if "background" in wk_thumb:
+                _set_or_replace_prop(
+                    scroll_node,
+                    SlintProperty("scrollbar-thumb-color", wk_thumb["background"], "raw"),
+                )
+                _set_or_replace_prop(
+                    scroll_node,
+                    SlintProperty(
+                        "scrollbar-thumb-hover-color", wk_thumb["background"], "raw"
+                    ),
+                )
+                _set_or_replace_prop(
+                    scroll_node,
+                    SlintProperty(
+                        "scrollbar-thumb-active-color", wk_thumb["background"], "raw"
+                    ),
+                )
+            if "border-radius" in wk_thumb:
+                _set_or_replace_prop(
+                    scroll_node,
+                    SlintProperty("scrollbar-radius", wk_thumb["border-radius"], "raw"),
+                )
+            wk_thumb_hover = node.state_styles.get("scrollbar-thumb-hover", {})
+            if "background" in wk_thumb_hover:
+                _set_or_replace_prop(
+                    scroll_node,
+                    SlintProperty(
+                        "scrollbar-thumb-hover-color", wk_thumb_hover["background"], "raw"
+                    ),
+                )
+            wk_thumb_active = node.state_styles.get("scrollbar-thumb-active", {})
+            if "background" in wk_thumb_active:
+                _set_or_replace_prop(
+                    scroll_node,
+                    SlintProperty(
+                        "scrollbar-thumb-active-color",
+                        wk_thumb_active["background"],
+                        "raw",
+                    ),
+                )
+
             if overflow_x == "hidden" and overflow_y in ("scroll", "auto"):
-                scroll_props.append(
+                scroll_node.properties.append(
                     SlintProperty("content-width", "self.visible-width", "raw")
                 )
                 ctx.diagnostics.append(
@@ -2137,11 +2319,11 @@ class SlintConverter:
                     )
                 )
             elif overflow_y in ("scroll", "auto") and overflow_x not in ("scroll", "auto"):
-                scroll_props.append(
+                scroll_node.properties.append(
                     SlintProperty("content-width", "self.visible-width", "raw")
                 )
             elif overflow_y == "hidden" and overflow_x in ("scroll", "auto"):
-                scroll_props.append(
+                scroll_node.properties.append(
                     SlintProperty("content-height", "self.visible-height", "raw")
                 )
                 ctx.diagnostics.append(
@@ -2152,22 +2334,15 @@ class SlintConverter:
                     )
                 )
             elif overflow_x in ("scroll", "auto") and overflow_y not in ("scroll", "auto"):
-                scroll_props.append(
+                scroll_node.properties.append(
                     SlintProperty("content-height", "self.visible-height", "raw")
                 )
-
-            scroll_node = SlintNode(
-                element="WebScrollView",
-                properties=scroll_props,
-                children=[layout_node],
-            )
 
             def _apply_intrinsic_scroll_sizing(
                 target_box: SlintNode, inner_scroll: SlintNode
             ) -> None:
                 if (
-                    overflow_y in ("scroll", "auto")
-                    and _get_prop_value(target_box, "height") is None
+                    _get_prop_value(target_box, "height") is None
                     and _get_prop_value(target_box, "preferred-height") is None
                     and _get_prop_value(target_box, "vertical-stretch") is None
                 ):
@@ -2233,6 +2408,33 @@ class SlintConverter:
                             _set_or_replace_prop(
                                 inner_scroll,
                                 SlintProperty("horizontal-stretch", "0", "raw"),
+                            )
+
+                # Propagate inner WebScrollView preferred size onto an outer painted Rectangle
+                # so parent layouts respect intrinsic/max-height constraints.
+                if inner_scroll is not target_box:
+                    inner_pref_h = _get_prop_value(inner_scroll, "preferred-height")
+                    inner_pref_w = _get_prop_value(inner_scroll, "preferred-width")
+                    if inner_pref_h is not None or inner_pref_w is not None:
+                        if not inner_scroll.node_id:
+                            inner_scroll.node_id = ctx.next_id("scroll")
+                        if inner_pref_h is not None and _get_prop_value(target_box, "preferred-height") is None:
+                            _set_or_replace_prop(
+                                target_box,
+                                SlintProperty(
+                                    "preferred-height",
+                                    f"{inner_scroll.node_id}.preferred-height",
+                                    "raw",
+                                ),
+                            )
+                        if inner_pref_w is not None and _get_prop_value(target_box, "preferred-width") is None:
+                            _set_or_replace_prop(
+                                target_box,
+                                SlintProperty(
+                                    "preferred-width",
+                                    f"{inner_scroll.node_id}.preferred-width",
+                                    "raw",
+                                ),
                             )
 
             if (only_stretch_paint or only_box_paint) and not side_dividers and not overlay_nodes:

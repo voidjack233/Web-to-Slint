@@ -226,7 +226,8 @@ class TestLayoutsAndWrapping(unittest.TestCase):
             "        Rectangle {\n"
             "            background: #eee;\n"
             "            vertical-stretch: 0;\n"
-            "            WebScrollView {\n"
+            "            preferred-height: scroll-1.preferred-height;\n"
+            "            scroll-1 := WebScrollView {\n"
             "                horizontal-scrollbar-policy: ScrollBarPolicy.as-needed;\n"
             "                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;\n"
             "                preferred-height: self.natural-height;\n"
@@ -1549,7 +1550,7 @@ class TestVisualFidelityAndLayoutSemantics(unittest.TestCase):
             "(root.vertical-scrollbar-policy == ScrollBarPolicy.always-on)", code
         )
         self.assertIn(
-            "(root.vertical-scrollbar-policy == ScrollBarPolicy.as-needed && root.v-max > 1px)",
+            "(root.vertical-scrollbar-policy == ScrollBarPolicy.as-needed && root.has-v-overflow)",
             code,
         )
 
@@ -1587,10 +1588,92 @@ class TestVisualFidelityAndLayoutSemantics(unittest.TestCase):
         s3 = {p.name: p.value for p in scrolls[3].properties}
         self.assertEqual(s3["horizontal-scrollbar-policy"], "ScrollBarPolicy.always-on")
         self.assertEqual(s3["vertical-scrollbar-policy"], "ScrollBarPolicy.always-off")
+        self.assertEqual(s3["vertical-scrolling-enabled"], "false")
         self.assertEqual(s3["content-height"], "self.visible-height")
         self.assertEqual(s3["max-width"], "320px")
         self.assertEqual(s3["preferred-width"], "min(self.natural-width, 320px)")
         self.assertEqual(s3["horizontal-stretch"], "0")
+        self.assertEqual(s3["preferred-height"], "self.natural-height")
+        self.assertEqual(s3["vertical-stretch"], "0")
+
+    def test_webscrollview_boundary_propagation_and_css_scrollbar_styling(self) -> None:
+        html = """
+        <style>
+            .styled-scroll {
+                overflow-y: auto;
+                overflow-x: hidden;
+                max-height: 150px;
+                scrollbar-width: thin;
+                scrollbar-color: #2563eb #e2e8f0;
+            }
+            .styled-scroll::-webkit-scrollbar {
+                width: 8px;
+            }
+            .styled-scroll::-webkit-scrollbar-thumb {
+                background: #1d4ed8;
+                border-radius: 4px;
+            }
+            .styled-scroll::-webkit-scrollbar-thumb:hover {
+                background: #1e40af;
+            }
+            .hidden-bar {
+                overflow-y: auto;
+                scrollbar-width: none;
+            }
+            .painted-scroll {
+                background: #ffffff;
+                max-height: 120px;
+                overflow-y: auto;
+            }
+        </style>
+        <div class="styled-scroll"><p>Row 1</p></div>
+        <div class="hidden-bar"><p>Row 2</p></div>
+        <div class="painted-scroll"><p>Row 3</p></div>
+        """
+        result = compile_html(html)
+        code = result.code
+
+        # WebScrollView wraps a clipping viewport inside wheel-ta (avoiding Flickable
+        # boundary wheel-swallow) so rejected child wheel events bubble straight to the
+        # parent scroll container, and clamps stale offsets on resize.
+        self.assertNotIn("Flickable", code)
+        self.assertIn("wheel-ta := TouchArea {", code)
+        self.assertIn("viewport := Rectangle {", code)
+        self.assertLess(code.index("wheel-ta := TouchArea {"), code.index("viewport := Rectangle {"))
+        self.assertIn("changed v-max => {", code)
+        self.assertIn("changed h-max => {", code)
+        self.assertIn("in property <length> scrollbar-size: 6px;", code)
+        self.assertIn("in property <brush> scrollbar-thumb-color: #94a3b899;", code)
+        self.assertNotIn("preferred-width: 100%;\n    preferred-height: 100%;", code)
+
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+        scrolls = [n for n in nodes if n.element == "WebScrollView"]
+        self.assertEqual(len(scrolls), 3)
+
+        s0 = {p.name: p.value for p in scrolls[0].properties}
+        self.assertEqual(s0["scrollbar-size"], "8px")
+        self.assertEqual(s0["scrollbar-track-color"], "#e2e8f0")
+        self.assertEqual(s0["scrollbar-thumb-color"], "#1d4ed8")
+        self.assertEqual(s0["scrollbar-thumb-hover-color"], "#1e40af")
+        self.assertEqual(s0["scrollbar-radius"], "4px")
+        self.assertEqual(s0["horizontal-scrolling-enabled"], "false")
+
+        s1 = {p.name: p.value for p in scrolls[1].properties}
+        self.assertEqual(s1["vertical-scrollbar-policy"], "ScrollBarPolicy.always-off")
+        self.assertEqual(s1["horizontal-scrollbar-policy"], "ScrollBarPolicy.always-off")
+        self.assertEqual(s1["horizontal-scrolling-enabled"], "false")
+        self.assertNotIn("vertical-scrolling-enabled", s1)
+
+        painted_rect = next(
+            n
+            for n in nodes
+            if n.element == "Rectangle"
+            and any(p.name == "background" and p.value == "#ffffff" for p in n.properties)
+        )
+        pr_props = {p.name: p.value for p in painted_rect.properties}
+        self.assertTrue(
+            str(pr_props.get("preferred-height", "")).endswith(".preferred-height")
+        )
 
 
 if __name__ == "__main__":

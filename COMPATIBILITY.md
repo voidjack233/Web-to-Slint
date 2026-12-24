@@ -94,9 +94,20 @@ Legend:
 | `border`, `border-width`, `border-color`, `border-radius` (1/2/3/4-value) | Supported | Native `Rectangle` properties |
 | `border-top/right/bottom/left` | Approximated | Synthesized docked edge divider `Rectangle`s |
 | `border-style: dashed \| dotted \| double` | Approximated | Rendered solid + `info` diagnostic |
-| `overflow` / `overflow-x` / `overflow-y` (`hidden`, `scroll`, `auto`) | Supported | `clip: true` or `ScrollView` wrapper |
-| Mixed-axis overflow (`overflow-x: hidden; overflow-y: auto`) | Approximated | `ScrollView` with `viewport-width: self.visible-width` + `info` diagnostic |
+| `overflow` / `overflow-x` / `overflow-y` (`hidden`, `scroll`, `auto`) | Supported | `clip: true` or `WebScrollView` (clipping viewport + `TouchArea` wheel/drag overlay scrollbars with no layout shift, boundary wheel propagation to parent containers, resize offset clamping) |
+| `overflow: auto` vs `overflow: scroll` | Supported | `auto` uses `ScrollBarPolicy.as-needed` (hidden when content fits); `scroll` uses `ScrollBarPolicy.always-on` (track shown, thumb hidden when content fits) |
+| Mixed-axis overflow (`overflow-x: hidden; overflow-y: auto`) | Approximated | `WebScrollView` with `content-width: self.visible-width` and `horizontal-scrolling-enabled: false` + `info` diagnostic |
+| `scrollbar-width` (`thin` \| `none`), `scrollbar-color`, `::-webkit-scrollbar*` | Supported | Mapped to `WebScrollView` scrollbar size, radius, track, thumb, hover, and active properties (sensible defaults preserved) |
 | `opacity`, `visibility: hidden \| visible` | Supported | Mapped to `opacity` and `visible` |
+
+## Shared Slint Helper Components
+
+Emitted inline when used so generated `.slint` files stay self-contained:
+- `WebButton` — `Rectangle`-backed styled button with hover background, padding, and `clicked` callback
+- `WebTextInput` — `Rectangle`-backed single-line `TextInput` with placeholder, focus colors, and clipping
+- `WebSelect` — `Rectangle`-backed dropdown with `PopupWindow` item list and `selected` callback
+- `WebProgress` — `Rectangle`-backed progress bar with `fill-color` and clamped `[0, 1]` width
+- `WebScrollView` — clipping viewport + `TouchArea` scroll container (avoids `Flickable` boundary wheel-swallow) with overlay scrollbars, configurable track/thumb/dimension properties, boundary-aware wheel propagation, consistent overflow threshold (`> 1px`), and resize offset clamping
 
 ## HTML Elements & Inputs
 

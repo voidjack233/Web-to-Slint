@@ -19,6 +19,8 @@ INHERITED_PROPERTIES: frozenset[str] = frozenset(
         "visibility",
         "list-style",
         "list-style-type",
+        "scrollbar-color",
+        "scrollbar-width",
     }
 )
 
@@ -856,6 +858,11 @@ _STATE_PSEUDO_SUFFIXES: tuple[tuple[str, str], ...] = (
     ("::-webkit-progress-value", "progress-value"),
     ("::-webkit-progress-bar", "progress-bar"),
     ("::-moz-progress-bar", "progress-value"),
+    ("::-webkit-scrollbar-thumb:hover", "scrollbar-thumb-hover"),
+    ("::-webkit-scrollbar-thumb:active", "scrollbar-thumb-active"),
+    ("::-webkit-scrollbar-thumb", "scrollbar-thumb"),
+    ("::-webkit-scrollbar-track", "scrollbar-track"),
+    ("::-webkit-scrollbar", "scrollbar"),
     (":hover", "hover"),
     (":focus", "focus"),
 )
