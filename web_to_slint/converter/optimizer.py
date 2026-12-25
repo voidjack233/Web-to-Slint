@@ -119,6 +119,7 @@ _CUSTOM_COMPONENT_DEFAULTS: dict[str, dict[str, frozenset[str]]] = {
         "font-weight": frozenset({"400"}),
         "font-family": frozenset({""}),
         "input-type": frozenset({"text", "InputType.text"}),
+        "read-only": frozenset({"false"}),
         "normal-background": frozenset({"#ffffff"}),
         "normal-border-color": frozenset({"transparent"}),
         "pad-top": frozenset({"0px"}),

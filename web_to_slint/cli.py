@@ -60,6 +60,11 @@ def main():
         action="store_true",
         help="Opt in to translating vanilla JavaScript (<script> and local ES modules) into reactive IR",
     )
+    parser.add_argument(
+        "--enable-react",
+        action="store_true",
+        help="Opt in to translating React JSX/TSX source or React production bundles into reactive IR",
+    )
     args = parser.parse_args()
 
     html_path: Path = args.input
@@ -81,6 +86,7 @@ def main():
         output_path,
         window_constraints=wc,
         enable_js=args.enable_js,
+        enable_react=args.enable_react,
     )
     print(f"Translated {html_path.name} -> {output_path}")
 

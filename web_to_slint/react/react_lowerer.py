@@ -1,0 +1,1503 @@
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+from ..assets import format_slint_asset_path, is_remote_url, resolve_web_asset
+from ..ir import (
+    ConversionStrategy,
+    Diagnostic,
+    IRBinaryExpr,
+    IRCallbackDecl,
+    IRCallbackHandler,
+    IRChild,
+    IRComponent,
+    IRComponentInstance,
+    IRConditionalNode,
+    IRConstDecl,
+    IRDerivedDecl,
+    IRDocument,
+    IRExpr,
+    IRListLiteralExpr,
+    IRLiteralExpr,
+    IRNode,
+    IRPropDecl,
+    IRRepeatNode,
+    IRSlotNode,
+    IRStateDecl,
+    IRStruct,
+    IRStructField,
+    IRStructLiteralExpr,
+    IRTemplateExpr,
+    IRTernaryExpr,
+    IRType,
+    IRUnaryExpr,
+    IRUnsupportedExpr,
+    IRVarRefExpr,
+)
+from ..ir import IRAssetExpr
+from ..javascript.expression_lowerer import (
+    JSLoweringEnv,
+    contains_unsupported,
+    lower_js_condition,
+    lower_js_expr,
+)
+from ..javascript.script_ast import (
+    JSArrayLiteral,
+    JSArrowFunc,
+    JSBinaryExpr,
+    JSCallExpr,
+    JSExpr,
+    JSExprStmt,
+    JSFuncDecl,
+    JSIdent,
+    JSLiteral,
+    JSMemberExpr,
+    JSObjectLiteral,
+    JSTemplateLiteral,
+    JSTernaryExpr,
+    JSUnaryExpr,
+    JSVarDecl,
+    SourceSpan,
+)
+from ..javascript.type_infer import unify_types
+from ..parser import apply_css_to_ir, resolve_dynamic_classes_on_ir
+from ..registry import Registry, strategy_for_role
+from .react_ast import (
+    ReactAppModel,
+    ReactChild,
+    ReactComponentDef,
+    ReactElementNode,
+    ReactExpr,
+    ReactExprChild,
+    ReactFragmentNode,
+    ReactPropParam,
+    ReactTextNode,
+)
+from .state_model import HandlerStateEnv, lower_react_event_handler
+
+_UNITLESS_CSS_PROPS = frozenset(
+    {
+        "opacity",
+        "z-index",
+        "font-weight",
+        "line-height",
+        "flex-grow",
+        "flex-shrink",
+        "order",
+        "flex",
+    }
+)
+
+_REACT_EVENT_MAP = {
+    "onClick": "click",
+    "onSubmit": "submit",
+}
+
+_CAMEL_RE = re.compile(r"([A-Z])")
+_HTML_ATTR_MAP = {
+    "htmlFor": "for",
+    "tabIndex": "tabindex",
+    "readOnly": "readonly",
+    "autoFocus": "autofocus",
+    "maxLength": "maxlength",
+    "minLength": "minlength",
+    "colSpan": "colspan",
+    "rowSpan": "rowspan",
+}
+
+
+def _camel_to_kebab(name: str) -> str:
+    if name.startswith("Webkit") or name.startswith("Moz") or name.startswith("ms"):
+        name = "-" + name
+    return _CAMEL_RE.sub(r"-\1", name).lower()
+
+
+def _infer_constant_expr(
+    expr: JSExpr,
+    asset_bindings: dict[str, Path],
+    output_dir: Path | None,
+    struct_registry: dict[str, IRStruct],
+    struct_hint_name: str,
+) -> tuple[IRExpr, IRType] | None:
+    if isinstance(expr, JSLiteral):
+        if expr.kind == "int":
+            return IRLiteralExpr(int(expr.value or 0), IRType.int()), IRType.int()
+        if expr.kind == "float":
+            return IRLiteralExpr(float(expr.value or 0.0), IRType.float()), IRType.float()
+        if expr.kind == "string":
+            return IRLiteralExpr(str(expr.value or ""), IRType.string()), IRType.string()
+        if expr.kind == "bool":
+            return IRLiteralExpr(bool(expr.value), IRType.bool()), IRType.bool()
+        if expr.kind in ("null", "undefined"):
+            return IRLiteralExpr(None, IRType.unknown()), IRType.unknown()
+    if isinstance(expr, JSUnaryExpr) and expr.op in ("-", "+") and isinstance(expr.arg, JSLiteral):
+        if expr.arg.kind == "int":
+            val = int(expr.arg.value or 0)
+            return IRLiteralExpr(-val if expr.op == "-" else val, IRType.int()), IRType.int()
+        if expr.arg.kind == "float":
+            val_f = float(expr.arg.value or 0.0)
+            return IRLiteralExpr(-val_f if expr.op == "-" else val_f, IRType.float()), IRType.float()
+    if isinstance(expr, JSIdent) and expr.name in asset_bindings:
+        fmt = format_slint_asset_path(asset_bindings[expr.name], output_dir)
+        return IRAssetExpr(fmt), IRType.image()
+    if isinstance(expr, JSObjectLiteral):
+        fields_expr: dict[str, IRExpr] = {}
+        fields_type: dict[str, IRType] = {}
+        for k, v in expr.entries:
+            sub = _infer_constant_expr(v, asset_bindings, output_dir, struct_registry, f"{struct_hint_name}_{k}")
+            if sub is None:
+                return None
+            fields_expr[k] = sub[0]
+            fields_type[k] = sub[1]
+        s_name = _register_struct(struct_hint_name, fields_type, struct_registry)
+        return IRStructLiteralExpr(s_name, fields_expr), IRType.struct_ref(s_name)
+    if isinstance(expr, JSArrayLiteral):
+        if not expr.elements:
+            return IRListLiteralExpr([], IRType.unknown()), IRType.list_of(IRType.unknown())
+        if all(isinstance(el, JSObjectLiteral) for el in expr.elements):
+            all_keys: list[str] = []
+            merged_types: dict[str, IRType] = {}
+            rows: list[dict[str, IRExpr]] = []
+            for el in expr.elements:
+                assert isinstance(el, JSObjectLiteral)
+                row_map: dict[str, IRExpr] = {}
+                for k, v in el.entries:
+                    sub = _infer_constant_expr(v, asset_bindings, output_dir, struct_registry, f"{struct_hint_name}_{k}")
+                    if sub is None:
+                        return None
+                    row_map[k] = sub[0]
+                    if k not in merged_types:
+                        all_keys.append(k)
+                        merged_types[k] = sub[1]
+                    else:
+                        merged_types[k] = unify_types(merged_types[k], sub[1])
+                rows.append(row_map)
+            s_name = _register_struct(struct_hint_name, {k: merged_types[k] for k in all_keys}, struct_registry)
+            items = [IRStructLiteralExpr(s_name, r) for r in rows]
+            return IRListLiteralExpr(items, IRType.struct_ref(s_name)), IRType.list_of(IRType.struct_ref(s_name))
+        items_out: list[IRExpr] = []
+        elem_t: IRType | None = None
+        for el in expr.elements:
+            sub = _infer_constant_expr(el, asset_bindings, output_dir, struct_registry, f"{struct_hint_name}Item")
+            if sub is None:
+                return None
+            items_out.append(sub[0])
+            elem_t = sub[1] if elem_t is None else unify_types(elem_t, sub[1])
+        et = elem_t or IRType.unknown()
+        return IRListLiteralExpr(items_out, et), IRType.list_of(et)
+    return None
+
+
+def _register_struct(
+    hint: str,
+    field_types: dict[str, IRType],
+    struct_registry: dict[str, IRStruct],
+) -> str:
+    clean = re.sub(r"[^A-Za-z0-9]+", " ", hint).title().replace(" ", "") or "Item"
+    if not clean[0].isalpha():
+        clean = "Item" + clean
+    sig = tuple((k, v.kind, v.struct_name) for k, v in field_types.items())
+    for nm, st in struct_registry.items():
+        st_sig = tuple((f.name, f.field_type.kind, f.field_type.struct_name) for f in st.fields)
+        if st_sig == sig:
+            return nm
+    cand = clean
+    idx = 2
+    while cand in struct_registry:
+        cand = f"{clean}{idx}"
+        idx += 1
+    struct_registry[cand] = IRStruct(
+        name=cand,
+        fields=[IRStructField(k, v) for k, v in field_types.items()],
+    )
+    return cand
+
+
+def _strategy_for_tag(tag: str, registry: Registry) -> tuple[str | None, ConversionStrategy]:
+    spec = registry.get_element(tag.lower())
+    if spec is None:
+        return None, ConversionStrategy.UNKNOWN
+    role = spec.get("role")
+    return role, strategy_for_role(role)
+
+
+def _extract_classname_parts(
+    expr: ReactExpr,
+    eval_expr: Any,
+    diag_fn: Any,
+) -> tuple[list[str], list[tuple[IRExpr, list[str]]]]:
+    """Split a JSX className expression into static base classes and dynamic toggles."""
+    if isinstance(expr, JSLiteral) and expr.kind == "string":
+        return str(expr.value or "").split(), []
+    if isinstance(expr, JSTernaryExpr):
+        cond_ir, _ = eval_expr(expr.test, is_condition=True)
+        if contains_unsupported(cond_ir):
+            diag_fn("warning", "unsupported dynamic className condition", expr.span)
+            return [], []
+        t_static, t_dyn = _extract_classname_parts(expr.consequent, eval_expr, diag_fn)
+        f_static, f_dyn = _extract_classname_parts(expr.alternate, eval_expr, diag_fn)
+        dyn: list[tuple[IRExpr, list[str]]] = []
+        common = [c for c in t_static if c in f_static]
+        t_only = [c for c in t_static if c not in common]
+        f_only = [c for c in f_static if c not in common]
+        if t_only:
+            dyn.append((cond_ir, t_only))
+        if f_only:
+            dyn.append((IRUnaryExpr("!", cond_ir), f_only))
+        for dc, dcls in t_dyn:
+            dyn.append((IRBinaryExpr("&&", cond_ir, dc), dcls))
+        for dc, dcls in f_dyn:
+            dyn.append((IRBinaryExpr("&&", IRUnaryExpr("!", cond_ir), dc), dcls))
+        return common, dyn
+    if isinstance(expr, JSTemplateLiteral):
+        static_cls: list[str] = []
+        dyn_cls: list[tuple[IRExpr, list[str]]] = []
+        for part in expr.parts:
+            if isinstance(part, str):
+                static_cls.extend(part.split())
+            else:
+                ps, pd = _extract_classname_parts(part, eval_expr, diag_fn)
+                static_cls.extend(ps)
+                dyn_cls.extend(pd)
+        return static_cls, dyn_cls
+    if isinstance(expr, JSBinaryExpr) and expr.op == "&&":
+        cond_ir, _ = eval_expr(expr.left, is_condition=True)
+        if not contains_unsupported(cond_ir):
+            rs, rd = _extract_classname_parts(expr.right, eval_expr, diag_fn)
+            out_dyn: list[tuple[IRExpr, list[str]]] = []
+            if rs:
+                out_dyn.append((cond_ir, rs))
+            for dc, dcls in rd:
+                out_dyn.append((IRBinaryExpr("&&", cond_ir, dc), dcls))
+            return [], out_dyn
+    if isinstance(expr, JSCallExpr) and isinstance(expr.callee, JSMemberExpr) and expr.callee.prop == "join":
+        arr = expr.callee.obj
+        if isinstance(arr, JSCallExpr) and isinstance(arr.callee, JSMemberExpr) and arr.callee.prop == "filter":
+            arr = arr.callee.obj
+        if isinstance(arr, JSArrayLiteral):
+            static_all: list[str] = []
+            dyn_all: list[tuple[IRExpr, list[str]]] = []
+            for el in arr.elements:
+                es, ed = _extract_classname_parts(el, eval_expr, diag_fn)
+                static_all.extend(es)
+                dyn_all.extend(ed)
+            return static_all, dyn_all
+    if isinstance(expr, JSLiteral) and expr.kind in ("null", "undefined", "bool"):
+        return [], []
+    diag_fn("warning", "unsupported dynamic className expression", getattr(expr, "span", None))
+    return [], []
+
+
+def _format_style_literal(prop_kebab: str, expr: JSExpr) -> str | None:
+    if isinstance(expr, JSLiteral):
+        if expr.kind == "string":
+            return str(expr.value)
+        if expr.kind in ("int", "float"):
+            num = expr.value
+            num_s = str(int(num)) if isinstance(num, int) or float(num).is_integer() else f"{float(num):g}"
+            return num_s if prop_kebab in _UNITLESS_CSS_PROPS else f"{num_s}px"
+    return None
+
+
+def _is_direct_setter_handler(
+    handler: ReactExpr | None,
+    target_state: str,
+    setter_to_state: dict[str, str],
+) -> tuple[bool, bool]:
+    """Return (is_direct_passthrough, has_extra_side_effects) for controlled input detection."""
+    if not isinstance(handler, JSArrowFunc):
+        return False, True
+    stmts = (
+        handler.body
+        if isinstance(handler.body, list)
+        else [JSExprStmt(handler.body, handler.span)]
+    )
+    ev_param = handler.params[0] if handler.params else None
+    matched_set = False
+    extra = False
+    for st in stmts:
+        if not isinstance(st, JSExprStmt) or not isinstance(st.expr, JSCallExpr):
+            extra = True
+            continue
+        call = st.expr
+        if (
+            isinstance(call.callee, JSIdent)
+            and setter_to_state.get(call.callee.name) == target_state
+            and len(call.args) == 1
+        ):
+            a0 = call.args[0]
+            if (
+                ev_param
+                and isinstance(a0, JSMemberExpr)
+                and not a0.computed
+                and a0.prop in ("value", "checked")
+                and isinstance(a0.obj, JSMemberExpr)
+                and not a0.obj.computed
+                and a0.obj.prop == "target"
+                and isinstance(a0.obj.obj, JSIdent)
+                and a0.obj.obj.name == ev_param
+            ):
+                matched_set = True
+                continue
+            extra = True
+        else:
+            extra = True
+    return matched_set and not extra, extra
+
+
+def _infer_prop_types_from_calls(
+    model: ReactAppModel,
+    struct_registry: dict[str, IRStruct],
+    output_dir: Path | None,
+    registry: Registry,
+) -> dict[str, dict[str, IRType]]:
+    """Collect coarse prop type hints from parent JSX call sites (before lowering)."""
+    call_prop_types: dict[str, dict[str, IRType]] = {}
+
+    def _guess_expr(e: ReactExpr) -> IRType:
+        if isinstance(e, JSLiteral):
+            return {
+                "int": IRType.int(),
+                "float": IRType.float(),
+                "string": IRType.string(),
+                "bool": IRType.bool(),
+            }.get(e.kind, IRType.unknown())
+        if isinstance(e, JSIdent) and e.name in model.asset_bindings:
+            return IRType.image()
+        if isinstance(e, JSIdent) and e.name in model.module_constants:
+            c_res = _infer_constant_expr(
+                model.module_constants[e.name][0],
+                model.asset_bindings,
+                output_dir,
+                struct_registry,
+                e.name,
+            )
+            if c_res is not None:
+                return c_res[1]
+        if isinstance(e, JSArrowFunc):
+            return IRType.void()
+        return IRType.unknown()
+
+    def _visit(child: ReactChild | None, local_state_types: dict[str, IRType]) -> None:
+        if isinstance(child, ReactFragmentNode):
+            for c in child.children:
+                _visit(c, local_state_types)
+        elif isinstance(child, ReactElementNode):
+            if child.is_component and child.tag in model.components:
+                bucket = call_prop_types.setdefault(child.tag, {})
+                for pk, pv in child.props.items():
+                    if pk == "children":
+                        continue
+                    if isinstance(pv, JSIdent) and pv.name in local_state_types:
+                        t = local_state_types[pv.name]
+                    else:
+                        t = _guess_expr(pv)
+                    if t.kind != "unknown":
+                        bucket[pk] = unify_types(bucket[pk], t) if pk in bucket else t
+            for c in child.children:
+                _visit(c, local_state_types)
+            for pv in child.props.values():
+                if isinstance(pv, (ReactElementNode, ReactFragmentNode)):
+                    _visit(pv, local_state_types)
+        elif isinstance(child, ReactExprChild):
+            e = child.expr
+            if isinstance(e, JSTernaryExpr):
+                if isinstance(e.consequent, (ReactElementNode, ReactFragmentNode)):
+                    _visit(e.consequent, local_state_types)
+                if isinstance(e.alternate, (ReactElementNode, ReactFragmentNode)):
+                    _visit(e.alternate, local_state_types)
+            elif isinstance(e, JSBinaryExpr) and isinstance(e.right, (ReactElementNode, ReactFragmentNode)):
+                _visit(e.right, local_state_types)
+            elif isinstance(e, JSCallExpr) and isinstance(e.callee, JSMemberExpr) and e.callee.prop == "map":
+                if e.args and isinstance(e.args[0], JSArrowFunc):
+                    b = e.args[0].body
+                    if isinstance(b, (ReactElementNode, ReactFragmentNode)):
+                        _visit(b, local_state_types)
+
+    for comp in model.components.values():
+        st_types: dict[str, IRType] = {}
+        for h in comp.state_hooks:
+            t = h.type_hint or _guess_expr(h.initial_expr)
+            if isinstance(h.initial_expr, JSLiteral) and h.initial_expr.kind == "int":
+                t = IRType.int()
+            st_types[h.state_name] = t
+        for ret in comp.returns:
+            _visit(ret.value, st_types)
+    return call_prop_types
+
+
+def _collect_props_object_params(comp: ReactComponentDef) -> list[ReactPropParam]:
+    """Infer ReactPropParam entries when a component uses a single `props` parameter."""
+    obj_name = comp.props_object_name
+    if not obj_name or comp.params:
+        return list(comp.params)
+    seen: list[str] = []
+
+    def _rec_expr(e: Any) -> None:
+        if isinstance(e, JSMemberExpr) and not e.computed:
+            if isinstance(e.obj, JSIdent) and e.obj.name == obj_name:
+                if e.prop not in seen:
+                    seen.append(e.prop)
+                return
+            _rec_expr(e.obj)
+        elif isinstance(e, JSCallExpr):
+            _rec_expr(e.callee)
+            for a in e.args:
+                _rec_expr(a)
+        elif isinstance(e, JSBinaryExpr):
+            _rec_expr(e.left)
+            _rec_expr(e.right)
+        elif isinstance(e, JSUnaryExpr):
+            _rec_expr(e.arg)
+        elif isinstance(e, JSTernaryExpr):
+            _rec_expr(e.test)
+            _rec_expr(e.consequent)
+            _rec_expr(e.alternate)
+        elif isinstance(e, JSTemplateLiteral):
+            for p in e.parts:
+                if not isinstance(p, str):
+                    _rec_expr(p)
+        elif isinstance(e, JSArrayLiteral):
+            for el in e.elements:
+                _rec_expr(el)
+        elif isinstance(e, JSObjectLiteral):
+            for _, v in e.entries:
+                _rec_expr(v)
+        elif isinstance(e, JSArrowFunc):
+            if isinstance(e.body, list):
+                for st in e.body:
+                    _rec_stmt(st)
+            else:
+                _rec_expr(e.body)
+        elif isinstance(e, ReactElementNode):
+            for pv in e.props.values():
+                _rec_expr(pv)
+            if e.key_expr is not None:
+                _rec_expr(e.key_expr)
+            for ch in e.children:
+                _rec_child(ch)
+        elif isinstance(e, ReactFragmentNode):
+            for ch in e.children:
+                _rec_child(ch)
+
+    def _rec_child(ch: ReactChild | None) -> None:
+        if isinstance(ch, ReactExprChild):
+            _rec_expr(ch.expr)
+        elif isinstance(ch, (ReactElementNode, ReactFragmentNode)):
+            _rec_expr(ch)
+
+    def _rec_stmt(st: Any) -> None:
+        for attr in ("init", "expr", "test", "value"):
+            if hasattr(st, attr):
+                v = getattr(st, attr)
+                if v is not None:
+                    _rec_expr(v)
+        for attr in ("consequent", "alternate", "body"):
+            if hasattr(st, attr):
+                v = getattr(st, attr)
+                if isinstance(v, list):
+                    for sub in v:
+                        _rec_stmt(sub)
+
+    for h in comp.state_hooks:
+        _rec_expr(h.initial_expr)
+    for st in comp.local_stmts:
+        _rec_stmt(st)
+    for fn in comp.helpers.values():
+        _rec_stmt(fn)
+    for ret in comp.returns:
+        if ret.condition is not None:
+            _rec_expr(ret.condition)
+        _rec_child(ret.value)
+
+    return [
+        ReactPropParam(
+            name=p_nm,
+            local_name=p_nm,
+            type_hint=comp.props_type_hints.get(p_nm),
+            callback_param_types=comp.callback_type_hints[p_nm][0]
+            if p_nm in comp.callback_type_hints
+            else None,
+            callback_return_type=comp.callback_type_hints[p_nm][1]
+            if p_nm in comp.callback_type_hints
+            else None,
+            is_children=(p_nm == "children"),
+            span=comp.span,
+        )
+        for p_nm in seen
+    ]
+
+
+class _ComponentLowerer:
+    def __init__(
+        self,
+        model: ReactAppModel,
+        registry: Registry,
+        output_dir: Path | None,
+        struct_registry: dict[str, IRStruct],
+        const_decls: dict[str, tuple[IRConstDecl, IRExpr, IRType]],
+        inferred_call_props: dict[str, dict[str, IRType]],
+        diagnostics: list[Diagnostic],
+    ):
+        self.model = model
+        self.registry = registry
+        self.output_dir = output_dir
+        self.struct_registry = struct_registry
+        self.const_decls = const_decls
+        self.inferred_call_props = inferred_call_props
+        self.diagnostics = diagnostics
+        self.seen_diags: set[tuple[str, str | None, int | None, int | None, str]] = set()
+        self.comp_callback_info: dict[str, dict[str, tuple[list[IRType], IRType | None]]] = {}
+
+    def diag(
+        self,
+        level: str,
+        message: str,
+        span: SourceSpan | None = None,
+        tag: str | None = None,
+    ) -> None:
+        norm = "warning" if level != "info" else "info"
+        src = span.file if span else None
+        ln = span.line if span else None
+        col = span.column if span else None
+        key = (norm, src, ln, col, message)
+        if key in self.seen_diags:
+            return
+        self.seen_diags.add(key)
+        self.diagnostics.append(
+            Diagnostic(level=norm, message=message, tag=tag, source=src, line=ln, column=col)
+        )
+
+    def _infer_state_type(self, init_expr: JSExpr, hint: IRType | None) -> tuple[IRExpr, IRType]:
+        if isinstance(init_expr, JSLiteral):
+            if init_expr.kind == "int":
+                return IRLiteralExpr(int(init_expr.value or 0), IRType.int()), IRType.int()
+            if init_expr.kind == "float":
+                return IRLiteralExpr(float(init_expr.value or 0.0), IRType.float()), IRType.float()
+            if init_expr.kind == "string":
+                return IRLiteralExpr(str(init_expr.value or ""), IRType.string()), IRType.string()
+            if init_expr.kind == "bool":
+                return IRLiteralExpr(bool(init_expr.value), IRType.bool()), IRType.bool()
+            if init_expr.kind in ("null", "undefined") and hint is not None:
+                return IRLiteralExpr(None, hint), hint
+        res = _infer_constant_expr(
+            init_expr, self.model.asset_bindings, self.output_dir, self.struct_registry, "State"
+        )
+        if res is not None:
+            if hint is not None and res[1].kind == "int" and hint.kind == "float":
+                return res[0], IRType.int()
+            return res
+        t = hint or IRType.unknown()
+        return IRUnsupportedExpr(str(init_expr)[:60], "unsupported useState initializer", t, reported=True), t
+
+    def lower_component(
+        self,
+        comp: ReactComponentDef,
+        *,
+        is_root: bool = False,
+    ) -> tuple[
+        list[IRPropDecl],
+        list[IRStateDecl],
+        list[IRDerivedDecl],
+        list[IRCallbackDecl],
+        list[IRConstDecl],
+        IRNode,
+    ]:
+        for h_name, h_span in comp.unsupported_hooks:
+            self.diag(
+                "warning",
+                f"unsupported React hook '{h_name}()' in component '{comp.name}'",
+                h_span,
+            )
+
+        state_decls: list[IRStateDecl] = []
+        state_order: list[str] = []
+        state_types: dict[str, IRType] = {}
+        setter_to_state: dict[str, str] = {}
+        scratch_decls: list[IRStateDecl] = []
+        scratch_counter = 0
+
+        def _alloc_scratch(base: str, vtype: IRType, init_e: IRExpr) -> str:
+            nonlocal scratch_counter
+            scratch_counter += 1
+            nm = f"__{base}_{scratch_counter}"
+            while nm in state_types:
+                scratch_counter += 1
+                nm = f"__{base}_{scratch_counter}"
+            decl = IRStateDecl(nm, vtype, init_e, visibility="private")
+            scratch_decls.append(decl)
+            state_types[nm] = vtype
+            return nm
+
+        for hook in comp.state_hooks:
+            init_ir, s_type = self._infer_state_type(hook.initial_expr, hook.type_hint)
+            if s_type.kind == "unknown":
+                self.diag(
+                    "warning",
+                    f"could not infer Slint type for useState '{hook.state_name}' in '{comp.name}'",
+                    hook.span,
+                )
+            state_decls.append(IRStateDecl(hook.state_name, s_type, init_ir, visibility="in-out"))
+            state_order.append(hook.state_name)
+            state_types[hook.state_name] = s_type
+            setter_to_state[hook.setter_name] = hook.state_name
+
+        # Classify props vs callbacks vs children slot.
+        prop_decls: list[IRPropDecl] = []
+        callback_decls: list[IRCallbackDecl] = []
+        prop_bindings: dict[str, tuple[IRExpr, IRType]] = {}
+        callback_names: set[str] = set()
+        cb_sigs: dict[str, tuple[list[IRType], IRType | None]] = {}
+        local_to_prop_name: dict[str, str] = {}
+        call_hints = self.inferred_call_props.get(comp.name, {})
+        effective_params = _collect_props_object_params(comp)
+
+        for pp in effective_params:
+            if pp.is_children:
+                continue
+            is_cb = (
+                pp.callback_param_types is not None
+                or pp.name in comp.callback_type_hints
+                or (pp.name.startswith("on") and len(pp.name) > 2 and pp.name[2].isupper())
+            )
+            if is_cb:
+                p_types = pp.callback_param_types or (
+                    comp.callback_type_hints[pp.name][0] if pp.name in comp.callback_type_hints else []
+                )
+                r_type = pp.callback_return_type or (
+                    comp.callback_type_hints[pp.name][1] if pp.name in comp.callback_type_hints else None
+                )
+                callback_decls.append(IRCallbackDecl(pp.name, list(p_types), r_type))
+                callback_names.add(pp.name)
+                cb_sigs[pp.name] = (list(p_types), r_type)
+                local_to_prop_name[pp.local_name] = pp.name
+            else:
+                def_ir: IRExpr | None = None
+                def_t = IRType.unknown()
+                if pp.default_expr is not None:
+                    res = _infer_constant_expr(
+                        pp.default_expr,
+                        self.model.asset_bindings,
+                        self.output_dir,
+                        self.struct_registry,
+                        pp.name,
+                    )
+                    if res is not None:
+                        def_ir, def_t = res
+                p_type = pp.type_hint or call_hints.get(pp.name) or def_t
+                if pp.type_hint and pp.type_hint.kind == "float" and def_t.kind == "int":
+                    p_type = IRType.int()
+                if p_type.kind == "unknown":
+                    p_type = IRType.string()
+                    self.diag(
+                        "info",
+                        f"prop '{pp.name}' on component '{comp.name}' defaulted to string type",
+                        pp.span,
+                    )
+                prop_decls.append(IRPropDecl(pp.name, p_type, def_ir, visibility="in"))
+                prop_bindings[pp.local_name] = (IRVarRefExpr("prop", pp.name), p_type)
+                if pp.local_name != pp.name:
+                    prop_bindings[pp.name] = (IRVarRefExpr("prop", pp.name), p_type)
+
+        self.comp_callback_info[comp.name] = cb_sigs
+
+        # Build shared JSLoweringEnv for pure expressions & derived values.
+        js_env = JSLoweringEnv(
+            state_vars=dict(state_types),
+            const_vars={k: t for k, (_, _, t) in self.const_decls.items()},
+            diagnostics=self.diagnostics,
+            seen_diagnostics=self.seen_diags,
+        )
+        for k, (_, _, t) in self.const_decls.items():
+            js_env.local_exprs[k] = (IRVarRefExpr("const", k), t)
+        for a_nm, a_path in self.model.asset_bindings.items():
+            fmt_a = format_slint_asset_path(a_path, self.output_dir)
+            js_env.local_exprs[a_nm] = (IRAssetExpr(fmt_a), IRType.image())
+        for p_nm, (p_e, p_t) in prop_bindings.items():
+            js_env.local_exprs[p_nm] = (p_e, p_t)
+        for s_nm, s_t in state_types.items():
+            js_env.local_exprs[s_nm] = (IRVarRefExpr("state", s_nm), s_t)
+
+        # Lower pure local const declarations to IRDerivedDecl.
+        derived_decls: list[IRDerivedDecl] = []
+        derived_bindings: dict[str, tuple[IRExpr, IRType]] = {}
+        local_jsx_vars: dict[str, ReactChild] = {}
+        for st in comp.local_stmts:
+            if isinstance(st, JSVarDecl) and st.init is not None:
+                if isinstance(st.init, (ReactElementNode, ReactFragmentNode)):
+                    local_jsx_vars[st.name] = st.init
+                    continue
+                val_ir, val_t = lower_js_expr(st.init, js_env)
+                if contains_unsupported(val_ir) or val_t.kind == "unknown":
+                    self.diag(
+                        "warning",
+                        f"unsupported local declaration '{st.name}' in component '{comp.name}'",
+                        st.span,
+                    )
+                    continue
+                derived_decls.append(IRDerivedDecl(st.name, val_t, val_ir, visibility="private"))
+                derived_bindings[st.name] = (IRVarRefExpr("derived", st.name), val_t)
+                js_env.local_exprs[st.name] = (IRVarRefExpr("derived", st.name), val_t)
+            else:
+                self.diag(
+                    "warning",
+                    f"unsupported statement in component '{comp.name}' body",
+                    getattr(st, "span", comp.span),
+                )
+
+        # Combined helpers (component-local override module-local).
+        helpers: dict[str, JSFuncDecl | JSArrowFunc] = dict(self.model.module_functions)
+        helpers.update(comp.helpers)
+
+        state_env = HandlerStateEnv(
+            state_order=state_order,
+            state_types=state_types,
+            setter_to_state=setter_to_state,
+            callback_names=callback_names,
+            prop_bindings=prop_bindings,
+            derived_bindings=derived_bindings,
+            helpers=helpers,
+            alloc_scratch=_alloc_scratch,
+            props_object_name=comp.props_object_name,
+        )
+
+        # Determine component-local constants referenced directly.
+        used_consts = [d for d, _, _ in self.const_decls.values()]
+
+        def _make_eval(extra_loop: dict[str, tuple[IRExpr, IRType]]):
+            def _resolve_struct_member(
+                expr: ReactExpr,
+            ) -> tuple[IRExpr, IRType] | None:
+                if not isinstance(expr, JSMemberExpr) or expr.computed:
+                    return None
+                base_res = _resolve_struct_member(expr.obj)
+                if base_res is None:
+                    if isinstance(expr.obj, JSIdent):
+                        if expr.obj.name in extra_loop:
+                            base_res = extra_loop[expr.obj.name]
+                        elif expr.obj.name in prop_bindings:
+                            base_res = prop_bindings[expr.obj.name]
+                        elif expr.obj.name in state_types:
+                            base_res = (IRVarRefExpr("state", expr.obj.name), state_types[expr.obj.name])
+                        elif expr.obj.name in self.const_decls:
+                            base_res = (IRVarRefExpr("const", expr.obj.name), self.const_decls[expr.obj.name][2])
+                if base_res is None:
+                    return None
+                base_ir, base_t = base_res
+                if (
+                    isinstance(base_ir, IRVarRefExpr)
+                    and base_t.kind == "struct"
+                    and base_t.struct_name
+                    and base_t.struct_name in self.struct_registry
+                ):
+                    st_def = self.struct_registry[base_t.struct_name]
+                    for fld in st_def.fields:
+                        if fld.name == expr.prop:
+                            return (
+                                IRVarRefExpr(base_ir.scope, base_ir.name, base_ir.field_path + (expr.prop,)),
+                                fld.field_type,
+                            )
+                return None
+
+            def _eval(expr: ReactExpr, *, is_condition: bool = False) -> tuple[IRExpr, IRType]:
+                if isinstance(expr, JSIdent) and expr.name in self.model.asset_bindings:
+                    fmt = format_slint_asset_path(
+                        self.model.asset_bindings[expr.name], self.output_dir
+                    )
+                    return IRAssetExpr(fmt), IRType.image()
+                s_mem = _resolve_struct_member(expr)
+                if s_mem is not None:
+                    return s_mem
+                if isinstance(expr, JSTemplateLiteral):
+                    parts_ir: list[str | IRExpr] = []
+                    for part in expr.parts:
+                        if isinstance(part, str):
+                            parts_ir.append(part)
+                        else:
+                            pir, _ = _eval(part)
+                            parts_ir.append(pir)
+                    return IRTemplateExpr(parts_ir), IRType.string()
+                prev = dict(js_env.local_exprs)
+                try:
+                    js_env.local_exprs.update(extra_loop)
+                    if is_condition:
+                        return lower_js_condition(expr, js_env)  # type: ignore[arg-type]
+                    return lower_js_expr(expr, js_env)  # type: ignore[arg-type]
+                finally:
+                    js_env.local_exprs = prev
+
+            return _eval
+
+        def _lower_children_list(
+            children: list[ReactChild],
+            extra_loop: dict[str, tuple[IRExpr, IRType]],
+        ) -> list[IRChild]:
+            out: list[IRChild] = []
+            for ch in children:
+                out.extend(_lower_child(ch, extra_loop))
+            return out
+
+        def _lower_jsx_expr_child(
+            expr: ReactExpr,
+            span: SourceSpan | None,
+            extra_loop: dict[str, tuple[IRExpr, IRType]],
+        ) -> list[IRChild]:
+            ev = _make_eval(extra_loop)
+            if isinstance(expr, (ReactElementNode, ReactFragmentNode)):
+                return _lower_child(expr, extra_loop)
+            if isinstance(expr, JSLiteral):
+                if expr.kind in ("null", "undefined", "bool"):
+                    return []
+                if expr.kind == "string":
+                    txt = str(expr.value or "")
+                    return [IRNode(tag="#text", role="text_node", strategy=ConversionStrategy.DIRECT, text=txt)] if txt else []
+                if expr.kind in ("int", "float"):
+                    num_s = str(int(expr.value or 0)) if expr.kind == "int" else f"{float(expr.value or 0.0):g}"
+                    return [IRNode(tag="#text", role="text_node", strategy=ConversionStrategy.DIRECT, text=num_s)]
+
+            # `{children}` slot reference inside a component.
+            if isinstance(expr, JSIdent) and expr.name == "children":
+                return [IRSlotNode()]
+            if isinstance(expr, JSIdent) and expr.name in local_jsx_vars:
+                return _lower_child(local_jsx_vars[expr.name], extra_loop)
+
+            # `{cond && <El />}` — preserve React numeric-zero & empty-string semantics!
+            if isinstance(expr, JSBinaryExpr) and expr.op == "&&":
+                lhs_ir, lhs_t = ev(expr.left, is_condition=False)
+                if contains_unsupported(lhs_ir):
+                    self.diag("warning", "unsupported condition in JSX '&&' expression", span)
+                    return []
+                then_nodes = _lower_jsx_expr_child(expr.right, span, extra_loop)
+                if lhs_t.kind == "bool":
+                    return [IRConditionalNode(lhs_ir, then_nodes, [])]
+                if lhs_t.kind == "string":
+                    return [
+                        IRConditionalNode(
+                            IRBinaryExpr("!=", lhs_ir, IRLiteralExpr("", IRType.string())),
+                            then_nodes,
+                            [],
+                        )
+                    ]
+                if lhs_t.kind in ("int", "float"):
+                    zero_lit = IRLiteralExpr(0 if lhs_t.kind == "int" else 0.0, lhs_t)
+                    zero_txt = IRNode(
+                        tag="#text",
+                        role="text_node",
+                        strategy=ConversionStrategy.DIRECT,
+                        text="0",
+                    )
+                    self.diag(
+                        "info",
+                        "JSX logical '&&' on numeric value renders '0' when falsy (matching React)",
+                        span,
+                    )
+                    return [
+                        IRConditionalNode(
+                            IRBinaryExpr("!=", lhs_ir, zero_lit),
+                            then_nodes,
+                            [zero_txt],
+                        )
+                    ]
+                self.diag(
+                    "warning",
+                    f"ambiguous truthiness for JSX '&&' operand of type '{lhs_t.kind}'; not lowered",
+                    span,
+                )
+                return []
+
+            # `{a || b}` — preserve React typed fallback semantics.
+            if isinstance(expr, JSBinaryExpr) and expr.op == "||":
+                lhs_ir, lhs_t = ev(expr.left, is_condition=False)
+                if contains_unsupported(lhs_ir):
+                    self.diag("warning", "unsupported operand in JSX '||' expression", span)
+                    return []
+                else_nodes = _lower_jsx_expr_child(expr.right, span, extra_loop)
+                if lhs_t.kind == "bool":
+                    return [IRConditionalNode(IRUnaryExpr("!", lhs_ir), else_nodes, [])]
+                if lhs_t.kind == "string":
+                    return [
+                        IRConditionalNode(
+                            IRBinaryExpr("!=", lhs_ir, IRLiteralExpr("", IRType.string())),
+                            [
+                                IRNode(
+                                    tag="#text",
+                                    role="text_node",
+                                    strategy=ConversionStrategy.DIRECT,
+                                    dynamic_text=lhs_ir,
+                                )
+                            ],
+                            else_nodes,
+                        )
+                    ]
+                if lhs_t.kind in ("int", "float"):
+                    zero_lit = IRLiteralExpr(0 if lhs_t.kind == "int" else 0.0, lhs_t)
+                    return [
+                        IRConditionalNode(
+                            IRBinaryExpr("!=", lhs_ir, zero_lit),
+                            [
+                                IRNode(
+                                    tag="#text",
+                                    role="text_node",
+                                    strategy=ConversionStrategy.DIRECT,
+                                    dynamic_text=lhs_ir,
+                                )
+                            ],
+                            else_nodes,
+                        )
+                    ]
+                self.diag(
+                    "warning",
+                    f"ambiguous truthiness for JSX '||' operand of type '{lhs_t.kind}'; not lowered",
+                    span,
+                )
+                return []
+
+            # `{cond ? <A /> : <B />}`
+            if isinstance(expr, JSTernaryExpr):
+                has_jsx_branch = isinstance(
+                    expr.consequent, (ReactElementNode, ReactFragmentNode)
+                ) or isinstance(expr.alternate, (ReactElementNode, ReactFragmentNode)) or (
+                    isinstance(expr.consequent, JSLiteral) and expr.consequent.kind in ("null", "undefined", "bool")
+                ) or (
+                    isinstance(expr.alternate, JSLiteral) and expr.alternate.kind in ("null", "undefined", "bool")
+                )
+                if has_jsx_branch:
+                    cond_ir, _ = ev(expr.test, is_condition=True)
+                    if contains_unsupported(cond_ir):
+                        self.diag("warning", "unsupported ternary condition in JSX", span)
+                        return []
+                    then_nodes = _lower_jsx_expr_child(expr.consequent, span, extra_loop)
+                    else_nodes = _lower_jsx_expr_child(expr.alternate, span, extra_loop)
+                    return [IRConditionalNode(cond_ir, then_nodes, else_nodes)]
+
+            # `{items.map((item, idx) => <El key={...}>...</El>)}`
+            if (
+                isinstance(expr, JSCallExpr)
+                and isinstance(expr.callee, JSMemberExpr)
+                and not expr.callee.computed
+                and expr.callee.prop == "map"
+                and expr.args
+                and isinstance(expr.args[0], JSArrowFunc)
+            ):
+                iter_ir, iter_t = ev(expr.callee.obj)
+                if contains_unsupported(iter_ir) or iter_t.kind != "list":
+                    self.diag(
+                        "warning",
+                        "unsupported .map() iterable in JSX (requires a typed list)",
+                        span,
+                    )
+                    return []
+                cb = expr.args[0]
+                item_nm = cb.params[0] if cb.params else "item"
+                idx_nm = cb.params[1] if len(cb.params) > 1 else None
+                elem_t = iter_t.element_type or IRType.unknown()
+                next_loop = dict(extra_loop)
+                next_loop[item_nm] = (IRVarRefExpr("loop_item", item_nm), elem_t)
+                if idx_nm:
+                    next_loop[idx_nm] = (IRVarRefExpr("loop_index", idx_nm), IRType.int())
+                body_expr: ReactExpr | None = None
+                if isinstance(cb.body, list):
+                    for st in cb.body:
+                        if hasattr(st, "value") and st.__class__.__name__ == "JSReturnStmt":
+                            body_expr = st.value
+                            break
+                else:
+                    body_expr = cb.body
+                if body_expr is None:
+                    return []
+                rendered = _lower_jsx_expr_child(body_expr, span, next_loop)
+                if not rendered:
+                    return []
+                tmpl: IRChild = (
+                    rendered[0]
+                    if len(rendered) == 1
+                    else IRNode(
+                        tag="div",
+                        role="container",
+                        strategy=ConversionStrategy.COMPOSITE,
+                        children=rendered,
+                    )
+                )
+                return [IRRepeatNode(iter_ir, item_nm, tmpl, index_name=idx_nm)]
+
+            # Scalar dynamic expression `{count}`, `{item.name}`, `` {`Hi ${name}`} ``
+            val_ir, _ = ev(expr)
+            if contains_unsupported(val_ir):
+                self.diag("warning", "unsupported JSX expression", span)
+                return []
+            return [
+                IRNode(
+                    tag="#text",
+                    role="text_node",
+                    strategy=ConversionStrategy.DIRECT,
+                    dynamic_text=val_ir,
+                )
+            ]
+
+        def _lower_child(
+            node: ReactChild,
+            extra_loop: dict[str, tuple[IRExpr, IRType]],
+        ) -> list[IRChild]:
+            if isinstance(node, ReactTextNode):
+                return [
+                    IRNode(
+                        tag="#text",
+                        role="text_node",
+                        strategy=ConversionStrategy.DIRECT,
+                        text=node.text,
+                    )
+                ]
+            if isinstance(node, ReactFragmentNode):
+                return _lower_children_list(node.children, extra_loop)
+            if isinstance(node, ReactExprChild):
+                return _lower_jsx_expr_child(node.expr, node.span, extra_loop)
+
+            # ReactElementNode
+            if node.is_component:
+                if node.tag not in self.model.components:
+                    self.diag(
+                        "warning",
+                        f"unknown React component <{node.tag}>",
+                        node.span,
+                    )
+                    return []
+                ev = _make_eval(extra_loop)
+                prop_b: dict[str, IRExpr] = {}
+                ev_handlers: dict[str, list | IRCallbackHandler] = {}
+                target_cb_info = self.comp_callback_info.get(node.tag, {})
+                for pk, pv in node.props.items():
+                    if isinstance(pv, JSArrowFunc) or (
+                        pk.startswith("on") and len(pk) > 2 and pk[2].isupper()
+                    ):
+                        params, actions = lower_react_event_handler(pv, state_env, js_env)  # type: ignore[arg-type]
+                        if params:
+                            ev_handlers[pk] = IRCallbackHandler(params=params, actions=actions)
+                        else:
+                            ev_handlers[pk] = actions
+                    else:
+                        if pk == "style" and isinstance(pv, JSObjectLiteral):
+                            continue
+                        p_ir, _ = ev(pv)
+                        if not contains_unsupported(p_ir):
+                            prop_b[pk] = p_ir
+                slot_children = _lower_children_list(node.children, extra_loop)
+                return [
+                    IRComponentInstance(
+                        component_name=node.tag,
+                        prop_bindings=prop_b,
+                        event_handlers=ev_handlers,
+                        children=slot_children,
+                    )
+                ]
+
+            # Intrinsic HTML element.
+            tag = node.tag.lower()
+            role, strategy = _strategy_for_tag(tag, self.registry)
+            attrs: dict[str, str] = {}
+            dyn_attrs: dict[str, IRExpr] = {}
+            dyn_classes: list[tuple[IRExpr, list[str]]] = []
+            dyn_styles: dict[str, IRExpr] = {}
+            events: dict[str, list] = {}
+            ev = _make_eval(extra_loop)
+
+            # Controlled input inspection.
+            has_value_prop = "value" in node.props
+            has_checked_prop = "checked" in node.props
+            has_onchange = "onChange" in node.props
+            input_type_prop = node.props.get("type")
+            input_type_str = (
+                str(input_type_prop.value).lower()
+                if isinstance(input_type_prop, JSLiteral) and input_type_prop.kind == "string"
+                else "text"
+            )
+            is_controlled_text = tag in ("input", "textarea") and input_type_str not in (
+                "checkbox",
+                "radio",
+                "hidden",
+                "submit",
+                "button",
+            )
+            is_controlled_checkbox = tag == "input" and input_type_str == "checkbox"
+
+            if is_controlled_text and has_value_prop:
+                attrs["data-w2s-react"] = "1"
+                val_expr = node.props["value"]
+                val_ir, _ = ev(val_expr)
+                is_direct_state = (
+                    isinstance(val_ir, IRVarRefExpr)
+                    and val_ir.scope == "state"
+                    and not val_ir.field_path
+                )
+                if not has_onchange:
+                    if not contains_unsupported(val_ir):
+                        dyn_attrs["value_one_way"] = val_ir
+                    attrs["readonly"] = "true"
+                    if "readOnly" not in node.props:
+                        self.diag(
+                            "info",
+                            f"controlled <{tag}> with value and no onChange treated as read-only",
+                            node.span,
+                        )
+                elif is_direct_state:
+                    direct_ok, _ = _is_direct_setter_handler(
+                        node.props.get("onChange"), val_ir.name, setter_to_state
+                    )
+                    if direct_ok:
+                        dyn_attrs["value"] = val_ir
+                    else:
+                        dyn_attrs["value_one_way"] = val_ir
+                else:
+                    if not contains_unsupported(val_ir):
+                        dyn_attrs["value_one_way"] = val_ir
+
+            if is_controlled_checkbox and has_checked_prop:
+                chk_ir, _ = ev(node.props["checked"])
+                is_direct_state = (
+                    isinstance(chk_ir, IRVarRefExpr)
+                    and chk_ir.scope == "state"
+                    and not chk_ir.field_path
+                )
+                if not has_onchange:
+                    if not contains_unsupported(chk_ir):
+                        dyn_attrs["checked_one_way"] = chk_ir
+                elif is_direct_state:
+                    direct_ok, _ = _is_direct_setter_handler(
+                        node.props.get("onChange"), chk_ir.name, setter_to_state
+                    )
+                    if direct_ok:
+                        dyn_attrs["checked"] = chk_ir
+                    else:
+                        dyn_attrs["checked_one_way"] = chk_ir
+                elif not contains_unsupported(chk_ir):
+                    dyn_attrs["checked_one_way"] = chk_ir
+
+            static_style_pairs: list[str] = []
+            for pk, pv in node.props.items():
+                if pk == "className" or pk == "class":
+                    s_cls, d_cls = _extract_classname_parts(pv, ev, self.diag)
+                    if s_cls:
+                        existing = attrs.get("class", "").split()
+                        attrs["class"] = " ".join(existing + s_cls)
+                    dyn_classes.extend(d_cls)
+                    continue
+                if pk == "style" and isinstance(pv, JSObjectLiteral):
+                    for sk, sv in pv.entries:
+                        css_prop = _camel_to_kebab(sk)
+                        lit_val = _format_style_literal(css_prop, sv)
+                        if lit_val is not None:
+                            static_style_pairs.append(f"{css_prop}: {lit_val}")
+                        else:
+                            d_ir, _ = ev(sv)
+                            if not contains_unsupported(d_ir):
+                                dyn_styles[css_prop] = d_ir
+                            else:
+                                self.diag("warning", f"unsupported dynamic style '{css_prop}'", node.span)
+                    continue
+                if pk == "value" and is_controlled_text:
+                    continue
+                if pk == "checked" and is_controlled_checkbox:
+                    continue
+                if pk == "onChange":
+                    if is_controlled_text and "value" in dyn_attrs:
+                        # Direct pass-through uses two-way binding (`text <=> root.s`); no redundant handler.
+                        continue
+                    if is_controlled_checkbox and "checked" in dyn_attrs:
+                        continue
+                    ev_key = "input" if is_controlled_text else "change"
+                    _, acts = lower_react_event_handler(
+                        pv,  # type: ignore[arg-type]
+                        state_env,
+                        js_env,
+                    )
+                    if acts:
+                        events[ev_key] = acts
+                    continue
+                if pk in _REACT_EVENT_MAP:
+                    ev_key = _REACT_EVENT_MAP[pk]
+                    _, acts = lower_react_event_handler(
+                        pv,  # type: ignore[arg-type]
+                        state_env,
+                        js_env,
+                    )
+                    if acts:
+                        events[ev_key] = acts
+                    continue
+                if pk.startswith("on") and len(pk) > 2 and pk[2].isupper():
+                    self.diag("warning", f"unsupported React event '{pk}' on <{tag}>", node.span)
+                    continue
+
+                attr_name = _HTML_ATTR_MAP.get(pk, pk.lower())
+                if attr_name == "src" and tag == "img":
+                    if isinstance(pv, JSIdent) and pv.name in self.model.asset_bindings:
+                        attrs["src"] = format_slint_asset_path(
+                            self.model.asset_bindings[pv.name], self.output_dir
+                        )
+                    elif isinstance(pv, JSLiteral) and pv.kind == "string":
+                        raw_src = str(pv.value or "")
+                        if is_remote_url(raw_src):
+                            attrs["src"] = raw_src
+                        elif self.model.web_root is not None:
+                            resolved_img, err = resolve_web_asset(
+                                raw_src,
+                                web_root=self.model.web_root,
+                                public_dir=self.model.public_dir,
+                            )
+                            if resolved_img is not None:
+                                attrs["src"] = format_slint_asset_path(resolved_img, self.output_dir)
+                            elif err and err != "remote":
+                                self.diag("warning", err, node.span, tag=tag)
+                        else:
+                            attrs["src"] = raw_src
+                    else:
+                        d_ir, _ = ev(pv)
+                        if not contains_unsupported(d_ir):
+                            dyn_attrs["src"] = d_ir
+                    continue
+
+                if isinstance(pv, JSLiteral):
+                    if pv.kind == "bool":
+                        if pv.value:
+                            attrs[attr_name] = attr_name
+                    elif pv.kind == "string":
+                        attrs[attr_name] = str(pv.value or "")
+                    elif pv.kind in ("int", "float"):
+                        attrs[attr_name] = str(int(pv.value or 0)) if pv.kind == "int" else f"{float(pv.value or 0.0):g}"
+                elif isinstance(pv, JSIdent) and pv.name in self.model.asset_bindings:
+                    attrs[attr_name] = format_slint_asset_path(
+                        self.model.asset_bindings[pv.name], self.output_dir
+                    )
+                else:
+                    d_ir, _ = ev(pv)
+                    if not contains_unsupported(d_ir):
+                        dyn_attrs[attr_name] = d_ir
+
+            if static_style_pairs:
+                attrs["style"] = "; ".join(static_style_pairs)
+
+            # Lower children and fold simple single text leaf into IRNode.text / dynamic_text.
+            lowered_kids = _lower_children_list(node.children, extra_loop)
+            text_val = ""
+            dyn_text_val: IRExpr | None = None
+            final_children: list[IRChild] = lowered_kids
+            if len(lowered_kids) == 1 and isinstance(lowered_kids[0], IRNode) and lowered_kids[0].role == "text_node":
+                leaf = lowered_kids[0]
+                if leaf.dynamic_text is not None:
+                    dyn_text_val = leaf.dynamic_text
+                else:
+                    text_val = leaf.text
+                final_children = []
+            elif lowered_kids and all(
+                isinstance(k, IRNode) and k.role == "text_node" for k in lowered_kids
+            ):
+                # Merge consecutive text & expression leaves into a single template expression or string!
+                parts: list[str | IRExpr] = []
+                any_dyn = False
+                for k in lowered_kids:
+                    assert isinstance(k, IRNode)
+                    if k.dynamic_text is not None:
+                        parts.append(k.dynamic_text)
+                        any_dyn = True
+                    elif k.text:
+                        parts.append(k.text)
+                if any_dyn:
+                    dyn_text_val = IRTemplateExpr(parts)
+                else:
+                    text_val = "".join(str(p) for p in parts)
+                final_children = []
+
+            return [
+                IRNode(
+                    tag=tag,
+                    role=role,
+                    strategy=strategy,
+                    attributes=attrs,
+                    text=text_val,
+                    children=final_children,
+                    dynamic_text=dyn_text_val,
+                    dynamic_attributes=dyn_attrs,
+                    dynamic_classes=dyn_classes,
+                    dynamic_styles=dyn_styles,
+                    events=events,
+                )
+            ]
+
+        # Build component root from return branches (supports early `if (cond) return <A />;`).
+        root_children: list[IRChild] = []
+        fallback_branch = next((r for r in comp.returns if r.condition is None), None)
+        guarded_branches = [r for r in comp.returns if r.condition is not None]
+
+        if not guarded_branches and fallback_branch is not None and fallback_branch.value is not None:
+            root_children = _lower_child(fallback_branch.value, {})
+        elif guarded_branches:
+            # Nest guarded returns right-to-left: if (c1) r1 else (if (c2) r2 else fallback)
+            acc: list[IRChild] = (
+                _lower_child(fallback_branch.value, {})
+                if fallback_branch is not None and fallback_branch.value is not None
+                else []
+            )
+            ev0 = _make_eval({})
+            for br in reversed(guarded_branches):
+                assert br.condition is not None
+                c_ir, _ = ev0(br.condition, is_condition=True)
+                then_c = _lower_child(br.value, {}) if br.value is not None else []
+                acc = [IRConditionalNode(c_ir, then_c, acc)]
+            root_children = acc
+
+        all_state = state_decls + scratch_decls
+        if is_root:
+            root_node = IRNode(
+                tag="body",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                children=root_children,
+            )
+        elif len(root_children) == 1 and isinstance(root_children[0], IRNode):
+            root_node = root_children[0]
+        else:
+            if len(root_children) > 1:
+                self.diag(
+                    "info",
+                    f"fragment root of component '{comp.name}' wrapped in a neutral container",
+                    comp.span,
+                )
+            root_node = IRNode(
+                tag="div",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                children=root_children,
+            )
+
+        return prop_decls, all_state, derived_decls, callback_decls, used_consts, root_node
+
+
+def lower_react_app_to_ir(
+    model: ReactAppModel,
+    *,
+    registry: Registry | None = None,
+    output_dir: Path | None = None,
+) -> IRDocument:
+    """Lower a shared ReactAppModel into a framework-agnostic Reactive IRDocument."""
+    reg = registry or Registry()
+    diagnostics = list(model.diagnostics)
+    struct_registry: dict[str, IRStruct] = {}
+    const_decls: dict[str, tuple[IRConstDecl, IRExpr, IRType]] = {}
+
+    for c_name, (c_expr, c_span) in model.module_constants.items():
+        inferred = _infer_constant_expr(
+            c_expr, model.asset_bindings, output_dir, struct_registry, c_name
+        )
+        if inferred is None:
+            continue
+        ir_e, ir_t = inferred
+        if ir_t.kind == "unknown":
+            continue
+        const_decls[c_name] = (IRConstDecl(c_name, ir_t, ir_e), ir_e, ir_t)
+
+    inferred_call_props = _infer_prop_types_from_calls(model, struct_registry, output_dir, reg)
+    lowerer = _ComponentLowerer(
+        model=model,
+        registry=reg,
+        output_dir=output_dir,
+        struct_registry=struct_registry,
+        const_decls=const_decls,
+        inferred_call_props=inferred_call_props,
+        diagnostics=diagnostics,
+    )
+
+    ir_components: list[IRComponent] = []
+    # Lower non-root components first so their callback signatures are registered for parent call sites.
+    for name, c_def in model.components.items():
+        if name == model.root_component:
+            continue
+        p_d, s_d, d_d, cb_d, co_d, c_root = lowerer.lower_component(c_def, is_root=False)
+        ir_components.append(
+            IRComponent(
+                name=name,
+                root=c_root,
+                props=p_d,
+                state=s_d,
+                derived=d_d,
+                callbacks=cb_d,
+                constants=co_d,
+                exported=c_def.exported,
+            )
+        )
+
+    if model.root_component and model.root_component in model.components:
+        r_p, r_s, r_d, r_cb, r_co, r_root = lowerer.lower_component(
+            model.components[model.root_component], is_root=True
+        )
+    else:
+        r_p, r_s, r_d, r_cb, r_co = [], [], [], [], []
+        r_root = IRNode(
+            tag="body",
+            role="container",
+            strategy=ConversionStrategy.COMPOSITE,
+        )
+        if not model.root_component:
+            diagnostics.append(
+                Diagnostic(level="warning", message="no React root component found to lower")
+            )
+
+    ir_doc = IRDocument(
+        title=model.title,
+        root=r_root,
+        diagnostics=diagnostics,
+        structs=list(struct_registry.values()),
+        components=ir_components,
+        state=r_s,
+        props=r_p,
+        derived=r_d,
+        callbacks=r_cb,
+        constants=r_co,
+    )
+
+    # Combine CSS from HTML links, inline <style>, and JS/TS CSS imports.
+    css_chunks: list[str] = list(model.inline_css)
+    for css_path in model.css_files:
+        try:
+            css_chunks.append(css_path.read_text(encoding="utf-8"))
+        except OSError as exc:
+            ir_doc.diagnostics.append(
+                Diagnostic(level="warning", message=f"failed to read CSS file {css_path}: {exc}")
+            )
+    combined_css = "\n".join(css_chunks)
+    if combined_css.strip():
+        if (
+            "@layer " in combined_css
+            or "@property " in combined_css
+            or '@import "tailwindcss"' in combined_css
+            or "@import 'tailwindcss'" in combined_css
+        ):
+            ir_doc.diagnostics.append(
+                Diagnostic(
+                    level="info",
+                    message=(
+                        "Tailwind v4 / CSS @layer/@property rules detected; "
+                        "full Tailwind expansion is deferred to Phase 4"
+                    ),
+                )
+            )
+        apply_css_to_ir(ir_doc, combined_css, registry=reg)
+
+        def _clear_cond_styles(n: Any) -> None:
+            if hasattr(n, "conditional_styles"):
+                n.conditional_styles = []
+            for ch in getattr(n, "children", []):
+                _clear_cond_styles(ch)
+            if isinstance(n, IRConditionalNode):
+                for ch in n.then_children:
+                    _clear_cond_styles(ch)
+                for ch in n.else_children:
+                    _clear_cond_styles(ch)
+            if isinstance(n, IRRepeatNode):
+                _clear_cond_styles(n.template)
+
+        _clear_cond_styles(ir_doc.root)
+        for comp in ir_doc.components:
+            _clear_cond_styles(comp.root)
+        resolve_dynamic_classes_on_ir(ir_doc, extra_css_text=combined_css, registry=reg)
+
+    return ir_doc

@@ -9,6 +9,7 @@ from bs4 import BeautifulSoup, Tag
 
 from .ir import (
     IRBinaryExpr,
+    IRComponentInstance,
     IRConditionalNode,
     IRNode,
     IRRepeatNode,
@@ -253,9 +254,25 @@ def load_all_styles_with_media(
     for tag in soup.find_all(["link", "style"]):
         if tag.name == "link" and "stylesheet" in (tag.get("rel") or []):
             href = tag.get("href")
-            if base_dir is not None and href and not href.startswith(("http://", "https://")):
-                css_path = (base_dir / href).resolve()
-                if css_path.exists():
+            if base_dir is not None and href and not href.startswith(("http://", "https://", "//", "data:")):
+                href_str = str(href).strip()
+                base_resolved = base_dir.resolve()
+                if href_str.startswith("/"):
+                    css_path = (base_resolved / href_str.lstrip("/")).resolve()
+                else:
+                    css_path = (base_resolved / href_str).resolve()
+                try:
+                    css_path.relative_to(base_resolved)
+                    in_root = True
+                except ValueError:
+                    in_root = False
+                if not in_root:
+                    msg = f"CSS path escapes application root: {href_str}"
+                    if warnings is not None:
+                        warnings.append(msg)
+                    else:
+                        print(f"Warning: {msg}")
+                elif css_path.exists() and css_path.is_file():
                     r, m = parse_css_with_media(css_path.read_text(encoding="utf-8"))
                     rules.extend(r)
                     media_rules.extend(m)
@@ -1173,6 +1190,10 @@ def _collect_ir_child_style_nodes(
         elif isinstance(child, IRRepeatNode):
             collected.extend(
                 _collect_ir_child_style_nodes([child.template], parent_style)
+            )
+        elif isinstance(child, IRComponentInstance):
+            collected.extend(
+                _collect_ir_child_style_nodes(child.children, parent_style)
             )
     return collected
 

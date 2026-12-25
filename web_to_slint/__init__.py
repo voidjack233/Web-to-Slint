@@ -62,8 +62,19 @@ def compile_html(
     window_constraints: WindowConstraints | None = None,
     *,
     enable_js: bool = False,
+    enable_react: bool = False,
+    output_dir: Path | None = None,
 ) -> CompileResult:
     reg = registry or Registry()
+    if enable_react:
+        if base_dir is None:
+            raise ValueError("React compilation from HTML requires base_dir to resolve local modules and assets.")
+        from .react import lower_react_into_ir
+
+        ir_doc = lower_react_into_ir(
+            html, base_dir, registry=reg, output_dir=output_dir
+        )
+        return compile_ir(ir_doc, registry=reg, window_constraints=window_constraints)
     ir_doc = parse_html(html, base_dir=base_dir, registry=reg)
     if enable_js:
         from .javascript import lower_javascript_into_ir
@@ -87,9 +98,30 @@ def compile_file(
     window_constraints: WindowConstraints | None = None,
     *,
     enable_js: bool = False,
+    enable_react: bool = False,
+    output_dir: Path | None = None,
 ) -> CompileResult:
     reg = registry or Registry()
     path = Path(html_path).resolve()
+    if enable_react:
+        if path.suffix.lower() in (".tsx", ".jsx", ".ts", ".js", ".mjs"):
+            from .react import lower_react_file_into_ir
+
+            ir_doc = lower_react_file_into_ir(
+                path, registry=reg, output_dir=output_dir
+            )
+            return compile_ir(
+                ir_doc, registry=reg, window_constraints=window_constraints
+            )
+        html = path.read_text(encoding="utf-8")
+        return compile_html(
+            html,
+            base_dir=path.parent,
+            registry=reg,
+            window_constraints=window_constraints,
+            enable_react=True,
+            output_dir=output_dir,
+        )
     if enable_js:
         html = path.read_text(encoding="utf-8")
         return compile_html(
@@ -98,6 +130,7 @@ def compile_file(
             registry=reg,
             window_constraints=window_constraints,
             enable_js=True,
+            output_dir=output_dir,
         )
     ir_doc = parse_file(path, registry=reg)
     slint_doc = SlintConverter(
@@ -118,9 +151,15 @@ def translate(
     window_constraints: WindowConstraints | None = None,
     *,
     enable_js: bool = False,
+    enable_react: bool = False,
 ) -> str:
+    out_dir = Path(output_path).resolve().parent if output_path is not None else None
     result = compile_file(
-        html_path, window_constraints=window_constraints, enable_js=enable_js
+        html_path,
+        window_constraints=window_constraints,
+        enable_js=enable_js,
+        enable_react=enable_react,
+        output_dir=out_dir,
     )
     for diag in result.diagnostics:
         print(f"{diag.level.capitalize()}: {diag.message}")

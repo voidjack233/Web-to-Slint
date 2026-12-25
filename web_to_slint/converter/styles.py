@@ -8,6 +8,7 @@ from ..registry import Registry, parse_attr_mapping
 from .ast import (
     RECTANGLE_ONLY_PROPS,
     SlintComment,
+    SlintHandler,
     SlintNode,
     SlintProperty,
     _LENGTH_LIKE_SLINT_PROPS,
@@ -659,6 +660,17 @@ def apply_dynamic_styles(
         _set_or_replace_prop(dest, SlintProperty(slint_prop, val_s, "raw"))
 
 
+def _find_inner_element(node: SlintNode, element_name: str) -> SlintNode | None:
+    if node.element == element_name:
+        return node
+    for child in node.children:
+        if isinstance(child, SlintNode):
+            found = _find_inner_element(child, element_name)
+            if found is not None:
+                return found
+    return None
+
+
 def apply_dynamic_attributes(
     node: IRNode, target: SlintNode, ctx: _ConvertContext
 ) -> None:
@@ -711,6 +723,24 @@ def apply_dynamic_attributes(
                         tag=node.tag,
                     )
                 )
+        elif low == "value_one_way":
+            if el in ("LineEdit", "WebTextInput", "TextEdit"):
+                val_s = lower_expr_as_string(expr, ctx)
+                _set_or_replace_prop(target, SlintProperty("text", val_s, "raw"))
+                if node.attributes.get("readonly", "").lower() in ("true", "1", "readonly"):
+                    _set_or_replace_prop(target, SlintProperty("read-only", "true", "raw"))
+            elif el == "ComboBox":
+                val_s = lower_expr_as_string(expr, ctx)
+                _set_or_replace_prop(target, SlintProperty("current-value", val_s, "raw"))
+            elif el == "WebSelect":
+                continue
+        elif low == "checked_one_way" and el == "CheckBox":
+            val_s, _ = lower_expr(expr, ctx)
+            _set_or_replace_prop(target, SlintProperty("checked", val_s, "raw"))
+            if "change" not in node.events and "input" not in node.events:
+                target.handlers.append(
+                    SlintHandler(name="toggled", body=f"self.checked = {val_s};")
+                )
         elif low == "selected_index" and el in ("WebSelect", "ComboBox"):
             if (
                 isinstance(expr, IRVarRefExpr)
@@ -753,6 +783,22 @@ def apply_dynamic_attributes(
         elif low == "src" and el == "Image":
             val_s, _ = lower_expr(expr, ctx)
             _set_or_replace_prop(target, SlintProperty("source", val_s, "raw"))
+        elif low == "src" and el == "Rectangle":
+            inner_img = _find_inner_element(target, "Image")
+            if inner_img is not None:
+                val_s, _ = lower_expr(expr, ctx)
+                _set_or_replace_prop(inner_img, SlintProperty("source", val_s, "raw"))
+            else:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="info",
+                        message=f"unsupported dynamic attribute '{attr}' on <{node.tag}>",
+                        tag=node.tag,
+                    )
+                )
+        elif low == "readonly" and el in ("LineEdit", "WebTextInput", "TextEdit"):
+            val_s, _ = lower_expr(expr, ctx)
+            _set_or_replace_prop(target, SlintProperty("read-only", val_s, "raw"))
         elif low == "href" and node.role == "link":
             continue
         else:

@@ -7,6 +7,7 @@ component WebTextInput inherits Rectangle {
     in property <int> font-weight: 400;
     in property <string> font-family: "";
     in property <InputType> input-type: InputType.text;
+    in property <bool> read-only: false;
     in property <brush> normal-background: #ffffff;
     in property <brush> focus-background: root.normal-background;
     in property <brush> normal-border-color: transparent;
@@ -15,6 +16,8 @@ component WebTextInput inherits Rectangle {
     in property <length> pad-right: 0px;
     in property <length> pad-bottom: 0px;
     in property <length> pad-left: 0px;
+    callback edited(string);
+    callback accepted(string);
 
     clip: true;
     background: ti.has-focus ? root.focus-background : root.normal-background;
@@ -48,7 +51,10 @@ component WebTextInput inherits Rectangle {
                 font-weight: root.font-weight;
                 font-family: root.font-family;
                 input-type: root.input-type;
+                read-only: root.read-only;
                 vertical-alignment: center;
+                edited => { root.edited(self.text); }
+                accepted => { root.accepted(self.text); }
             }
         }
     }

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from ..ir import (
     Diagnostic,
+    IRAction,
     IRCallbackDecl,
+    IRCallbackHandler,
     IRChild,
     IRComponentInstance,
     IRConditionalNode,
@@ -189,7 +191,11 @@ def convert_component_instance(
             val_s, _ = lower_expr(expr, ctx)
         props.append(SlintProperty(mapped_p, val_s, "raw"))
     handlers: list[SlintHandler] = []
-    for ev_raw, actions in child.event_handlers.items():
+    comp_def = symbols.component_defs.get(child.component_name)
+    cb_decls_map: dict[str, IRCallbackDecl] = (
+        {cb.name: cb for cb in comp_def.callbacks} if comp_def is not None else {}
+    )
+    for ev_raw, handler_spec in child.event_handlers.items():
         resolved_cb = target_scope.resolve_member("callback", ev_raw)
         if resolved_cb is None:
             ctx.diagnostics.append(
@@ -203,11 +209,34 @@ def convert_component_instance(
             )
             continue
         cb_name = resolved_cb[0]
-        stmts = lower_actions(actions, ctx)
-        if stmts:
-            handlers.append(
-                SlintHandler(name=cb_name, body=format_action_body(stmts))
-            )
+        if isinstance(handler_spec, IRCallbackHandler):
+            cb_decl = cb_decls_map.get(ev_raw)
+            param_types = cb_decl.param_types if cb_decl is not None else []
+            ev_params: dict[str, tuple[str, IRType]] = {}
+            slint_params: list[str] = []
+            for idx, raw_p in enumerate(handler_spec.params):
+                p_ident = _to_kebab_ident(raw_p, f"arg-{idx}")
+                if p_ident in slint_params:
+                    p_ident = f"{p_ident}-{idx}"
+                p_type = param_types[idx] if idx < len(param_types) else IRType.unknown()
+                ev_params[raw_p] = (p_ident, p_type)
+                slint_params.append(p_ident)
+            stmts = lower_actions(handler_spec.actions, ctx, event_params=ev_params)
+            if stmts:
+                sig_name = (
+                    f"{cb_name}({', '.join(slint_params)})"
+                    if slint_params
+                    else cb_name
+                )
+                handlers.append(
+                    SlintHandler(name=sig_name, body=format_action_body(stmts))
+                )
+        else:
+            stmts = lower_actions(handler_spec, ctx)
+            if stmts:
+                handlers.append(
+                    SlintHandler(name=cb_name, body=format_action_body(stmts))
+                )
     slot_children: list[SlintNode | SlintComment | SlintSlot] = []
     for sub in child.children:
         slot_children.extend(
@@ -290,10 +319,15 @@ def attach_generic_events(
                 target = nodes[0]
                 el = target.element
         elif ev_low in ("input", "change"):
+            one_way_val = node.dynamic_attributes.get("value_one_way")
+            one_way_chk = node.dynamic_attributes.get("checked_one_way")
             if el in ("LineEdit", "TextEdit"):
                 stmts = lower_actions(
                     actions, ctx, event_params={"value": ("text", IRType.string())}
                 )
+                if one_way_val is not None:
+                    snap_s = lower_expr_as_string(one_way_val, ctx)
+                    stmts.append(f"self.text = {snap_s};")
                 if stmts:
                     target.handlers.append(
                         SlintHandler(
@@ -301,24 +335,50 @@ def attach_generic_events(
                         )
                     )
             elif el == "WebTextInput":
-                stmts = lower_actions(
-                    actions,
-                    ctx,
-                    event_params={"value": ("self.text", IRType.string())},
-                )
-                if stmts:
-                    target.handlers.append(
-                        SlintHandler(
-                            name="changed text",
-                            body=format_action_body(stmts),
-                        )
+                if one_way_val is not None:
+                    stmts = lower_actions(
+                        actions, ctx, event_params={"value": ("text", IRType.string())}
                     )
+                    snap_s = lower_expr_as_string(one_way_val, ctx)
+                    stmts.append(f"self.text = {snap_s};")
+                    if stmts:
+                        target.handlers.append(
+                            SlintHandler(
+                                name="edited(text)", body=format_action_body(stmts)
+                            )
+                        )
+                elif node.attributes.get("data-w2s-react") == "1":
+                    stmts = lower_actions(
+                        actions, ctx, event_params={"value": ("text", IRType.string())}
+                    )
+                    if stmts:
+                        target.handlers.append(
+                            SlintHandler(
+                                name="edited(text)", body=format_action_body(stmts)
+                            )
+                        )
+                else:
+                    stmts = lower_actions(
+                        actions,
+                        ctx,
+                        event_params={"value": ("self.text", IRType.string())},
+                    )
+                    if stmts:
+                        target.handlers.append(
+                            SlintHandler(
+                                name="changed text",
+                                body=format_action_body(stmts),
+                            )
+                        )
             elif el == "CheckBox":
                 stmts = lower_actions(
                     actions,
                     ctx,
                     event_params={"checked": ("self.checked", IRType.bool())},
                 )
+                if one_way_chk is not None:
+                    snap_s, _ = lower_expr(one_way_chk, ctx)
+                    stmts.append(f"self.checked = {snap_s};")
                 if stmts:
                     target.handlers.append(
                         SlintHandler(
@@ -363,6 +423,9 @@ def attach_generic_events(
                         tag=node.tag,
                     )
                 )
+        elif ev_low == "submit" and node.tag == "form":
+            # Form submit is propagated to descendant submit buttons and text inputs.
+            continue
         else:
             ctx.diagnostics.append(
                 Diagnostic(

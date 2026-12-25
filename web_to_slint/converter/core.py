@@ -151,6 +151,28 @@ class SlintConverter:
         responsive: list[tuple[str, dict[str, str]]] | None = None,
         attach_events: bool = True,
     ) -> list[SlintNode | SlintComment]:
+        prev_form_submit = ctx.active_form_submit
+        if node.tag == "form" and node.events.get("submit"):
+            ctx.active_form_submit = node.events["submit"]
+        try:
+            return self._convert_container_impl(
+                node,
+                ctx,
+                skip_paint=skip_paint,
+                responsive=responsive,
+                attach_events=attach_events,
+            )
+        finally:
+            ctx.active_form_submit = prev_form_submit
+
+    def _convert_container_impl(
+        self,
+        node: IRNode,
+        ctx: _ConvertContext,
+        skip_paint: bool = False,
+        responsive: list[tuple[str, dict[str, str]]] | None = None,
+        attach_events: bool = True,
+    ) -> list[SlintNode | SlintComment]:
         styles = node.styles
         resp = responsive if responsive is not None else translate_responsive(node, ctx)
 
@@ -642,6 +664,66 @@ class SlintConverter:
                 )
             ):
                 out = attach_generic_events(node, out, ctx)
+
+            if ctx.active_form_submit and isinstance(out[0], SlintNode):
+                target_el = out[0].element
+                btn_type = (node.attributes.get("type") or "").strip().lower()
+                is_submit_btn = (
+                    (node.tag == "button" and btn_type not in ("button", "reset"))
+                    or (node.tag == "input" and btn_type == "submit")
+                )
+                if is_submit_btn:
+                    sub_stmts = lower_actions(ctx.active_form_submit, ctx)
+                    if sub_stmts:
+                        sub_body = format_action_body(sub_stmts)
+                        click_target: SlintNode | None = None
+                        if target_el in ("Button", "WebButton", "TouchArea"):
+                            click_target = out[0]
+                        elif target_el == "Rectangle":
+                            click_target = next(
+                                (
+                                    c
+                                    for c in out[0].children
+                                    if isinstance(c, SlintNode) and c.element == "TouchArea"
+                                ),
+                                None,
+                            )
+                            if click_target is None:
+                                click_target = SlintNode(
+                                    element="TouchArea",
+                                    properties=[SlintProperty("mouse-cursor", "pointer", "raw")],
+                                )
+                                out[0].children.append(click_target)
+                        if click_target is not None:
+                            existing = next(
+                                (h for h in click_target.handlers if h.name == "clicked"),
+                                None,
+                            )
+                            if existing is not None:
+                                existing.body = f"{existing.body}\n{sub_body}"
+                            else:
+                                click_target.handlers.append(
+                                    SlintHandler(name="clicked", body=sub_body)
+                                )
+                elif target_el in ("LineEdit", "WebTextInput") and node.tag == "input":
+                    sub_stmts = lower_actions(ctx.active_form_submit, ctx)
+                    if sub_stmts:
+                        sub_body = format_action_body(sub_stmts)
+                        existing_acc = next(
+                            (
+                                h
+                                for h in out[0].handlers
+                                if h.name in ("accepted", "accepted(text)")
+                            ),
+                            None,
+                        )
+                        if existing_acc is not None:
+                            existing_acc.body = f"{existing_acc.body}\n{sub_body}"
+                        else:
+                            acc_name = "accepted(text)"
+                            out[0].handlers.append(
+                                SlintHandler(name=acc_name, body=sub_body)
+                            )
 
         if not _positioned:
             if node.styles.get("position") == "relative":

@@ -520,6 +520,20 @@ def _style_ir_children(
                 diagnostics,
                 parent_styles=parent_styles,
             )
+        elif hasattr(child, "children") and child.__class__.__name__ == "IRComponentInstance":
+            _style_ir_children(
+                child.children,
+                style_children_map,
+                rules,
+                media_rules,
+                registry,
+                inherited_styles,
+                inherited_vars,
+                root_font_size,
+                parent_font_size,
+                diagnostics,
+                parent_styles=parent_styles,
+            )
 
 
 def _index_ir_style_tree(
@@ -962,6 +976,9 @@ def resolve_dynamic_classes_on_ir(
                 _walk(child_s, next_inherited, node_vars, current_fs, cur_styles, next_anc)
 
     _walk(style_root, {}, dict(root_vars), root_font_size, None)
+    for comp in ir_doc.components:
+        comp_style_root = build_ir_style_node(comp.root)
+        _walk(comp_style_root, {}, dict(root_vars), root_font_size, None)
     return ir_doc
 
 

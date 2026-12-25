@@ -142,6 +142,34 @@ JSExpr = (
 
 
 @dataclass(frozen=True)
+class JSArrayPattern:
+    elements: list[str | None]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class JSObjectPatternEntry:
+    key: str
+    local_name: str
+    default: JSExpr | None = None
+
+
+@dataclass(frozen=True)
+class JSObjectPattern:
+    entries: list[JSObjectPatternEntry]
+    rest_name: str | None
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class JSDestructVarDecl:
+    kind: Literal["let", "const", "var"]
+    pattern: JSArrayPattern | JSObjectPattern
+    init: JSExpr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
 class JSVarDecl:
     kind: Literal["let", "const", "var"]
     name: str
@@ -210,6 +238,7 @@ class JSUnsupportedStmt:
 
 JSStmt = (
     JSVarDecl
+    | JSDestructVarDecl
     | JSFuncDecl
     | JSExprStmt
     | JSIfStmt
@@ -406,6 +435,10 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
                 sub_named = [c for c in child.named_children if c.type != "comment"]
                 if sub_named:
                     parts.append(_convert_expr(sub_named[0], filename, diagnostics))
+        if not parts:
+            return JSLiteral("", "string", span)
+        if all(isinstance(p, str) for p in parts):
+            return JSLiteral("".join(parts), "string", span)
         return JSTemplateLiteral(parts, span)
 
     if t == "member_expression":

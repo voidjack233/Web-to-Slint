@@ -242,6 +242,14 @@ class IRUnsupportedAction:
 IRAction = IRSetStateAction | IREmitCallbackAction | IRIfAction | IRUnsupportedAction
 
 
+@dataclass
+class IRCallbackHandler:
+    """Event handler on a component instance with optional bound callback parameters."""
+
+    params: list[str] = field(default_factory=list)
+    actions: list[IRAction] = field(default_factory=list)
+
+
 # ---------------------------------------------------------------------------
 # Component-level Declarations
 # ---------------------------------------------------------------------------
@@ -310,7 +318,9 @@ class IRRepeatNode:
 class IRComponentInstance:
     component_name: str
     prop_bindings: dict[str, IRExpr] = field(default_factory=dict)
-    event_handlers: dict[str, list[IRAction]] = field(default_factory=dict)
+    event_handlers: dict[str, list[IRAction] | IRCallbackHandler] = field(
+        default_factory=dict
+    )
     children: list[IRChild] = field(default_factory=list)
     styles: dict[str, str] = field(default_factory=dict)
 

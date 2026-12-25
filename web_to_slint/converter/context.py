@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from ..css import parse_px
-from ..ir import Diagnostic, IRChild, IRNode
+from ..ir import Diagnostic, IRAction, IRChild, IRNode
 from ..registry import Registry
 from .ast import SlintComment, SlintNode, SlintSlot
 from .symbols import _ComponentScope, _DocSymbols
@@ -89,6 +89,7 @@ class _ConvertContext:
     symbols: _DocSymbols | None = None
     scope: _ComponentScope | None = None
     mutated_properties: set[str] = field(default_factory=set)
+    active_form_submit: list[IRAction] | None = None
 
     def next_id(self, prefix: str) -> str:
         self.id_counter += 1

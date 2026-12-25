@@ -1,0 +1,1499 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from bs4 import BeautifulSoup
+
+from ..assets import is_remote_url, resolve_web_asset
+from ..ir import Diagnostic, IRStruct, IRStructField, IRType
+from ..javascript.script_ast import (
+    JSArrayLiteral,
+    JSArrayPattern,
+    JSArrowFunc,
+    JSAssignExpr,
+    JSBinaryExpr,
+    JSCallExpr,
+    JSDestructVarDecl,
+    JSExportDecl,
+    JSExpr,
+    JSExprStmt,
+    JSForOfStmt,
+    JSFuncDecl,
+    JSIdent,
+    JSIfStmt,
+    JSImportDecl,
+    JSLiteral,
+    JSMemberExpr,
+    JSObjectLiteral,
+    JSObjectPattern,
+    JSObjectPatternEntry,
+    JSReturnStmt,
+    JSStmt,
+    JSTemplateLiteral,
+    JSTernaryExpr,
+    JSUnaryExpr,
+    JSUnsupportedExpr,
+    JSUnsupportedStmt,
+    JSUpdateExpr,
+    JSVarDecl,
+    SourceSpan,
+    _node_text,
+    _parse_number,
+    _span_of,
+    _unquote_js_string,
+)
+from .react_ast import (
+    ReactAppModel,
+    ReactChild,
+    ReactComponentDef,
+    ReactElementNode,
+    ReactExpr,
+    ReactExprChild,
+    ReactFragmentNode,
+    ReactPropParam,
+    ReactReturnBranch,
+    ReactStateHook,
+    ReactTextNode,
+)
+
+_ASSET_EXTS = frozenset(
+    {".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif", ".avif", ".bmp", ".ico"}
+)
+_CSS_EXTS = frozenset({".css"})
+_JS_TS_EXTS = (".tsx", ".ts", ".jsx", ".js", ".mjs")
+_REACT_HOOK_PREFIX = "use"
+_BUILTIN_WRAPPERS = frozenset({"StrictMode", "React.StrictMode"})
+_FRAGMENT_TAGS = frozenset({"Fragment", "React.Fragment"})
+
+
+# ---------------------------------------------------------------------------
+# Lazy Tree-sitter loaders (isolate tree-sitter-typescript as optional)
+# ---------------------------------------------------------------------------
+
+
+def _load_parser_for_suffix(suffix: str):
+    low = suffix.lower()
+    if low in (".ts", ".tsx"):
+        try:
+            import tree_sitter_typescript as tsts
+            from tree_sitter import Language, Parser
+        except ImportError as exc:
+            raise RuntimeError(
+                "TypeScript/TSX translation requires 'tree-sitter' and 'tree-sitter-typescript'. "
+                "Install with: pip install 'web-to-slint[react]'"
+            ) from exc
+        lang_fn = tsts.language_tsx if low == ".tsx" else tsts.language_typescript
+        return Parser(Language(lang_fn()))
+    try:
+        import tree_sitter_javascript as tsjs
+        from tree_sitter import Language, Parser
+    except ImportError as exc:
+        raise RuntimeError(
+            "React JSX translation requires 'tree-sitter' and 'tree-sitter-javascript'. "
+            "Install with: pip install 'web-to-slint[javascript]'"
+        ) from exc
+    return Parser(Language(tsjs.language()))
+
+
+# ---------------------------------------------------------------------------
+# React JSX text whitespace collapsing (matches React / Babel JSX semantics)
+# ---------------------------------------------------------------------------
+
+
+def collapse_jsx_text(raw: str) -> str:
+    """Collapse JSX text newlines and indentation following React's JSX rules."""
+    if "\n" not in raw and "\r" not in raw:
+        return raw
+    lines = raw.splitlines()
+    last_non_empty = -1
+    for i, ln in enumerate(lines):
+        if ln.strip():
+            last_non_empty = i
+    if last_non_empty == -1:
+        return ""
+    out_parts: list[str] = []
+    for i, ln in enumerate(lines):
+        is_first = i == 0
+        is_last = i == len(lines) - 1
+        trimmed = ln if is_first else ln.lstrip(" \t")
+        trimmed = trimmed if is_last else trimmed.rstrip(" \t")
+        if trimmed:
+            if not is_first:
+                # Replace leading indentation on subsequent lines (already stripped)
+                pass
+            out_parts.append(trimmed)
+    if not out_parts:
+        return ""
+    joined = " ".join(out_parts)
+    # Trim leading/trailing pure-whitespace newlines if original first/last lines were blank
+    if not lines[0].strip():
+        joined = joined.lstrip()
+    if not lines[-1].strip():
+        joined = joined.rstrip()
+    return joined
+
+
+# ---------------------------------------------------------------------------
+# TypeScript type annotation parsing
+# ---------------------------------------------------------------------------
+
+
+def _parse_ts_type_node(
+    node: Any,
+    type_aliases: dict[str, dict[str, IRType]],
+    cb_aliases: dict[str, dict[str, tuple[list[IRType], IRType | None]]],
+) -> tuple[IRType, tuple[list[IRType], IRType | None] | None]:
+    """Convert a Tree-sitter TS type node into (IRType, optional callback signature)."""
+    if node is None:
+        return IRType.unknown(), None
+    t = node.type
+    if t == "type_annotation":
+        named = [c for c in node.named_children if c.type != "comment"]
+        if named:
+            return _parse_ts_type_node(named[0], type_aliases, cb_aliases)
+        return IRType.unknown(), None
+    if t == "predefined_type":
+        txt = _node_text(node).strip()
+        if txt == "string":
+            return IRType.string(), None
+        if txt == "number":
+            return IRType.float(), None
+        if txt == "boolean":
+            return IRType.bool(), None
+        if txt in ("void", "null", "undefined"):
+            return IRType.void(), None
+        return IRType.unknown(), None
+    if t == "type_identifier":
+        name = _node_text(node).strip()
+        if name in type_aliases:
+            return IRType.struct_ref(name), None
+        return IRType.unknown(), None
+    if t == "array_type":
+        elem = node.named_children[0] if node.named_children else None
+        elem_t, _ = _parse_ts_type_node(elem, type_aliases, cb_aliases)
+        return IRType.list_of(elem_t), None
+    if t == "generic_type":
+        name_node = node.child_by_field_name("name")
+        args_node = node.child_by_field_name("type_arguments")
+        gname = _node_text(name_node).strip() if name_node is not None else ""
+        if gname in ("Array", "ReadonlyArray") and args_node is not None and args_node.named_children:
+            elem_t, _ = _parse_ts_type_node(args_node.named_children[0], type_aliases, cb_aliases)
+            return IRType.list_of(elem_t), None
+        return IRType.unknown(), None
+    if t == "function_type":
+        params_node = node.child_by_field_name("parameters")
+        ret_node = node.child_by_field_name("return_type")
+        p_types: list[IRType] = []
+        if params_node is not None:
+            for p in params_node.named_children:
+                if p.type in ("required_parameter", "optional_parameter"):
+                    ann = p.child_by_field_name("type")
+                    pt, _ = _parse_ts_type_node(ann, type_aliases, cb_aliases)
+                    p_types.append(pt)
+        ret_t, _ = _parse_ts_type_node(ret_node, type_aliases, cb_aliases)
+        return IRType.void(), (p_types, ret_t if ret_t.kind != "void" else None)
+    if t == "union_type":
+        # Support `T | null | undefined` unwrapping.
+        members = [c for c in node.named_children if c.type != "comment"]
+        non_null: list[tuple[IRType, tuple[list[IRType], IRType | None] | None]] = []
+        for m in members:
+            txt = _node_text(m).strip()
+            if txt in ("null", "undefined"):
+                continue
+            non_null.append(_parse_ts_type_node(m, type_aliases, cb_aliases))
+        if len(non_null) == 1:
+            return non_null[0]
+        return IRType.unknown(), None
+    if t == "parenthesized_type" and node.named_children:
+        return _parse_ts_type_node(node.named_children[0], type_aliases, cb_aliases)
+    return IRType.unknown(), None
+
+
+def _extract_object_type_members(
+    obj_type_node: Any,
+    type_aliases: dict[str, dict[str, IRType]],
+    cb_aliases: dict[str, dict[str, tuple[list[IRType], IRType | None]]],
+) -> tuple[dict[str, IRType], dict[str, tuple[list[IRType], IRType | None]]]:
+    fields: dict[str, IRType] = {}
+    callbacks: dict[str, tuple[list[IRType], IRType | None]] = {}
+    for ch in obj_type_node.named_children:
+        if ch.type not in ("property_signature", "method_signature"):
+            continue
+        name_node = ch.child_by_field_name("name")
+        type_node = ch.child_by_field_name("type")
+        if name_node is None:
+            continue
+        prop_name = _node_text(name_node).strip()
+        if ch.type == "method_signature":
+            params_node = ch.child_by_field_name("parameters")
+            p_types: list[IRType] = []
+            if params_node is not None:
+                for p in params_node.named_children:
+                    ann = p.child_by_field_name("type")
+                    pt, _ = _parse_ts_type_node(ann, type_aliases, cb_aliases)
+                    p_types.append(pt)
+            ret_t, _ = _parse_ts_type_node(type_node, type_aliases, cb_aliases)
+            callbacks[prop_name] = (p_types, ret_t if ret_t.kind != "void" else None)
+            fields[prop_name] = IRType.void()
+        else:
+            ft, cb_sig = _parse_ts_type_node(type_node, type_aliases, cb_aliases)
+            fields[prop_name] = ft
+            if cb_sig is not None:
+                callbacks[prop_name] = cb_sig
+    return fields, callbacks
+
+
+# ---------------------------------------------------------------------------
+# Parsed module representation
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _ParsedModule:
+    path: Path
+    imports: list[JSImportDecl] = field(default_factory=list)
+    exports: list[JSExportDecl] = field(default_factory=list)
+    constants: dict[str, tuple[JSExpr, SourceSpan | None]] = field(default_factory=dict)
+    functions: dict[str, JSFuncDecl | JSArrowFunc] = field(default_factory=dict)
+    components: dict[str, ReactComponentDef] = field(default_factory=dict)
+    statements: list[JSStmt] = field(default_factory=list)
+    default_export_name: str | None = None
+    default_export_comp: ReactComponentDef | None = None
+    exported_names: dict[str, str] = field(default_factory=dict)  # exported -> local
+    type_aliases: dict[str, dict[str, IRType]] = field(default_factory=dict)
+    cb_aliases: dict[str, dict[str, tuple[list[IRType], IRType | None]]] = field(
+        default_factory=dict
+    )
+    diagnostics: list[Diagnostic] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# TSX / JSX CST -> ReactExpr / JSStmt converter
+# ---------------------------------------------------------------------------
+
+
+class _TSXConverter:
+    def __init__(self, filename: str, diagnostics: list[Diagnostic]):
+        self.filename = filename
+        self.diagnostics = diagnostics
+        self.type_aliases: dict[str, dict[str, IRType]] = {}
+        self.cb_aliases: dict[str, dict[str, tuple[list[IRType], IRType | None]]] = {}
+        self.components: dict[str, ReactComponentDef] = {}
+        self.call_type_hints: dict[int, IRType] = {}
+        self.arrow_prop_params: dict[int, tuple[list[ReactPropParam], str | None, dict[str, IRType], dict[str, tuple[list[IRType], IRType | None]]]] = {}
+
+    def _span(self, node: Any) -> SourceSpan:
+        return _span_of(node, self.filename)
+
+    def _jsx_tag_name(self, node: Any) -> str:
+        if node is None:
+            return ""
+        return _node_text(node).strip()
+
+    def _is_component_tag(self, tag: str) -> bool:
+        if not tag:
+            return False
+        if "." in tag:
+            return True
+        return tag[0].isupper()
+
+    def convert_jsx_element(self, node: Any) -> ReactElementNode | ReactFragmentNode:
+        span = self._span(node)
+        if node.type == "jsx_fragment":
+            children = self._convert_jsx_children(node)
+            return ReactFragmentNode(children=children, span=span)
+
+        if node.type == "jsx_self_closing_element":
+            open_tag = node
+            child_nodes: list[Any] = []
+        else:
+            open_tag = node.child_by_field_name("open_tag")
+            child_nodes = node.named_children
+
+        name_node = open_tag.child_by_field_name("name") if open_tag is not None else None
+        tag = self._jsx_tag_name(name_node)
+        props: dict[str, ReactExpr] = {}
+        key_expr: ReactExpr | None = None
+        spread_props: list[JSExpr] = []
+
+        if open_tag is not None:
+            for attr in open_tag.named_children:
+                if attr.type == "jsx_attribute":
+                    attr_name_node = attr.named_children[0] if attr.named_children else None
+                    if attr_name_node is None:
+                        continue
+                    attr_name = _node_text(attr_name_node).strip()
+                    if len(attr.named_children) < 2:
+                        val_expr: ReactExpr = JSLiteral(True, "bool", self._span(attr))
+                    else:
+                        vnode = attr.named_children[1]
+                        if vnode.type == "string":
+                            val_expr = JSLiteral(
+                                _unquote_js_string(_node_text(vnode)),
+                                "string",
+                                self._span(vnode),
+                            )
+                        elif vnode.type == "jsx_expression":
+                            inner = [c for c in vnode.named_children if c.type != "comment"]
+                            if inner:
+                                val_expr = self.convert_expr(inner[0])
+                            else:
+                                val_expr = JSLiteral(True, "bool", self._span(vnode))
+                        elif vnode.type in ("jsx_element", "jsx_self_closing_element", "jsx_fragment"):
+                            val_expr = self.convert_jsx_element(vnode)
+                        else:
+                            val_expr = self.convert_expr(vnode)
+                    if attr_name == "key":
+                        key_expr = val_expr
+                    else:
+                        props[attr_name] = val_expr
+                elif attr.type == "jsx_expression":
+                    # Handles JSX spread attribute `{...props}`
+                    for sub in attr.named_children:
+                        if sub.type == "spread_element" and sub.named_children:
+                            spread_props.append(self.convert_expr(sub.named_children[0]))
+                            self.diagnostics.append(
+                                Diagnostic(
+                                    level="warning",
+                                    message=f"JSX spread attributes on <{tag}> are not supported",
+                                    tag=tag if not self._is_component_tag(tag) else None,
+                                    source=span.file,
+                                    line=span.line,
+                                    column=span.column,
+                                )
+                            )
+
+        children = self._convert_jsx_children_from_nodes(child_nodes)
+        if tag in _FRAGMENT_TAGS:
+            return ReactFragmentNode(children=children, span=span)
+
+        return ReactElementNode(
+            tag=tag,
+            is_component=self._is_component_tag(tag),
+            props=props,
+            key_expr=key_expr,
+            children=children,
+            spread_props=spread_props,
+            span=span,
+        )
+
+    def _convert_jsx_children(self, frag_node: Any) -> list[ReactChild]:
+        return self._convert_jsx_children_from_nodes(frag_node.named_children)
+
+    def _convert_jsx_children_from_nodes(self, nodes: list[Any]) -> list[ReactChild]:
+        out: list[ReactChild] = []
+        for ch in nodes:
+            t = ch.type
+            if t in ("jsx_opening_element", "jsx_closing_element", "comment"):
+                continue
+            if t in ("jsx_element", "jsx_self_closing_element", "jsx_fragment"):
+                out.append(self.convert_jsx_element(ch))
+            elif t == "jsx_text":
+                collapsed = collapse_jsx_text(_node_text(ch))
+                if collapsed:
+                    out.append(ReactTextNode(collapsed, self._span(ch)))
+            elif t == "jsx_expression":
+                inner = [c for c in ch.named_children if c.type != "comment"]
+                if not inner:
+                    # JSX comment `{/* ... */}` or empty `{}`
+                    continue
+                expr = self.convert_expr(inner[0])
+                if isinstance(expr, (ReactElementNode, ReactFragmentNode)):
+                    out.append(expr)
+                elif isinstance(expr, JSLiteral) and expr.kind == "string":
+                    if expr.value:
+                        out.append(ReactTextNode(str(expr.value), self._span(ch)))
+                else:
+                    out.append(ReactExprChild(expr, self._span(ch)))
+        return out
+
+    def _parse_params_full(
+        self, params_node: Any
+    ) -> tuple[list[str], list[ReactPropParam], str | None, dict[str, IRType], dict[str, tuple[list[IRType], IRType | None]]]:
+        """Parse function/arrow params supporting TS annotations and React destructuring."""
+        simple_names: list[str] = []
+        prop_params: list[ReactPropParam] = []
+        props_obj_name: str | None = None
+        prop_hints: dict[str, IRType] = {}
+        cb_hints: dict[str, tuple[list[IRType], IRType | None]] = {}
+
+        if params_node is None:
+            return simple_names, prop_params, props_obj_name, prop_hints, cb_hints
+        if params_node.type == "identifier":
+            nm = _node_text(params_node)
+            return [nm], [], nm, prop_hints, cb_hints
+
+        raw_params = [c for c in params_node.named_children if c.type != "comment"]
+        for p in raw_params:
+            p_node = p
+            ann_node = None
+            default_node = None
+            if p.type in ("required_parameter", "optional_parameter"):
+                p_node = p.child_by_field_name("pattern")
+                ann_node = p.child_by_field_name("type")
+                default_node = p.child_by_field_name("value")
+            elif p.type == "assignment_pattern":
+                p_node = p.child_by_field_name("left")
+                default_node = p.child_by_field_name("right")
+                if p_node is not None and p_node.type == "identifier":
+                    ann_node = p_node.child_by_field_name("type")
+
+            if p_node is None:
+                continue
+
+            if ann_node is not None:
+                inner_ann = next((c for c in ann_node.named_children if c.type != "comment"), None)
+                if inner_ann is not None and inner_ann.type == "object_type":
+                    f_hints, c_hints = _extract_object_type_members(
+                        inner_ann, self.type_aliases, self.cb_aliases
+                    )
+                    prop_hints.update(f_hints)
+                    cb_hints.update(c_hints)
+                elif inner_ann is not None and inner_ann.type == "type_identifier":
+                    alias_name = _node_text(inner_ann).strip()
+                    if alias_name in self.type_aliases:
+                        prop_hints.update(self.type_aliases[alias_name])
+                    if alias_name in self.cb_aliases:
+                        cb_hints.update(self.cb_aliases[alias_name])
+
+            if p_node.type == "identifier":
+                nm = _node_text(p_node)
+                simple_names.append(nm)
+                if props_obj_name is None:
+                    props_obj_name = nm
+            elif p_node.type == "object_pattern":
+                simple_names.append("__props")
+                for entry in p_node.named_children:
+                    if entry.type == "shorthand_property_identifier_pattern":
+                        k = _node_text(entry)
+                        prop_params.append(
+                            ReactPropParam(
+                                name=k,
+                                local_name=k,
+                                default_expr=None,
+                                type_hint=prop_hints.get(k),
+                                callback_param_types=cb_hints[k][0] if k in cb_hints else None,
+                                callback_return_type=cb_hints[k][1] if k in cb_hints else None,
+                                is_children=(k == "children"),
+                                span=self._span(entry),
+                            )
+                        )
+                    elif entry.type == "pair_pattern":
+                        k_node = entry.child_by_field_name("key")
+                        v_node = entry.child_by_field_name("value")
+                        k = _node_text(k_node) if k_node is not None else ""
+                        local_nm = k
+                        def_expr: JSExpr | None = None
+                        if v_node is not None and v_node.type == "assignment_pattern":
+                            lv = v_node.child_by_field_name("left")
+                            rv = v_node.child_by_field_name("right")
+                            local_nm = _node_text(lv) if lv is not None else k
+                            def_expr = self.convert_expr(rv) if rv is not None else None
+                        elif v_node is not None:
+                            local_nm = _node_text(v_node)
+                        prop_params.append(
+                            ReactPropParam(
+                                name=k,
+                                local_name=local_nm,
+                                default_expr=def_expr,
+                                type_hint=prop_hints.get(k),
+                                callback_param_types=cb_hints[k][0] if k in cb_hints else None,
+                                callback_return_type=cb_hints[k][1] if k in cb_hints else None,
+                                is_children=(k == "children"),
+                                span=self._span(entry),
+                            )
+                        )
+                    elif entry.type == "object_assignment_pattern":
+                        lv = entry.child_by_field_name("left")
+                        rv = entry.child_by_field_name("right")
+                        if lv is not None:
+                            k = _node_text(lv)
+                            def_expr = self.convert_expr(rv) if rv is not None else None
+                            prop_params.append(
+                                ReactPropParam(
+                                    name=k,
+                                    local_name=k,
+                                    default_expr=def_expr,
+                                    type_hint=prop_hints.get(k),
+                                    callback_param_types=cb_hints[k][0] if k in cb_hints else None,
+                                    callback_return_type=cb_hints[k][1] if k in cb_hints else None,
+                                    is_children=(k == "children"),
+                                    span=self._span(entry),
+                                )
+                            )
+                    elif entry.type == "rest_pattern":
+                        sp = self._span(entry)
+                        self.diagnostics.append(
+                            Diagnostic(
+                                level="warning",
+                                message="rest prop destructuring (...rest) is not supported",
+                                source=sp.file,
+                                line=sp.line,
+                                column=sp.column,
+                            )
+                        )
+            elif p_node.type == "array_pattern":
+                simple_names.append(f"__arr_{len(simple_names)}")
+            else:
+                simple_names.append(_node_text(p_node))
+
+        return simple_names, prop_params, props_obj_name, prop_hints, cb_hints
+
+    def _parse_destructuring_pattern(self, node: Any) -> JSArrayPattern | JSObjectPattern | None:
+        span = self._span(node)
+        if node.type == "array_pattern":
+            elems: list[str | None] = []
+            for ch in node.children:
+                if ch.type in ("[", "]", ",", "comment"):
+                    continue
+                if ch.type == "identifier":
+                    elems.append(_node_text(ch))
+                elif ch.type == "assignment_pattern":
+                    lv = ch.child_by_field_name("left")
+                    elems.append(_node_text(lv) if lv is not None else None)
+                else:
+                    elems.append(None)
+            return JSArrayPattern(elems, span)
+        if node.type == "object_pattern":
+            entries: list[JSObjectPatternEntry] = []
+            rest_name: str | None = None
+            for ch in node.named_children:
+                if ch.type == "shorthand_property_identifier_pattern":
+                    nm = _node_text(ch)
+                    entries.append(JSObjectPatternEntry(nm, nm))
+                elif ch.type == "pair_pattern":
+                    k = ch.child_by_field_name("key")
+                    v = ch.child_by_field_name("value")
+                    if k is not None and v is not None:
+                        if v.type == "assignment_pattern":
+                            lv = v.child_by_field_name("left")
+                            rv = v.child_by_field_name("right")
+                            entries.append(
+                                JSObjectPatternEntry(
+                                    _node_text(k),
+                                    _node_text(lv) if lv is not None else _node_text(k),
+                                    self.convert_expr(rv) if rv is not None else None,
+                                )
+                            )
+                        else:
+                            entries.append(JSObjectPatternEntry(_node_text(k), _node_text(v)))
+                elif ch.type == "object_assignment_pattern":
+                    lv = ch.child_by_field_name("left")
+                    rv = ch.child_by_field_name("right")
+                    if lv is not None:
+                        nm = _node_text(lv)
+                        entries.append(
+                            JSObjectPatternEntry(
+                                nm, nm, self.convert_expr(rv) if rv is not None else None
+                            )
+                        )
+                elif ch.type == "rest_pattern" and ch.named_children:
+                    rest_name = _node_text(ch.named_children[0])
+            return JSObjectPattern(entries, rest_name, span)
+        return None
+
+    def convert_expr(self, node: Any) -> ReactExpr:
+        span = self._span(node)
+        t = node.type
+
+        if t == "ERROR" or node.is_missing:
+            txt = _node_text(node)
+            self.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"syntax error near '{txt[:60]}'",
+                    source=span.file,
+                    line=span.line,
+                    column=span.column,
+                )
+            )
+            return JSUnsupportedExpr(txt[:80], "syntax error", span)
+
+        # Unwrap TypeScript-only expression wrappers cleanly.
+        if t in ("as_expression", "satisfies_expression", "non_null_expression", "type_assertion"):
+            inner = [c for c in node.named_children if c.type not in ("comment", "type_annotation")]
+            if inner:
+                return self.convert_expr(inner[0] if t != "type_assertion" else inner[-1])
+
+        if t in ("jsx_element", "jsx_self_closing_element", "jsx_fragment"):
+            return self.convert_jsx_element(node)
+
+        if t == "parenthesized_expression":
+            named = [c for c in node.named_children if c.type != "comment"]
+            if len(named) == 1:
+                return self.convert_expr(named[0])
+            return JSUnsupportedExpr(_node_text(node)[:80], "unsupported parenthesized expression", span)
+
+        if t == "identifier":
+            return JSIdent(_node_text(node), span)
+        if t == "number":
+            return _parse_number(_node_text(node), span)
+        if t == "string":
+            return JSLiteral(_unquote_js_string(_node_text(node)), "string", span)
+        if t == "true":
+            return JSLiteral(True, "bool", span)
+        if t == "false":
+            return JSLiteral(False, "bool", span)
+        if t == "null":
+            return JSLiteral(None, "null", span)
+        if t == "undefined":
+            return JSLiteral(None, "undefined", span)
+
+        if t == "template_string":
+            parts: list[str | JSExpr] = []
+            for child in node.children:
+                if child.type in ("`", "comment"):
+                    continue
+                if child.type in ("string_fragment", "escape_sequence"):
+                    parts.append(_unquote_js_string(_node_text(child)))
+                elif child.type == "template_substitution":
+                    sub_named = [c for c in child.named_children if c.type != "comment"]
+                    if sub_named:
+                        parts.append(self.convert_expr(sub_named[0]))
+            if not parts:
+                return JSLiteral("", "string", span)
+            if all(isinstance(p, str) for p in parts):
+                return JSLiteral("".join(parts), "string", span)
+            return JSTemplateLiteral(parts, span)
+
+        if t == "member_expression":
+            obj = node.child_by_field_name("object")
+            prop = node.child_by_field_name("property")
+            if obj is not None and prop is not None:
+                return JSMemberExpr(
+                    self.convert_expr(obj), _node_text(prop), False, span
+                )
+            return JSUnsupportedExpr(_node_text(node)[:80], "unsupported member expression", span)
+
+        if t == "subscript_expression":
+            obj = node.child_by_field_name("object")
+            idx = node.child_by_field_name("index")
+            if obj is not None and idx is not None:
+                idx_expr = self.convert_expr(idx)
+                prop_str = str(idx_expr.value) if isinstance(idx_expr, JSLiteral) else ""
+                return JSMemberExpr(
+                    self.convert_expr(obj), prop_str, True, span, index_expr=idx_expr
+                )
+
+        if t == "object":
+            entries: list[tuple[str, JSExpr]] = []
+            for ch in node.named_children:
+                if ch.type == "pair":
+                    k = ch.child_by_field_name("key")
+                    v = ch.child_by_field_name("value")
+                    if k is not None and v is not None:
+                        k_txt = _node_text(k).strip()
+                        if k.type == "string":
+                            k_txt = _unquote_js_string(k_txt)
+                        entries.append((k_txt, self.convert_expr(v)))
+                elif ch.type == "shorthand_property_identifier":
+                    nm = _node_text(ch)
+                    entries.append((nm, JSIdent(nm, self._span(ch))))
+                elif ch.type == "spread_element":
+                    return JSUnsupportedExpr(_node_text(node)[:80], "object spread is not supported", span)
+            return JSObjectLiteral(entries, span)
+
+        if t == "array":
+            elems: list[JSExpr] = []
+            for ch in node.named_children:
+                if ch.type == "comment":
+                    continue
+                if ch.type == "spread_element":
+                    return JSUnsupportedExpr(_node_text(node)[:80], "array spread is not supported", span)
+                elems.append(self.convert_expr(ch))
+            return JSArrayLiteral(elems, span)
+
+        if t == "call_expression":
+            fn_node = node.child_by_field_name("function")
+            args_node = node.child_by_field_name("arguments")
+            type_args_node = node.child_by_field_name("type_arguments")
+            callee = self.convert_expr(fn_node) if fn_node is not None else JSUnsupportedExpr("", "missing callee", span)
+            args: list[JSExpr] = []
+            if args_node is not None:
+                for a in args_node.named_children:
+                    if a.type == "comment":
+                        continue
+                    if a.type == "spread_element":
+                        return JSUnsupportedExpr(_node_text(node)[:80], "spread call argument is not supported", span)
+                    args.append(self.convert_expr(a))
+            call_expr = JSCallExpr(callee, args, span)
+            if type_args_node is not None and type_args_node.named_children:
+                hint_t, _ = _parse_ts_type_node(
+                    type_args_node.named_children[0], self.type_aliases, self.cb_aliases
+                )
+                if hint_t.kind != "unknown":
+                    self.call_type_hints[id(call_expr)] = hint_t
+            return call_expr
+
+        if t == "unary_expression":
+            op_node = node.child_by_field_name("operator")
+            arg_node = node.child_by_field_name("argument")
+            if op_node is not None and arg_node is not None:
+                return JSUnaryExpr(_node_text(op_node), self.convert_expr(arg_node), span)
+
+        if t == "update_expression":
+            op_node = node.child_by_field_name("operator")
+            arg_node = node.child_by_field_name("argument")
+            if op_node is not None and arg_node is not None:
+                op_txt = _node_text(op_node)
+                prefix = op_node.start_byte < arg_node.start_byte
+                if op_txt in ("++", "--"):
+                    return JSUpdateExpr(op_txt, self.convert_expr(arg_node), prefix, span)
+
+        if t == "binary_expression":
+            left = node.child_by_field_name("left")
+            op_node = node.child_by_field_name("operator")
+            right = node.child_by_field_name("right")
+            if left is not None and op_node is not None and right is not None:
+                return JSBinaryExpr(
+                    _node_text(op_node),
+                    self.convert_expr(left),
+                    self.convert_expr(right),
+                    span,
+                )
+
+        if t in ("assignment_expression", "augmented_assignment_expression"):
+            left = node.child_by_field_name("left")
+            op_node = node.child_by_field_name("operator")
+            right = node.child_by_field_name("right")
+            op_txt = _node_text(op_node) if op_node is not None else "="
+            if left is not None and right is not None and op_txt in ("=", "+=", "-=", "*=", "/="):
+                return JSAssignExpr(op_txt, self.convert_expr(left), self.convert_expr(right), span)
+            return JSUnsupportedExpr(_node_text(node)[:80], f"unsupported assignment operator '{op_txt}'", span)
+
+        if t == "ternary_expression":
+            cond = node.child_by_field_name("condition")
+            cons = node.child_by_field_name("consequence")
+            alt = node.child_by_field_name("alternative")
+            if cond is not None and cons is not None and alt is not None:
+                return JSTernaryExpr(
+                    self.convert_expr(cond),
+                    self.convert_expr(cons),
+                    self.convert_expr(alt),
+                    span,
+                )
+
+        if t == "arrow_function":
+            raw_text = _node_text(node).lstrip()
+            if raw_text.startswith("async "):
+                return JSUnsupportedExpr(raw_text[:80], "async arrow function unsupported", span)
+            params_node = node.child_by_field_name("parameters") or node.child_by_field_name("parameter")
+            body_node = node.child_by_field_name("body")
+            simple_params, prop_params, props_obj_name, prop_hints, cb_hints = self._parse_params_full(params_node)
+            if body_node is not None and body_node.type == "statement_block":
+                body: JSExpr | list[JSStmt] = self.convert_block(body_node)
+            elif body_node is not None:
+                body = self.convert_expr(body_node)
+            else:
+                body = []
+            arrow = JSArrowFunc(simple_params, body, span)
+            self.arrow_prop_params[id(arrow)] = (prop_params, props_obj_name, prop_hints, cb_hints)
+            return arrow
+
+        if t == "function_expression":
+            raw_text = _node_text(node).lstrip()
+            if raw_text.startswith("async "):
+                return JSUnsupportedExpr(raw_text[:80], "async function unsupported", span)
+            params_node = node.child_by_field_name("parameters")
+            body_node = node.child_by_field_name("body")
+            simple_params, _, _, _, _ = self._parse_params_full(params_node)
+            return JSArrowFunc(simple_params, self.convert_block(body_node), span)
+
+        if t == "await_expression":
+            return JSUnsupportedExpr(_node_text(node)[:80], "await/async is not supported", span)
+        if t == "new_expression":
+            return JSUnsupportedExpr(_node_text(node)[:80], "new expression is not supported", span)
+        if t == "regex":
+            return JSUnsupportedExpr(_node_text(node)[:80], "regular expression literals are not supported", span)
+
+        return JSUnsupportedExpr(_node_text(node)[:80], f"unsupported expression '{t}'", span)
+
+    def convert_block(self, node: Any | None) -> list[JSStmt]:
+        if node is None:
+            return []
+        if node.type != "statement_block":
+            return self.convert_stmt(node)
+        out: list[JSStmt] = []
+        for ch in node.named_children:
+            out.extend(self.convert_stmt(ch))
+        return out
+
+    def convert_stmt(self, node: Any) -> list[JSStmt]:
+        span = self._span(node)
+        t = node.type
+
+        if t in ("comment", "empty_statement"):
+            return []
+
+        if t == "interface_declaration":
+            name_node = node.child_by_field_name("name")
+            body_node = node.child_by_field_name("body")
+            if name_node is not None and body_node is not None:
+                f_hints, c_hints = _extract_object_type_members(
+                    body_node, self.type_aliases, self.cb_aliases
+                )
+                self.type_aliases[_node_text(name_node).strip()] = f_hints
+                self.cb_aliases[_node_text(name_node).strip()] = c_hints
+            return []
+
+        if t == "type_alias_declaration":
+            name_node = node.child_by_field_name("name")
+            val_node = node.child_by_field_name("value")
+            if name_node is not None and val_node is not None and val_node.type == "object_type":
+                f_hints, c_hints = _extract_object_type_members(
+                    val_node, self.type_aliases, self.cb_aliases
+                )
+                self.type_aliases[_node_text(name_node).strip()] = f_hints
+                self.cb_aliases[_node_text(name_node).strip()] = c_hints
+            return []
+
+        if t == "ERROR" or node.is_missing:
+            txt = _node_text(node)
+            self.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"syntax error near '{txt[:60]}'",
+                    source=span.file,
+                    line=span.line,
+                    column=span.column,
+                )
+            )
+            return [JSUnsupportedStmt(txt[:80], "syntax error", span)]
+
+        if t in ("lexical_declaration", "variable_declaration"):
+            kind_tok = node.children[0].type if node.children else "let"
+            kind = kind_tok if kind_tok in ("let", "const", "var") else "let"
+            out: list[JSStmt] = []
+            for ch in node.named_children:
+                if ch.type != "variable_declarator":
+                    continue
+                name_node = ch.child_by_field_name("name")
+                val_node = ch.child_by_field_name("value")
+                ch_span = self._span(ch)
+                if name_node is None:
+                    continue
+                if name_node.type == "identifier":
+                    init_expr = self.convert_expr(val_node) if val_node is not None else None
+                    out.append(JSVarDecl(kind, _node_text(name_node), init_expr, ch_span))
+                elif name_node.type in ("array_pattern", "object_pattern"):
+                    pat = self._parse_destructuring_pattern(name_node)
+                    if pat is not None and val_node is not None:
+                        out.append(JSDestructVarDecl(kind, pat, self.convert_expr(val_node), ch_span))
+                    else:
+                        out.append(JSUnsupportedStmt(_node_text(ch)[:80], "unsupported destructuring declaration", ch_span))
+                else:
+                    out.append(JSUnsupportedStmt(_node_text(ch)[:80], "unsupported variable pattern", ch_span))
+            return out
+
+        if t == "function_declaration":
+            raw_text = _node_text(node).lstrip()
+            if raw_text.startswith("async "):
+                return [JSUnsupportedStmt(raw_text[:80], "async function declaration is not supported", span)]
+            name_node = node.child_by_field_name("name")
+            params_node = node.child_by_field_name("parameters")
+            body_node = node.child_by_field_name("body")
+            if name_node is None:
+                return [JSUnsupportedStmt(_node_text(node)[:80], "anonymous function declaration unsupported", span)]
+            fn_name = _node_text(name_node)
+            simple_params, prop_params, props_obj_name, prop_hints, cb_hints = self._parse_params_full(params_node)
+            body_stmts = self.convert_block(body_node)
+            fn_decl = JSFuncDecl(fn_name, simple_params, body_stmts, span)
+            comp = _try_extract_component_def(
+                fn_name,
+                prop_params,
+                props_obj_name,
+                body_stmts,
+                prop_hints,
+                cb_hints,
+                self.call_type_hints,
+                span,
+            )
+            if comp is not None:
+                self.components[fn_name] = comp
+            return [fn_decl]
+
+        if t == "expression_statement":
+            named = [c for c in node.named_children if c.type != "comment"]
+            if not named:
+                return []
+            return [JSExprStmt(self.convert_expr(named[0]), span)]
+
+        if t == "if_statement":
+            cond = node.child_by_field_name("condition")
+            cons = node.child_by_field_name("consequence")
+            alt = node.child_by_field_name("alternative")
+            if cond is None or cons is None:
+                return [JSUnsupportedStmt(_node_text(node)[:80], "malformed if statement", span)]
+            alt_stmts: list[JSStmt] = []
+            if alt is not None:
+                if alt.type == "else_clause":
+                    inner = [c for c in alt.named_children if c.type != "comment"]
+                    if inner:
+                        alt_stmts = self.convert_block(inner[0])
+                else:
+                    alt_stmts = self.convert_block(alt)
+            return [JSIfStmt(self.convert_expr(cond), self.convert_block(cons), alt_stmts, span)]
+
+        if t == "return_statement":
+            named = [c for c in node.named_children if c.type != "comment"]
+            val = self.convert_expr(named[0]) if named else None
+            return [JSReturnStmt(val, span)]
+
+        if t == "statement_block":
+            return self.convert_block(node)
+
+        if t == "for_in_statement":
+            is_for_of = any(c.type == "of" for c in node.children)
+            left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
+            body = node.child_by_field_name("body")
+            if is_for_of and left is not None and right is not None and body is not None:
+                return [JSForOfStmt(_node_text(left).strip(), self.convert_expr(right), self.convert_block(body), span)]
+            return [JSUnsupportedStmt(_node_text(node)[:80], "for..in loop is not supported", span)]
+
+        if t == "import_statement":
+            # Skip TypeScript `import type ...`.
+            raw_hdr = _node_text(node).lstrip()
+            if raw_hdr.startswith("import type ") or raw_hdr.startswith("import type{"):
+                return []
+            src_node = node.child_by_field_name("source")
+            if src_node is None:
+                return []
+            source_str = _unquote_js_string(_node_text(src_node))
+            default_local: str | None = None
+            specifiers: list[tuple[str, str]] = []
+            clause = next((c for c in node.named_children if c.type == "import_clause"), None)
+            if clause is not None:
+                for c in clause.named_children:
+                    if c.type == "identifier":
+                        default_local = _node_text(c)
+                    elif c.type == "named_imports":
+                        for spec in c.named_children:
+                            if spec.type != "import_specifier":
+                                continue
+                            spec_txt = _node_text(spec).lstrip()
+                            if spec_txt.startswith("type "):
+                                continue
+                            orig = spec.child_by_field_name("name")
+                            alias = spec.child_by_field_name("alias")
+                            if orig is not None:
+                                orig_name = _node_text(orig)
+                                local_name = _node_text(alias) if alias is not None else orig_name
+                                specifiers.append((orig_name, local_name))
+                    elif c.type == "namespace_import":
+                        ident = next((sc for sc in c.named_children if sc.type == "identifier"), None)
+                        if ident is not None:
+                            specifiers.append(("*", _node_text(ident)))
+            return [JSImportDecl(specifiers, default_local, source_str, span)]
+
+        if t == "export_statement":
+            raw_hdr = _node_text(node).lstrip()
+            if raw_hdr.startswith("export type ") or raw_hdr.startswith("export interface "):
+                # Still register exported interface/type aliases for prop typing!
+                decl_node = node.child_by_field_name("declaration")
+                if decl_node is not None and decl_node.type in ("interface_declaration", "type_alias_declaration"):
+                    self.convert_stmt(decl_node)
+                return []
+            is_default = any(c.type == "default" for c in node.children)
+            decl_node = node.child_by_field_name("declaration")
+            val_node = node.child_by_field_name("value")
+            clause = next((c for c in node.named_children if c.type == "export_clause"), None)
+            if clause is not None:
+                named_exports: list[tuple[str, str]] = []
+                for spec in clause.named_children:
+                    if spec.type != "export_specifier":
+                        continue
+                    orig = spec.child_by_field_name("name")
+                    alias = spec.child_by_field_name("alias")
+                    if orig is not None:
+                        orig_name = _node_text(orig)
+                        exp_name = _node_text(alias) if alias is not None else orig_name
+                        named_exports.append((orig_name, exp_name))
+                return [JSExportDecl(None, False, named_exports, span)]
+            if decl_node is not None:
+                if decl_node.type in ("interface_declaration", "type_alias_declaration"):
+                    self.convert_stmt(decl_node)
+                    return []
+                decls = self.convert_stmt(decl_node)
+                for d in decls:
+                    if isinstance(d, JSFuncDecl) and d.name in self.components:
+                        self.components[d.name].exported = True
+                return [JSExportDecl(d, is_default, [], span) for d in decls]
+            if val_node is not None:
+                return [JSExportDecl(self.convert_expr(val_node), is_default, [], span)]
+            return [JSUnsupportedStmt(_node_text(node)[:80], "unsupported export statement", span)]
+
+        return [JSUnsupportedStmt(_node_text(node)[:80], f"unsupported statement '{t}'", span)]
+
+
+def _is_hook_call(expr: JSExpr) -> tuple[str, list[JSExpr], SourceSpan] | None:
+    if not isinstance(expr, JSCallExpr):
+        return None
+    if isinstance(expr.callee, JSIdent) and expr.callee.name.startswith(_REACT_HOOK_PREFIX):
+        name = expr.callee.name
+        if len(name) > 3 and name[3].isupper():
+            return name, expr.args, expr.span
+    if (
+        isinstance(expr.callee, JSMemberExpr)
+        and not expr.callee.computed
+        and expr.callee.prop.startswith(_REACT_HOOK_PREFIX)
+        and len(expr.callee.prop) > 3
+        and expr.callee.prop[3].isupper()
+    ):
+        return expr.callee.prop, expr.args, expr.span
+    return None
+
+
+def _expr_to_react_child(expr: Any, span: SourceSpan | None = None) -> ReactChild | None:
+    if expr is None:
+        return None
+    if isinstance(expr, (ReactElementNode, ReactFragmentNode)):
+        return expr
+    if isinstance(expr, JSLiteral):
+        if expr.kind in ("null", "undefined", "bool"):
+            return None
+        if expr.kind == "string":
+            return ReactTextNode(str(expr.value), expr.span) if expr.value else None
+        return ReactExprChild(expr, expr.span)
+    return ReactExprChild(expr, span or getattr(expr, "span", None))
+
+
+def _stmts_contain_jsx(stmts: list[JSStmt]) -> bool:
+    for s in stmts:
+        if isinstance(s, JSReturnStmt) and isinstance(s.value, (ReactElementNode, ReactFragmentNode)):
+            return True
+        if isinstance(s, JSIfStmt):
+            if _stmts_contain_jsx(s.consequent) or _stmts_contain_jsx(s.alternate):
+                return True
+    return False
+
+
+def _try_extract_component_def(
+    name: str,
+    prop_params: list[ReactPropParam],
+    props_obj_name: str | None,
+    body_stmts: list[JSStmt],
+    prop_hints: dict[str, IRType],
+    cb_hints: dict[str, tuple[list[IRType], IRType | None]],
+    call_type_hints: dict[int, IRType],
+    span: SourceSpan | None,
+    *,
+    force: bool = False,
+) -> ReactComponentDef | None:
+    """Extract a ReactComponentDef from a PascalCase function (or forced root fn)."""
+    if not force and (not name or not name[0].isupper()):
+        return None
+    if not force and not _stmts_contain_jsx(body_stmts):
+        # Also allow component returning null conditionally or using hooks.
+        has_hooks = any(
+            isinstance(s, (JSVarDecl, JSDestructVarDecl)) and s.init is not None and _is_hook_call(s.init) is not None
+            for s in body_stmts
+        )
+        if not has_hooks:
+            return None
+
+    state_hooks: list[ReactStateHook] = []
+    unsupported_hooks: list[tuple[str, SourceSpan | None]] = []
+    local_stmts: list[JSStmt] = []
+    helpers: dict[str, JSFuncDecl | JSArrowFunc] = {}
+    returns: list[ReactReturnBranch] = []
+
+    def _walk_body(stmts: list[JSStmt]) -> None:
+        for st in stmts:
+            if isinstance(st, JSDestructVarDecl) and isinstance(st.pattern, JSArrayPattern):
+                hook = _is_hook_call(st.init)
+                if hook is not None:
+                    h_name, h_args, h_span = hook
+                    if h_name == "useState" and len(st.pattern.elements) >= 2:
+                        s_nm, set_nm = st.pattern.elements[0], st.pattern.elements[1]
+                        if s_nm and set_nm:
+                            init_e = h_args[0] if h_args else JSLiteral(None, "undefined", h_span)
+                            state_hooks.append(
+                                ReactStateHook(
+                                    state_name=s_nm,
+                                    setter_name=set_nm,
+                                    initial_expr=init_e,
+                                    type_hint=call_type_hints.get(id(st.init)),
+                                    span=h_span,
+                                )
+                            )
+                            continue
+                    unsupported_hooks.append((h_name, h_span))
+                    continue
+                local_stmts.append(st)
+            elif isinstance(st, JSVarDecl):
+                if st.init is not None:
+                    hook = _is_hook_call(st.init)
+                    if hook is not None:
+                        unsupported_hooks.append((hook[0], hook[2]))
+                        continue
+                    if isinstance(st.init, JSArrowFunc):
+                        helpers[st.name] = st.init
+                        continue
+                local_stmts.append(st)
+            elif isinstance(st, JSFuncDecl):
+                helpers[st.name] = st
+            elif isinstance(st, JSExprStmt):
+                hook = _is_hook_call(st.expr)
+                if hook is not None:
+                    unsupported_hooks.append((hook[0], hook[2]))
+                    continue
+                local_stmts.append(st)
+            elif isinstance(st, JSIfStmt):
+                # Recognize early return guards: `if (cond) return <Loading />;`
+                if len(st.consequent) == 1 and isinstance(st.consequent[0], JSReturnStmt) and not st.alternate:
+                    returns.append(
+                        ReactReturnBranch(
+                            condition=st.test,
+                            value=_expr_to_react_child(st.consequent[0].value, st.consequent[0].span),
+                            span=st.span,
+                        )
+                    )
+                else:
+                    local_stmts.append(st)
+            elif isinstance(st, JSReturnStmt):
+                returns.append(
+                    ReactReturnBranch(
+                        condition=None,
+                        value=_expr_to_react_child(st.value, st.span),
+                        span=st.span,
+                    )
+                )
+            else:
+                local_stmts.append(st)
+
+    _walk_body(body_stmts)
+    return ReactComponentDef(
+        name=name,
+        params=prop_params,
+        props_object_name=props_obj_name,
+        state_hooks=state_hooks,
+        local_stmts=local_stmts,
+        helpers=helpers,
+        returns=returns,
+        unsupported_hooks=unsupported_hooks,
+        props_type_hints=prop_hints,
+        callback_type_hints=cb_hints,
+        span=span,
+    )
+
+
+def _resolve_module_path(
+    specifier: str,
+    current_dir: Path,
+    web_root: Path,
+) -> Path | None:
+    raw = specifier.strip()
+    if not raw.startswith(("./", "../", "/")):
+        return None
+    base = web_root.resolve() if raw.startswith("/") else current_dir.resolve()
+    rel = raw.lstrip("/") if raw.startswith("/") else raw
+    cand = (base / rel).resolve()
+    try:
+        cand.relative_to(web_root.resolve())
+    except ValueError:
+        return None
+    if cand.is_file():
+        return cand
+    if not cand.suffix:
+        for ext in _JS_TS_EXTS:
+            alt = cand.with_suffix(ext)
+            if alt.is_file():
+                return alt
+        for ext in _JS_TS_EXTS:
+            idx = cand / f"index{ext}"
+            if idx.is_file():
+                return idx
+    return None
+
+
+def _parse_single_module(path: Path) -> _ParsedModule:
+    parser = _load_parser_for_suffix(path.suffix)
+    src = path.read_bytes()
+    tree = parser.parse(src)
+    diags: list[Diagnostic] = []
+    conv = _TSXConverter(str(path), diags)
+    mod = _ParsedModule(path=path.resolve(), diagnostics=diags)
+
+    for child in tree.root_node.named_children:
+        stmts = conv.convert_stmt(child)
+        for st in stmts:
+            mod.statements.append(st)
+            if isinstance(st, JSImportDecl):
+                mod.imports.append(st)
+            elif isinstance(st, JSExportDecl):
+                mod.exports.append(st)
+                if st.named_exports:
+                    for orig, exp in st.named_exports:
+                        mod.exported_names[exp] = orig
+                if isinstance(st.declaration, JSVarDecl):
+                    mod.exported_names[st.declaration.name] = st.declaration.name
+                    if st.default:
+                        mod.default_export_name = st.declaration.name
+                    if st.declaration.init is not None:
+                        if isinstance(st.declaration.init, JSArrowFunc) and st.declaration.name[0:1].isupper():
+                            mod.functions[st.declaration.name] = st.declaration.init
+                        else:
+                            mod.constants[st.declaration.name] = (st.declaration.init, st.declaration.span)
+                elif isinstance(st.declaration, JSFuncDecl):
+                    mod.exported_names[st.declaration.name] = st.declaration.name
+                    mod.functions[st.declaration.name] = st.declaration
+                    if st.default:
+                        mod.default_export_name = st.declaration.name
+                elif st.default and isinstance(st.declaration, JSIdent):
+                    mod.default_export_name = st.declaration.name
+            elif isinstance(st, JSVarDecl) and st.init is not None:
+                if isinstance(st.init, JSArrowFunc):
+                    mod.functions[st.name] = st.init
+                    if st.name[:1].isupper() and isinstance(st.init.body, list):
+                        a_params = conv.arrow_prop_params.get(id(st.init), ([], None, {}, {}))
+                        comp = _try_extract_component_def(
+                            st.name,
+                            a_params[0],
+                            a_params[1],
+                            st.init.body,
+                            a_params[2],
+                            a_params[3],
+                            conv.call_type_hints,
+                            st.span,
+                        )
+                        if comp is not None:
+                            conv.components[st.name] = comp
+                    elif st.name[:1].isupper() and isinstance(st.init.body, (ReactElementNode, ReactFragmentNode)):
+                        a_params = conv.arrow_prop_params.get(id(st.init), ([], None, {}, {}))
+                        conv.components[st.name] = ReactComponentDef(
+                            name=st.name,
+                            params=a_params[0],
+                            props_object_name=a_params[1],
+                            props_type_hints=a_params[2],
+                            callback_type_hints=a_params[3],
+                            returns=[ReactReturnBranch(None, st.init.body, st.span)],
+                            span=st.span,
+                        )
+                else:
+                    mod.constants[st.name] = (st.init, st.span)
+            elif isinstance(st, JSFuncDecl):
+                mod.functions[st.name] = st
+
+    mod.components = conv.components
+    mod.type_aliases = conv.type_aliases
+    mod.cb_aliases = conv.cb_aliases
+    return mod
+
+
+def _unwrap_root_jsx(node: ReactChild | None) -> ReactChild | None:
+    cur = node
+    while isinstance(cur, ReactElementNode) and cur.tag in _BUILTIN_WRAPPERS:
+        non_empty = [
+            c
+            for c in cur.children
+            if not (isinstance(c, ReactTextNode) and not c.text.strip())
+        ]
+        if len(non_empty) == 1:
+            cur = non_empty[0]
+        elif non_empty:
+            return ReactFragmentNode(non_empty, cur.span)
+        else:
+            return None
+    return cur
+
+
+def _find_create_root_render(stmts: list[JSStmt]) -> ReactChild | None:
+    for st in stmts:
+        expr: JSExpr | None = None
+        if isinstance(st, JSExprStmt):
+            expr = st.expr
+        if not isinstance(expr, JSCallExpr):
+            continue
+        callee = expr.callee
+        if not isinstance(callee, JSMemberExpr) or callee.prop != "render":
+            continue
+        obj = callee.obj
+        if not isinstance(obj, JSCallExpr):
+            continue
+        # Match `createRoot(...)` or `ReactDOM.createRoot(...)`.
+        is_create_root = (
+            isinstance(obj.callee, JSIdent) and obj.callee.name == "createRoot"
+        ) or (
+            isinstance(obj.callee, JSMemberExpr) and obj.callee.prop == "createRoot"
+        )
+        if is_create_root and expr.args:
+            return _unwrap_root_jsx(_expr_to_react_child(expr.args[0], expr.span))
+    return None
+
+
+def _load_react_module_graph(
+    entry_path: Path,
+    web_root: Path,
+    public_dir: Path | None,
+    model: ReactAppModel,
+    visited: set[Path],
+) -> _ParsedModule | None:
+    resolved = entry_path.resolve()
+    if resolved in visited:
+        return None
+    visited.add(resolved)
+
+    mod = _parse_single_module(resolved)
+    model.diagnostics.extend(mod.diagnostics)
+    model.type_aliases.update(mod.type_aliases)
+
+    for imp in mod.imports:
+        src = imp.source.strip()
+        if not src.startswith(("./", "../", "/")):
+            # External package import (e.g. 'react', 'react-dom/client'): skip silently.
+            continue
+        ext = Path(src.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
+        if ext in _CSS_EXTS:
+            css_path, err = resolve_web_asset(
+                src, web_root=web_root, current_dir=resolved.parent, public_dir=public_dir
+            )
+            if css_path is not None and css_path not in model.css_files:
+                model.css_files.append(css_path)
+            elif err and err != "remote":
+                model.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=err,
+                        source=str(resolved),
+                        line=imp.span.line,
+                        column=imp.span.column,
+                    )
+                )
+            continue
+        if ext in _ASSET_EXTS:
+            asset_path, err = resolve_web_asset(
+                src, web_root=web_root, current_dir=resolved.parent, public_dir=public_dir
+            )
+            if asset_path is not None and imp.default_local:
+                model.asset_bindings[imp.default_local] = asset_path
+            elif err and err != "remote":
+                model.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=err,
+                        source=str(resolved),
+                        line=imp.span.line,
+                        column=imp.span.column,
+                    )
+                )
+            continue
+        target = _resolve_module_path(src, resolved.parent, web_root)
+        if target is None:
+            model.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"local module not found: '{src}'",
+                    source=str(resolved),
+                    line=imp.span.line,
+                    column=imp.span.column,
+                )
+            )
+            continue
+        sub = _load_react_module_graph(target, web_root, public_dir, model, visited)
+        if sub is not None:
+            # Handle default/named import aliasing for components & constants.
+            if imp.default_local and sub.default_export_name:
+                orig = sub.default_export_name
+                if orig in sub.components and imp.default_local != orig:
+                    model.components[imp.default_local] = sub.components[orig]
+            for orig_name, local_name in imp.specifiers:
+                mapped_orig = sub.exported_names.get(orig_name, orig_name)
+                if mapped_orig in sub.components and local_name != mapped_orig:
+                    model.components[local_name] = sub.components[mapped_orig]
+
+    for c_name, c_def in mod.components.items():
+        model.components[c_name] = c_def
+    for k, v in mod.constants.items():
+        model.module_constants[k] = v
+    for k, fn in mod.functions.items():
+        model.module_functions[k] = fn
+
+    return mod
+
+
+def parse_react_entry_file(entry_path: str | Path) -> ReactAppModel:
+    """Parse a .tsx/.jsx/.ts/.js React entry file into a shared ReactAppModel."""
+    path = Path(entry_path).resolve()
+    web_root = path.parent.parent if path.parent.name == "src" else path.parent
+    pub = web_root / "public"
+    public_dir = pub if pub.is_dir() else None
+    model = ReactAppModel(title=path.stem, web_root=web_root, public_dir=public_dir)
+    entry_mod = _load_react_module_graph(path, web_root, public_dir, model, set())
+    if entry_mod is None:
+        return model
+    rendered = _find_create_root_render(entry_mod.statements)
+    if isinstance(rendered, ReactElementNode) and rendered.is_component:
+        model.root_component = rendered.tag
+    elif rendered is not None:
+        model.root_tree = rendered
+    elif entry_mod.default_export_name and entry_mod.default_export_name in model.components:
+        model.root_component = entry_mod.default_export_name
+    elif len(model.components) == 1:
+        model.root_component = next(iter(model.components))
+    return model
+
+
+def parse_react_html(
+    html: str,
+    base_dir: Path,
+    *,
+    public_dir: Path | None = None,
+) -> ReactAppModel:
+    """Parse a React index.html referencing a local TSX/JSX/JS module entry."""
+    web_root = base_dir.resolve()
+    if public_dir is None:
+        pub = web_root / "public"
+        public_dir = pub if pub.is_dir() else None
+    soup = BeautifulSoup(html, "html.parser")
+    title = soup.title.string.strip() if soup.title and soup.title.string else "React App"
+    model = ReactAppModel(title=title, web_root=web_root, public_dir=public_dir)
+
+    for tag in soup.find_all(["link", "style"]):
+        if tag.name == "link" and "stylesheet" in (tag.get("rel") or []):
+            href = tag.get("href")
+            if href and not is_remote_url(str(href)):
+                css_path, err = resolve_web_asset(
+                    str(href), web_root=web_root, current_dir=web_root, public_dir=public_dir
+                )
+                if css_path is not None and css_path not in model.css_files:
+                    model.css_files.append(css_path)
+                elif err and err != "remote":
+                    model.diagnostics.append(Diagnostic(level="warning", message=err))
+        elif tag.name == "style" and tag.string:
+            model.inline_css.append(tag.string)
+
+    entry_scripts: list[Path] = []
+    for tag in soup.find_all("script"):
+        src = tag.get("src")
+        if not src or is_remote_url(str(src)):
+            continue
+        resolved, err = resolve_web_asset(
+            str(src), web_root=web_root, current_dir=web_root, public_dir=public_dir
+        )
+        if resolved is not None:
+            entry_scripts.append(resolved)
+        elif err and err != "remote":
+            model.diagnostics.append(Diagnostic(level="warning", message=err, tag="script"))
+
+    if not entry_scripts:
+        model.diagnostics.append(
+            Diagnostic(level="warning", message="no local React entry script found in HTML")
+        )
+        return model
+
+    entry_mod = _load_react_module_graph(entry_scripts[0], web_root, public_dir, model, set())
+    if entry_mod is not None:
+        rendered = _find_create_root_render(entry_mod.statements)
+        if isinstance(rendered, ReactElementNode) and rendered.is_component:
+            model.root_component = rendered.tag
+        elif rendered is not None:
+            model.root_tree = rendered
+        elif entry_mod.default_export_name and entry_mod.default_export_name in model.components:
+            model.root_component = entry_mod.default_export_name
+        elif len(model.components) == 1:
+            model.root_component = next(iter(model.components))
+
+    return model
