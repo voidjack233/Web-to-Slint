@@ -1,0 +1,55 @@
+component WebTextInput inherits Rectangle {
+    in-out property <string> text;
+    in property <string> placeholder-text;
+    in property <color> text-color: #0f172a;
+    in property <color> placeholder-color: #94a3b8;
+    in property <length> font-size: 14px;
+    in property <int> font-weight: 400;
+    in property <string> font-family: "";
+    in property <InputType> input-type: InputType.text;
+    in property <brush> normal-background: #ffffff;
+    in property <brush> focus-background: root.normal-background;
+    in property <brush> normal-border-color: transparent;
+    in property <brush> focus-border-color: root.normal-border-color;
+    in property <length> pad-top: 0px;
+    in property <length> pad-right: 0px;
+    in property <length> pad-bottom: 0px;
+    in property <length> pad-left: 0px;
+
+    clip: true;
+    background: ti.has-focus ? root.focus-background : root.normal-background;
+    border-color: ti.has-focus ? root.focus-border-color : root.normal-border-color;
+
+    HorizontalLayout {
+        padding-top: root.pad-top;
+        padding-right: root.pad-right;
+        padding-bottom: root.pad-bottom;
+        padding-left: root.pad-left;
+        Rectangle {
+            clip: true;
+            horizontal-stretch: 1;
+            preferred-height: ti.preferred-height;
+            if root.text == "" : Text {
+                width: 100%;
+                height: 100%;
+                text: root.placeholder-text;
+                color: root.placeholder-color;
+                font-size: root.font-size;
+                font-weight: root.font-weight;
+                font-family: root.font-family;
+                vertical-alignment: center;
+            }
+            ti := TextInput {
+                width: 100%;
+                height: 100%;
+                text <=> root.text;
+                color: root.text-color;
+                font-size: root.font-size;
+                font-weight: root.font-weight;
+                font-family: root.font-family;
+                input-type: root.input-type;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

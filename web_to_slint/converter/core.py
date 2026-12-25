@@ -1,0 +1,972 @@
+from __future__ import annotations
+
+from ..ir import (
+    ConversionStrategy,
+    Diagnostic,
+    IRChild,
+    IRComponent,
+    IRComponentInstance,
+    IRConditionalNode,
+    IRDocument,
+    IRNode,
+    IRRepeatNode,
+    IRSlotNode,
+    IRType,
+)
+from ..registry import Registry
+from .actions import format_action_body, lower_actions
+from .ast import (
+    SlintComment,
+    SlintComponent,
+    SlintDocument,
+    SlintHandler,
+    SlintNode,
+    SlintProperty,
+    SlintPropertyDecl,
+    SlintSlot,
+    SlintStruct,
+    SlintStructField,
+    _STRETCH_PROPS,
+    _WINDOW_SIZING_PROPS,
+    _WRAPPER_BOX_PROPS,
+    _build_ternary,
+    _set_or_replace_prop,
+    _subtree_references_root_size,
+)
+from .context import (
+    DEFAULT_MIN_WINDOW_HEIGHT,
+    DEFAULT_MIN_WINDOW_WIDTH,
+    WindowConstraints,
+    _ConvertContext,
+    _UnsetType,
+    _format_window_dim,
+    _is_percent,
+)
+from .expressions import ir_type_to_slint, resolve_static_iterable
+from .helpers import _HELPER_COMPONENTS
+from .layout import (
+    _has_wrapping_flex_descendant,
+    _map_cross_align_value,
+    _map_flex_wrap_value,
+    apply_flex_main_axis_alignment,
+    build_flex_or_box_layout,
+    build_wrapping_grid_fallback,
+    convert_grid_container,
+    convert_grid_with_non_ir_children,
+    convert_table,
+    convert_table_cell,
+    convert_table_row,
+    wrap_scrollable_container,
+)
+from .optimizer import (
+    _collect_referenced_node_props,
+    _eliminate_redundant_properties_in_tree,
+    _eliminate_redundant_props_for_element,
+)
+from .reactive import (
+    attach_generic_events,
+    build_scope_declarations,
+    collect_exported_structs,
+    convert_component_instance,
+    convert_conditional_node,
+    convert_repeat_node,
+)
+from .sizing import (
+    _is_definite_length,
+    _is_intrinsic_keyword,
+    _reconcile_dimension_constraints,
+    _sanitize_layout_child_sizing,
+)
+from .styles import (
+    apply_dynamic_attributes,
+    apply_dynamic_styles,
+    apply_margin_wrapper,
+    apply_relative_offset,
+    build_side_borders,
+    collect_css_props,
+    convert_positioned_overlay,
+    emit_style_diagnostics,
+    translate_responsive,
+)
+from .symbols import _ComponentScope, _DocSymbols
+from .widgets import (
+    convert_decorated,
+    convert_fieldset,
+    convert_link,
+    convert_list,
+    convert_select,
+    convert_simple_element,
+    convert_text_node,
+)
+from ..css import parse_px
+
+
+class SlintConverter:
+    def __init__(
+        self,
+        registry: Registry | None = None,
+        window_constraints: WindowConstraints | None = None,
+    ):
+        self.registry = registry or Registry()
+        self.window_constraints = window_constraints
+
+    def _convert_children(
+        self, node: IRNode, ctx: _ConvertContext, parent_layout: str = "VerticalLayout"
+    ) -> list[SlintNode | SlintComment | SlintSlot]:
+        result: list[SlintNode | SlintComment | SlintSlot] = []
+        for child in node.children:
+            result.extend(self._convert_child(child, ctx, parent_layout=parent_layout))
+        return result
+
+    def _convert_child(
+        self,
+        child: IRChild,
+        ctx: _ConvertContext,
+        parent_layout: str = "VerticalLayout",
+    ) -> list[SlintNode | SlintComment | SlintSlot]:
+        if isinstance(child, IRNode):
+            return self._convert_node(child, ctx)
+        if isinstance(child, IRSlotNode):
+            return [SlintSlot()]
+        if isinstance(child, IRConditionalNode):
+            return convert_conditional_node(
+                self, child, ctx, parent_layout=parent_layout
+            )
+        if isinstance(child, IRRepeatNode):
+            return convert_repeat_node(
+                self, child, ctx, parent_layout=parent_layout
+            )
+        if isinstance(child, IRComponentInstance):
+            return convert_component_instance(
+                self, child, ctx, parent_layout=parent_layout
+            )
+        return []
+
+    def _convert_container(
+        self,
+        node: IRNode,
+        ctx: _ConvertContext,
+        skip_paint: bool = False,
+        responsive: list[tuple[str, dict[str, str]]] | None = None,
+    ) -> list[SlintNode | SlintComment]:
+        styles = node.styles
+        resp = responsive if responsive is not None else translate_responsive(node, ctx)
+
+        # Overflow handling (shorthand + per-axis).
+        overflow = styles.get("overflow", "")
+        overflow_x = styles.get("overflow-x", overflow)
+        overflow_y = styles.get("overflow-y", overflow)
+        is_scrollable = overflow_x in ("scroll", "auto") or overflow_y in ("scroll", "auto")
+
+        paint_props = (
+            []
+            if skip_paint
+            else collect_css_props(self.registry, 
+                styles, "paint", responsive=resp, ctx=ctx, tag_name=node.tag
+            )
+        )
+        if not skip_paint and not is_scrollable and (
+            overflow == "hidden" or overflow_x == "hidden" or overflow_y == "hidden"
+        ):
+            paint_props.append(SlintProperty("clip", "true", "raw"))
+
+        # Separate positioned overlay children (absolute / fixed).
+        flow_children: list[IRChild] = []
+        overlay_children: list[IRNode] = []
+        for child in node.children:
+            if isinstance(child, IRNode):
+                pos = child.styles.get("position", "")
+                if pos in ("absolute", "fixed"):
+                    overlay_children.append(child)
+                    continue
+                if pos == "sticky":
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="info",
+                            message=f"position: sticky on <{child.tag}> rendered in normal flow",
+                            tag=child.tag,
+                        )
+                    )
+            flow_children.append(child)
+
+        # Propagate definite/indefinite parent dimension context to descendants.
+        prev_def_w = ctx.parent_definite_width
+        prev_def_h = ctx.parent_definite_height
+        display = styles.get("display", "")
+        if skip_paint:
+            child_def_w = True
+            child_def_h = prev_def_h or _is_definite_length(styles.get("height"), False)
+        else:
+            child_def_w = _is_definite_length(styles.get("width"), prev_def_w) or (
+                prev_def_w and display != "inline-flex"
+            )
+            child_def_h = _is_definite_length(styles.get("height"), prev_def_h)
+        ctx.parent_definite_width = child_def_w
+        ctx.parent_definite_height = child_def_h
+
+        # Handle align-items: baseline approximation (not in Slint CrossAxisAlignment).
+        layout_props = collect_css_props(self.registry, styles, "layout", responsive=resp)
+        if styles.get("align-items", "").strip().lower() == "baseline":
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="info",
+                    message=f"align-items: baseline approximated as start on <{node.tag}>",
+                    tag=node.tag,
+                )
+            )
+            if not any(p.name == "cross-axis-alignment" for p in layout_props):
+                layout_props.append(
+                    SlintProperty("cross-axis-alignment", "start", "raw")
+                )
+        is_flex = display in ("flex", "inline-flex") or any(
+            rs.get("display") in ("flex", "inline-flex") for _, rs in resp
+        )
+        default_dir = "row" if display in ("flex", "inline-flex") else "column"
+        direction = styles.get("flex-direction", default_dir)
+        is_grid = display == "grid"
+        is_row = direction in ("row", "row-reverse") and not is_grid
+        is_reverse = direction in ("row-reverse", "column-reverse")
+
+        # Detect responsive flex-direction changes and flex-wrap usage.
+        dir_flips = [
+            (cond, rs["flex-direction"])
+            for cond, rs in resp
+            if "flex-direction" in rs and rs["flex-direction"] != direction
+        ]
+        flex_wrap = styles.get("flex-wrap", "nowrap").strip().lower()
+        wrap_overrides: list[tuple[str, str]] = []
+        for cond, rs in resp:
+            if "flex-wrap" in rs:
+                mapped_rw = _map_flex_wrap_value(rs["flex-wrap"])
+                if mapped_rw is not None:
+                    wrap_overrides.append((cond, mapped_rw))
+
+        has_wrap = flex_wrap in ("wrap", "wrap-reverse") or any(
+            val in ("wrap", "wrap-reverse") for _, val in wrap_overrides
+        )
+        has_align_content = "align-content" in styles or any(
+            "align-content" in rs for _, rs in resp
+        )
+        has_distinct_gaps = (
+            "row-gap" in styles
+            and "column-gap" in styles
+            and styles["row-gap"] != styles["column-gap"]
+        ) or any("row-gap" in rs or "column-gap" in rs for _, rs in resp)
+
+        cross_axis_flip = not is_grid and any(
+            (fd in ("row", "row-reverse")) != is_row for _, fd in dir_flips
+        )
+        # Slint 1.19.1 limitation: a column FlexboxLayout does not propagate its width
+        # to a wrapping child FlexboxLayout when computing vertical LayoutInfo, causing
+        # wrapped rows to overflow/overlap following siblings. Use GridLayout for a
+        # direction-flipping container when a descendant wraps.
+        grid_fallback_for_wrapping = (
+            cross_axis_flip and _has_wrapping_flex_descendant(node)
+        )
+
+        has_dynamic_grid_repeater = False
+        if is_grid:
+            expanded_grid_children: list[IRChild] = []
+            for fc in flow_children:
+                if isinstance(fc, IRRepeatNode):
+                    static_iter = resolve_static_iterable(fc.iterable, ctx)
+                    if static_iter is None:
+                        has_dynamic_grid_repeater = True
+                        break
+                    items_list, _ = static_iter
+                    # Keep the original repeaters for unrolling below.
+                    expanded_grid_children.append(fc)
+                else:
+                    expanded_grid_children.append(fc)
+            if has_dynamic_grid_repeater:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="info",
+                        message=(
+                            f"dynamic repeater inside CSS grid <{node.tag}> "
+                            "approximated with wrapping FlexboxLayout"
+                        ),
+                        tag=node.tag,
+                    )
+                )
+                is_grid = False
+                is_flex = True
+                is_row = True
+                flex_wrap = "wrap"
+                has_wrap = True
+
+        use_flexbox = not is_grid and not grid_fallback_for_wrapping and is_flex and (
+            has_wrap
+            or is_reverse
+            or bool(dir_flips)
+            or has_align_content
+            or has_distinct_gaps
+        )
+
+        # Normalize layout properties to those supported by the target Slint layout.
+        if is_grid or grid_fallback_for_wrapping:
+            layout_props = [
+                p
+                for p in layout_props
+                if p.name
+                not in ("alignment", "cross-axis-alignment", "cross-axis-line-alignment")
+            ]
+            if is_grid:
+                for unsupported_prop in (
+                    "justify-content",
+                    "align-items",
+                    "align-content",
+                    "justify-items",
+                    "place-items",
+                    "grid-template-areas",
+                ):
+                    if unsupported_prop in styles:
+                        ctx.diagnostics.append(
+                            Diagnostic(
+                                level="info",
+                                message=(
+                                    f"{unsupported_prop} on CSS Grid container <{node.tag}> "
+                                    "has no direct Slint GridLayout equivalent"
+                                ),
+                                tag=node.tag,
+                            )
+                        )
+            if grid_fallback_for_wrapping:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="info",
+                        message=(
+                            f"responsive flex-direction container <{node.tag}> with wrapping "
+                            "descendant lowered to GridLayout (Slint 1.19.1 column FlexboxLayout "
+                            "height-for-width limitation)"
+                        ),
+                        tag=node.tag,
+                    )
+                )
+        elif use_flexbox:
+            mapped_base_wrap = _map_flex_wrap_value(flex_wrap) or "no-wrap"
+            wrap_expr = (
+                _build_ternary(mapped_base_wrap, wrap_overrides)
+                if wrap_overrides
+                else mapped_base_wrap
+            )
+            dir_expr = _build_ternary(direction, dir_flips) if dir_flips else direction
+            layout_props.append(SlintProperty("flex-direction", dir_expr, "raw"))
+            layout_props.append(SlintProperty("flex-wrap", wrap_expr, "raw"))
+            if has_align_content and not has_wrap:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="info",
+                        message=f"align-content on non-wrapping container <{node.tag}> has no effect unless items wrap",
+                        tag=node.tag,
+                    )
+                )
+        else:
+            has_spacing = any(p.name == "spacing" for p in layout_props)
+            if not has_spacing:
+                axis_gap = styles.get("column-gap" if is_row else "row-gap")
+                if axis_gap:
+                    layout_props.append(SlintProperty("spacing", axis_gap, "raw"))
+            layout_props = [
+                p
+                for p in layout_props
+                if p.name
+                not in ("spacing-horizontal", "spacing-vertical", "cross-axis-line-alignment")
+            ]
+
+        align_overrides = [
+            (cond, rs["align-items"])
+            for cond, rs in resp
+            if "align-items" in rs
+        ]
+        has_main_spacer = False
+        has_base_growing_child = False
+        resp_growing_conds: list[str] = []
+
+
+        if is_grid:
+            has_grid_non_ir = any(not isinstance(fc, IRNode) for fc in flow_children)
+            if has_grid_non_ir:
+                layout_node = convert_grid_with_non_ir_children(
+                    self, node, flow_children, layout_props, ctx
+                )
+            else:
+                layout_node = convert_grid_container(
+                    self, node, flow_children, layout_props, resp, ctx
+                )
+        elif grid_fallback_for_wrapping:
+            layout_node = build_wrapping_grid_fallback(
+                self, node, flow_children, layout_props, styles, is_row, dir_flips, ctx
+            )
+        else:
+            layout_type = (
+                "FlexboxLayout"
+                if use_flexbox
+                else ("HorizontalLayout" if is_row else "VerticalLayout")
+            )
+            container_align = styles.get("align-items")
+            (
+                layout_node,
+                has_main_spacer,
+                has_base_growing_child,
+                resp_growing_conds,
+            ) = build_flex_or_box_layout(
+                self,
+                flow_children,
+                layout_props,
+                layout_type,
+                is_row,
+                container_align,
+                dir_flips,
+                align_overrides,
+                ctx,
+            )
+
+        ctx.parent_definite_width = prev_def_w
+        ctx.parent_definite_height = prev_def_h
+
+        for child_item in layout_node.children:
+            if isinstance(child_item, SlintNode):
+                _sanitize_layout_child_sizing(child_item, layout_node.element)
+                _reconcile_dimension_constraints(child_item)
+
+        apply_flex_main_axis_alignment(
+            layout_node,
+            is_row,
+            has_main_spacer,
+            has_base_growing_child,
+            resp_growing_conds,
+            has_wrap,
+            is_scrollable,
+            styles,
+        )
+
+        # Build positioned overlay nodes and per-side border dividers.
+        overlay_nodes: list[SlintNode | SlintComment] = []
+        for ochild in overlay_children:
+            overlay_nodes.extend(convert_positioned_overlay(self, ochild, ctx))
+        side_dividers = [] if skip_paint else build_side_borders(styles)
+
+        only_stretch_paint = bool(paint_props) and all(
+            p.name in _STRETCH_PROPS for p in paint_props
+        )
+        only_box_paint = bool(paint_props) and all(
+            p.name in _WRAPPER_BOX_PROPS for p in paint_props
+        )
+
+        if is_scrollable:
+            return wrap_scrollable_container(
+                node,
+                layout_node,
+                paint_props,
+                side_dividers,
+                overlay_nodes,
+                overflow_x,
+                overflow_y,
+                is_row,
+                only_stretch_paint,
+                only_box_paint,
+                ctx,
+            )
+
+        if only_stretch_paint and not side_dividers and not overlay_nodes:
+            for p in paint_props:
+                _set_or_replace_prop(layout_node, p)
+            result_container: list[SlintNode | SlintComment] = [layout_node]
+        elif paint_props or side_dividers or overlay_nodes:
+            result_container = [
+                SlintNode(
+                    element="Rectangle",
+                    properties=paint_props,
+                    children=[layout_node, *side_dividers, *overlay_nodes],
+                )
+            ]
+        else:
+            result_container = [layout_node]
+
+        if node.dynamic_styles and isinstance(result_container[0], SlintNode):
+            apply_dynamic_styles(node, result_container[0], ctx)
+        if node.events and isinstance(result_container[0], SlintNode):
+            result_container = attach_generic_events(node, result_container, ctx)
+        return result_container
+
+    def _convert_node(
+        self,
+        node: IRNode,
+        ctx: _ConvertContext,
+        _positioned: bool = False,
+    ) -> list[SlintNode | SlintComment]:
+        if node.role == "text_node":
+            return convert_text_node(self, node, ctx)
+
+        spec = self.registry.get_element(node.tag)
+        if node.strategy == ConversionStrategy.UNKNOWN or spec is None:
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"unknown HTML tag <{node.tag}>",
+                    tag=node.tag,
+                )
+            )
+            return [SlintComment(f"Unknown tag: <{node.tag}>")]
+
+        if node.strategy == ConversionStrategy.IGNORE:
+            return []
+
+        if node.strategy == ConversionStrategy.UNSUPPORTED:
+            note = spec.get("note", "Not supported natively in Slint")
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"unsupported tag <{node.tag}> - {note}",
+                    tag=node.tag,
+                )
+            )
+            return [SlintComment(f"Unsupported <{node.tag}>: {note}")]
+
+        resp = translate_responsive(node, ctx)
+
+        # Handle display: none (unconditional or conditional across @media).
+        base_display = node.styles.get("display", "")
+        condition: str | None = None
+        if base_display == "none":
+            shown_conds = [
+                cond for cond, rs in resp if "display" in rs and rs["display"] != "none"
+            ]
+            if not shown_conds:
+                return []
+            condition = " || ".join(shown_conds)
+        else:
+            hidden_conds = [cond for cond, rs in resp if rs.get("display") == "none"]
+            if hidden_conds:
+                condition = f"!({' || '.join(hidden_conds)})"
+
+        emit_style_diagnostics(node, ctx)
+
+        role = node.role
+        out: list[SlintNode | SlintComment] = []
+        if role == "container":
+            out = self._convert_container(node, ctx, responsive=resp)
+        elif role == "text":
+            out = convert_simple_element(self, 
+                node,
+                {**spec, "slint": "Text", "text_prop": "text"},
+                ctx,
+                responsive=resp,
+            )
+        elif role == "decorated":
+            out = convert_decorated(self, node, spec, responsive=resp)
+        elif role == "link":
+            out = convert_link(self, node, ctx, responsive=resp)
+        elif role == "list":
+            out = convert_list(self, node, spec, ctx, responsive=resp)
+        elif role == "list_item":
+            out = self._convert_container(node, ctx, responsive=resp)
+        elif role == "select":
+            out = convert_select(self, node, ctx, responsive=resp)
+        elif role == "fieldset":
+            out = convert_fieldset(self, node, ctx)
+        elif role == "table":
+            out = convert_table(self, node, ctx, responsive=resp)
+        elif role == "table_group":
+            return self._convert_children(node, ctx)
+        elif role == "table_row":
+            out = convert_table_row(self, node, ctx)
+        elif role == "table_cell":
+            out = convert_table_cell(self, node, ctx, responsive=resp)
+        elif role == "input":
+            input_type = (node.attributes.get("type") or "text").lower()
+            input_spec = {**self.registry.get_input(input_type), "role": "input"}
+            if input_spec.get("ignore"):
+                return []
+            if "note" in input_spec:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="info",
+                        message=f'<input type="{input_type}"> - {input_spec["note"]}',
+                        tag=node.tag,
+                    )
+                )
+            out = convert_simple_element(self, node, input_spec, ctx, responsive=resp)
+        elif role in ("widget", "media", "void"):
+            out = convert_simple_element(self, node, spec, ctx, responsive=resp)
+
+        if not out:
+            return []
+
+        # Ensure widget/input elements receive dynamic attributes, styles, and events.
+        if (
+            node.role not in ("container", "table_group")
+            and isinstance(out[0], SlintNode)
+        ):
+            target_for_attrs = out[0]
+            # If wrapped in Rectangle for surface/rich button, prefer inner widget only if no direct attrs.
+            if node.dynamic_attributes:
+                apply_dynamic_attributes(node, target_for_attrs, ctx)
+            if node.dynamic_styles:
+                apply_dynamic_styles(node, target_for_attrs, ctx)
+            if node.events and not (
+                node.tag == "button"
+                and node.children
+                and any(
+                    not isinstance(c, IRNode) or c.role != "text_node"
+                    for c in node.children
+                )
+            ):
+                out = attach_generic_events(node, out, ctx)
+
+        if not _positioned:
+            if node.styles.get("position") == "relative":
+                out = apply_relative_offset(self.registry, node, out)
+            out = apply_margin_wrapper(self.registry, node, out)
+
+        if isinstance(out[0], SlintNode):
+            _reconcile_dimension_constraints(out[0])
+
+        if condition and isinstance(out[0], SlintNode):
+            out[0].condition = condition
+
+        return out
+
+    def _convert_component(
+        self,
+        ir_comp: IRComponent,
+        symbols: _DocSymbols,
+        shared_imports: set[str],
+        shared_helpers: set[str],
+        diagnostics: list[Diagnostic],
+    ) -> SlintComponent:
+        scope = symbols.component_scopes[ir_comp.name]
+        slint_name = symbols.component_names[ir_comp.name]
+        comp_ctx = _ConvertContext(
+            imports=shared_imports,
+            callbacks=set(),
+            diagnostics=diagnostics,
+            helpers=shared_helpers,
+            symbols=symbols,
+            scope=scope,
+            parent_definite_width=True,
+            parent_definite_height=_is_definite_length(
+                ir_comp.root.styles.get("height"), False
+            ),
+        )
+        prop_decls, cb_lines = build_scope_declarations(
+            scope,
+            ir_comp.props,
+            ir_comp.state,
+            ir_comp.derived,
+            ir_comp.constants,
+            ir_comp.callbacks,
+            comp_ctx,
+        )
+        comp_children = self._convert_node(ir_comp.root, comp_ctx)
+        comp_callbacks = sorted(set(cb_lines) | comp_ctx.callbacks)
+        comp_handlers: list[SlintHandler] = []
+        if ir_comp.init_actions:
+            init_stmts = lower_actions(ir_comp.init_actions, comp_ctx)
+            if init_stmts:
+                comp_handlers.append(
+                    SlintHandler(name="init", body=format_action_body(init_stmts))
+                )
+
+        inherits: str | None = None
+        comp_props: list[SlintProperty] = []
+        if (
+            len(comp_children) == 1
+            and isinstance(comp_children[0], SlintNode)
+            and comp_children[0].element == "Rectangle"
+            and comp_children[0].condition is None
+            and comp_children[0].for_loop is None
+            and comp_children[0].node_id is None
+        ):
+            root_rect = comp_children[0]
+            inherits = "Rectangle"
+            comp_props = root_rect.properties
+            comp_handlers.extend(root_rect.handlers)
+            comp_children = root_rect.children
+
+        protected = _collect_referenced_node_props(comp_children, comp_handlers)
+        comp_props = _eliminate_redundant_props_for_element(
+            inherits or "Rectangle", comp_props, parent_element=None
+        )
+        comp_children = _eliminate_redundant_properties_in_tree(
+            comp_children,
+            parent_element=inherits or "Rectangle",
+            protected_by_id=protected,
+        )
+        return SlintComponent(
+            name=slint_name,
+            inherits=inherits,
+            exported=ir_comp.exported,
+            property_decls=prop_decls,
+            callbacks=comp_callbacks,
+            properties=comp_props,
+            handlers=comp_handlers,
+            children=comp_children,
+        )
+
+    def convert(
+        self,
+        ir_doc: IRDocument,
+        window_constraints: WindowConstraints | None = None,
+    ) -> SlintDocument:
+        wc = (
+            window_constraints
+            if window_constraints is not None
+            else (self.window_constraints or WindowConstraints())
+        )
+        has_reactive = bool(
+            ir_doc.structs
+            or ir_doc.components
+            or ir_doc.state
+            or ir_doc.props
+            or ir_doc.derived
+            or ir_doc.callbacks
+            or ir_doc.constants
+            or ir_doc.init_actions
+        )
+        symbols = _DocSymbols()
+        for ir_struct in ir_doc.structs:
+            symbols.register_struct(ir_struct)
+        for ir_comp in ir_doc.components:
+            symbols.register_component(ir_comp)
+
+        app_scope = _ComponentScope(is_window=True, component_name="App")
+        if has_reactive:
+            for p in ir_doc.props:
+                app_scope.register("prop", p.name, p.value_type, "prop")
+            for s in ir_doc.state:
+                app_scope.register("state", s.name, s.value_type, "state")
+            for d in ir_doc.derived:
+                app_scope.register("derived", d.name, d.value_type, "derived")
+            for c in ir_doc.constants:
+                app_scope.register("const", c.name, c.value_type, "const", const_value=c.value)
+            for cb in ir_doc.callbacks:
+                app_scope.register("callback", cb.name, IRType.void(), "cb")
+
+        root_height = ir_doc.root.styles.get("height")
+        ctx = _ConvertContext(
+            imports={"Palette"},
+            callbacks=set(),
+            diagnostics=list(ir_doc.diagnostics),
+            parent_definite_width=True,
+            parent_definite_height=_is_definite_length(root_height, False),
+            symbols=symbols,
+            scope=app_scope,
+        )
+
+        # Build struct definitions (auto-exporting any transitively reachable from exported APIs).
+        exported_struct_names = (
+            collect_exported_structs(ir_doc, symbols) if has_reactive else set()
+        )
+        slint_structs: list[SlintStruct] = []
+        for ir_struct in ir_doc.structs:
+            s_name = symbols.struct_names[ir_struct.name]
+            fmap = symbols.struct_fields[ir_struct.name]
+            s_fields = [
+                SlintStructField(
+                    name=fmap[f.name],
+                    slint_type=ir_type_to_slint(f.field_type, ctx),
+                )
+                for f in ir_struct.fields
+            ]
+            slint_structs.append(
+                SlintStruct(
+                    name=s_name,
+                    fields=s_fields,
+                    exported=ir_struct.name in exported_struct_names,
+                )
+            )
+
+        # Convert reusable user components before root App.
+        slint_components: list[SlintComponent] = []
+        for ir_comp in ir_doc.components:
+            slint_components.append(
+                self._convert_component(
+                    ir_comp,
+                    symbols,
+                    ctx.imports,
+                    ctx.helpers,
+                    ctx.diagnostics,
+                )
+            )
+
+        app_prop_decls: list[SlintPropertyDecl] = []
+        app_cb_lines: list[str] = []
+        if has_reactive:
+            app_prop_decls, app_cb_lines = build_scope_declarations(
+                app_scope,
+                ir_doc.props,
+                ir_doc.state,
+                ir_doc.derived,
+                ir_doc.constants,
+                ir_doc.callbacks,
+                ctx,
+            )
+            ctx.callbacks.update(app_cb_lines)
+
+        root_resp = translate_responsive(ir_doc.root, ctx)
+        body_children = self._convert_container(
+            ir_doc.root, ctx, skip_paint=True, responsive=root_resp
+        )
+        # When descendants react to root.width/root.height (e.g. @media or vw/vh),
+        # decouple the root body layout from Window's intrinsic layoutinfo to break
+        # Slint binding loops and keep the window interactively resizable.
+        if (
+            len(body_children) == 1
+            and isinstance(body_children[0], SlintNode)
+            and _subtree_references_root_size(body_children)
+        ):
+            root_body = body_children[0]
+            _set_or_replace_prop(root_body, SlintProperty("x", "0px", "raw"))
+            _set_or_replace_prop(root_body, SlintProperty("y", "0px", "raw"))
+            _set_or_replace_prop(root_body, SlintProperty("width", "100%", "raw"))
+            _set_or_replace_prop(root_body, SlintProperty("height", "100%", "raw"))
+
+        # Window dimensions are responsive inputs; never emit self-referencing bindings.
+        window_resp: list[tuple[str, dict[str, str]]] = []
+        skipped_root_sizing = False
+        for cond, rstyles in root_resp:
+            filtered = {
+                k: v for k, v in rstyles.items() if k not in _WINDOW_SIZING_PROPS
+            }
+            if len(filtered) != len(rstyles):
+                skipped_root_sizing = True
+            if filtered:
+                window_resp.append((cond, filtered))
+        if skipped_root_sizing:
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="info",
+                    message=(
+                        "ignored responsive sizing rules on Window (<body>); "
+                        "window dimensions act as responsive inputs"
+                    ),
+                    tag="body",
+                )
+            )
+
+        raw_window_props = collect_css_props(self.registry, 
+            ir_doc.root.styles, "paint", responsive=window_resp, ctx=ctx, tag_name="body"
+        )
+        # Map root CSS width/height to preferred-width/preferred-height so Slint Window
+        # opens at the authored initial size while staying interactively resizable.
+        existing_window_names = {p.name for p in raw_window_props}
+        css_constraints: dict[str, str] = {}
+        window_props: list[SlintProperty] = []
+        for p in raw_window_props:
+            val_str = str(p.value) if isinstance(p.value, str) else ""
+            if p.name in _WINDOW_SIZING_PROPS and isinstance(p.value, str):
+                if (
+                    val_str == "auto"
+                    or _is_intrinsic_keyword(val_str)
+                    or _is_percent(val_str)
+                    or "root.width" in val_str
+                    or "root.height" in val_str
+                ):
+                    continue
+            if p.name in ("min-width", "min-height", "max-width", "max-height"):
+                css_constraints[p.name] = val_str
+                continue
+            if p.name == "width":
+                if "preferred-width" not in existing_window_names:
+                    window_props.append(
+                        SlintProperty("preferred-width", p.value, p.kind)
+                    )
+                    existing_window_names.add("preferred-width")
+            elif p.name == "height":
+                if "preferred-height" not in existing_window_names:
+                    window_props.append(
+                        SlintProperty("preferred-height", p.value, p.kind)
+                    )
+                    existing_window_names.add("preferred-height")
+            else:
+                window_props.append(p)
+
+        # Apply window constraints in priority order:
+        #   1. Explicit developer configuration (WindowConstraints)
+        #   2. Applicable root-level CSS constraints (<body>)
+        #   3. Translator defaults (320px x 240px when use_defaults=True; max-* unrestricted)
+        constraint_specs = (
+            ("min-width", wc.min_width, DEFAULT_MIN_WINDOW_WIDTH if wc.use_defaults else None),
+            ("min-height", wc.min_height, DEFAULT_MIN_WINDOW_HEIGHT if wc.use_defaults else None),
+            ("max-width", wc.max_width, None),
+            ("max-height", wc.max_height, None),
+        )
+        resolved_constraints: dict[str, str] = {}
+        from_default: set[str] = set()
+        for prop_name, explicit_val, default_val in constraint_specs:
+            if not isinstance(explicit_val, _UnsetType):
+                if explicit_val is not None:
+                    resolved_constraints[prop_name] = _format_window_dim(explicit_val)
+            elif prop_name in css_constraints:
+                resolved_constraints[prop_name] = css_constraints[prop_name]
+            elif default_val is not None:
+                resolved_constraints[prop_name] = default_val
+                from_default.add(prop_name)
+
+        for min_k, max_k in (("min-width", "max-width"), ("min-height", "max-height")):
+            if min_k in resolved_constraints and max_k in resolved_constraints:
+                min_px = parse_px(resolved_constraints[min_k])
+                max_px = parse_px(resolved_constraints[max_k])
+                if min_px is not None and max_px is not None and min_px > max_px:
+                    if min_k in from_default:
+                        dropped_val = resolved_constraints.pop(min_k)
+                        ctx.diagnostics.append(
+                            Diagnostic(
+                                level="info",
+                                message=(
+                                    f"omitted default window {min_k} ({dropped_val}) because "
+                                    f"it exceeds {max_k} ({resolved_constraints[max_k]})"
+                                ),
+                                tag="body",
+                            )
+                        )
+                    else:
+                        ctx.diagnostics.append(
+                            Diagnostic(
+                                level="warning",
+                                message=(
+                                    f"window {min_k} ({resolved_constraints[min_k]}) exceeds "
+                                    f"{max_k} ({resolved_constraints[max_k]})"
+                                ),
+                                tag="body",
+                            )
+                        )
+
+        for prop_name in ("min-width", "min-height", "max-width", "max-height"):
+            if prop_name in resolved_constraints:
+                window_props.append(
+                    SlintProperty(prop_name, resolved_constraints[prop_name], "raw")
+                )
+        init_body_stmts = ["Palette.color-scheme = ColorScheme.light;"]
+        if has_reactive and ir_doc.init_actions:
+            init_body_stmts.extend(lower_actions(ir_doc.init_actions, ctx))
+        window_handlers = [
+            SlintHandler(
+                name="init",
+                body=format_action_body(init_body_stmts),
+            )
+        ]
+
+        protected_app_refs = _collect_referenced_node_props(body_children, window_handlers)
+        return SlintDocument(
+            title=ir_doc.title,
+            component_name="App",
+            imports=sorted(ctx.imports),
+            callbacks=sorted(ctx.callbacks),
+            properties=_eliminate_redundant_props_for_element(
+                "Window", window_props, parent_element=None
+            ),
+            handlers=window_handlers,
+            children=_eliminate_redundant_properties_in_tree(
+                body_children,
+                parent_element="Window",
+                protected_by_id=protected_app_refs,
+            ),
+            diagnostics=ctx.diagnostics,
+            helper_components=[_HELPER_COMPONENTS[name] for name in sorted(ctx.helpers)],
+            structs=slint_structs,
+            components=slint_components,
+            property_decls=app_prop_decls,
+        )

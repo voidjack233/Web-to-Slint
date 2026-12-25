@@ -1,0 +1,365 @@
+from __future__ import annotations
+
+from ..ir import (
+    Diagnostic,
+    IRAssetExpr,
+    IRBinaryExpr,
+    IRCallExpr,
+    IRExpr,
+    IRIndexExpr,
+    IRListLiteralExpr,
+    IRLiteralExpr,
+    IRStructLiteralExpr,
+    IRTemplateExpr,
+    IRTernaryExpr,
+    IRType,
+    IRUnaryExpr,
+    IRUnsupportedExpr,
+    IRVarRefExpr,
+)
+from .ast import _escape_literal
+from .context import _ConvertContext
+from .symbols import _to_kebab_ident
+
+
+def ir_type_to_slint( ir_type: IRType, ctx: _ConvertContext) -> str:
+    if ir_type.kind in ("int", "float", "string", "bool", "color", "length", "image"):
+        return ir_type.kind
+    if ir_type.kind == "list":
+        elem = (
+            ir_type_to_slint(ir_type.element_type, ctx)
+            if ir_type.element_type is not None
+            else "string"
+        )
+        return f"[{elem}]"
+    if ir_type.kind == "struct":
+        if ctx.symbols and ir_type.struct_name in ctx.symbols.struct_names:
+            return ctx.symbols.struct_names[ir_type.struct_name]
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="warning",
+                message=f"unknown struct type '{ir_type.struct_name}'; falling back to string",
+            )
+        )
+        return "string"
+    if ir_type.kind == "unknown":
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="warning",
+                message="unknown IR type encountered; falling back to string",
+            )
+        )
+    return "string"
+
+
+def default_literal_for_type( ir_type: IRType) -> str:
+    if ir_type.kind == "int":
+        return "0"
+    if ir_type.kind == "float":
+        return "0.0"
+    if ir_type.kind == "bool":
+        return "false"
+    if ir_type.kind == "color":
+        return "#000000"
+    if ir_type.kind == "length":
+        return "0px"
+    if ir_type.kind == "list":
+        return "[]"
+    if ir_type.kind == "struct":
+        return "{}"
+    return '""'
+
+
+def resolve_field_path(
+    base_expr: str,
+    base_type: IRType,
+    field_path: tuple[str, ...],
+    ctx: _ConvertContext,
+) -> tuple[str, IRType]:
+    cur_expr = base_expr
+    cur_type = base_type
+    for field_name in field_path:
+        if cur_type.kind == "struct" and ctx.symbols and cur_type.struct_name:
+            fmap = ctx.symbols.struct_fields.get(cur_type.struct_name, {})
+            ftypes = ctx.symbols.struct_field_types.get(cur_type.struct_name, {})
+            if field_name in fmap:
+                cur_expr = f"{cur_expr}.{fmap[field_name]}"
+                cur_type = ftypes.get(field_name, IRType.unknown())
+                continue
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"unknown field '{field_name}' on struct '{cur_type.struct_name}'",
+                )
+            )
+        cur_expr = f"{cur_expr}.{_to_kebab_ident(field_name, 'field')}"
+        cur_type = IRType.unknown()
+    return cur_expr, cur_type
+
+
+def coerce_to_slint_string(
+    expr_str: str, expr_type: IRType
+) -> str:
+    if expr_type.kind == "string":
+        return expr_str
+    return f'"\\{{{expr_str}}}"'
+
+
+def lower_expr_as_string( expr: IRExpr, ctx: _ConvertContext) -> str:
+    if isinstance(expr, IRLiteralExpr) and expr.value_type.kind == "string":
+        return f'"{_escape_literal(str(expr.value or ""))}"'
+    val, vtype = lower_expr(expr, ctx)
+    return coerce_to_slint_string(val, vtype)
+
+
+def lower_template_part( expr: IRExpr, ctx: _ConvertContext) -> str:
+    val, vtype = lower_expr(expr, ctx)
+    if vtype.kind == "string" and val.startswith('"') and val.endswith('"') and "\\{" not in val:
+        return val[1:-1]
+    return f"\\{{{val}}}"
+
+
+def lower_expr(
+    expr: IRExpr, ctx: _ConvertContext, *, top_level: bool = True
+) -> tuple[str, IRType]:
+    if isinstance(expr, IRLiteralExpr):
+        vt = expr.value_type
+        if expr.value is None:
+            if vt.kind not in ("void", "unknown"):
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=f"null literal used for typed value '{vt.kind}'; using default fallback",
+                    )
+                )
+            return default_literal_for_type(vt), vt
+        if vt.kind == "bool":
+            return ("true" if expr.value else "false"), vt
+        if vt.kind == "int":
+            return str(int(expr.value)), vt
+        if vt.kind == "float":
+            num = float(expr.value)
+            return f"{num:g}", vt
+        if vt.kind == "string":
+            return f'"{_escape_literal(str(expr.value))}"', vt
+        if vt.kind in ("color", "length"):
+            return str(expr.value), vt
+        return f'"{_escape_literal(str(expr.value))}"', IRType.string()
+
+    if isinstance(expr, IRAssetExpr):
+        return f'@image-url("{_escape_literal(expr.path)}")', IRType.image()
+
+    if isinstance(expr, IRStructLiteralExpr):
+        s_type = IRType.struct_ref(expr.struct_name)
+        fmap = (
+            ctx.symbols.struct_fields.get(expr.struct_name, {})
+            if ctx.symbols
+            else {}
+        )
+        parts: list[str] = []
+        for k, v in expr.fields.items():
+            mapped_k = fmap.get(k, _to_kebab_ident(k, "field"))
+            v_str, _ = lower_expr(v, ctx)
+            parts.append(f"{mapped_k}: {v_str}")
+        return "{ " + ", ".join(parts) + " }", s_type
+
+    if isinstance(expr, IRListLiteralExpr):
+        items_out: list[str] = []
+        elem_type = expr.element_type
+        for item in expr.items:
+            item_str, item_t = lower_expr(item, ctx)
+            items_out.append(item_str)
+            if elem_type is None:
+                elem_type = item_t
+        return "[" + ", ".join(items_out) + "]", IRType.list_of(
+            elem_type or IRType.unknown()
+        )
+
+    if isinstance(expr, IRVarRefExpr):
+        scope = ctx.scope
+        if scope is not None:
+            if expr.scope == "event":
+                ev = scope.event_params.get(expr.name)
+                if ev is not None:
+                    return resolve_field_path(
+                        ev[0], ev[1], expr.field_path, ctx
+                    )
+            elif expr.scope == "loop_item":
+                const_item = scope.resolve_const_loop_item(expr.name)
+                if const_item is not None:
+                    c_expr, c_type = const_item
+                    if expr.field_path and isinstance(c_expr, IRStructLiteralExpr):
+                        cur_e: IRExpr = c_expr
+                        cur_t = c_type
+                        matched_all = True
+                        for f_name in expr.field_path:
+                            if (
+                                isinstance(cur_e, IRStructLiteralExpr)
+                                and f_name in cur_e.fields
+                            ):
+                                cur_e = cur_e.fields[f_name]
+                                if ctx.symbols and cur_t.struct_name:
+                                    cur_t = ctx.symbols.struct_field_types.get(
+                                        cur_t.struct_name, {}
+                                    ).get(f_name, IRType.unknown())
+                            else:
+                                matched_all = False
+                                break
+                        if matched_all:
+                            return lower_expr(cur_e, ctx)
+                    base_s, base_t = lower_expr(c_expr, ctx)
+                    return resolve_field_path(
+                        base_s, base_t, expr.field_path, ctx
+                    )
+                loop_item = scope.resolve_loop_item(expr.name)
+                if loop_item is not None:
+                    return resolve_field_path(
+                        loop_item[0], loop_item[1], expr.field_path, ctx
+                    )
+            elif expr.scope == "loop_index":
+                const_idx = scope.resolve_const_loop_index(expr.name)
+                if const_idx is not None:
+                    return str(const_idx), IRType.int()
+                loop_idx = scope.resolve_loop_index(expr.name)
+                if loop_idx is not None:
+                    return loop_idx, IRType.int()
+            else:
+                resolved = scope.resolve_member(expr.scope, expr.name)
+                if resolved is not None:
+                    return resolve_field_path(
+                        f"root.{resolved[0]}", resolved[1], expr.field_path, ctx
+                    )
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="warning",
+                message=f"unresolved {expr.scope} reference '{expr.name}'",
+            )
+        )
+        return '""', IRType.unknown()
+
+    if isinstance(expr, IRIndexExpr):
+        target_s, target_t = lower_expr(expr.target, ctx, top_level=False)
+        idx_s, _ = lower_expr(expr.index, ctx)
+        elem_t = (
+            target_t.element_type
+            if target_t.kind == "list" and target_t.element_type is not None
+            else IRType.unknown()
+        )
+        return f"{target_s}[{idx_s}]", elem_t
+
+    if isinstance(expr, IRUnaryExpr):
+        op_s, op_t = lower_expr(expr.operand, ctx, top_level=False)
+        res_t = IRType.bool() if expr.op == "!" else op_t
+        return f"{expr.op}{op_s}", res_t
+
+    if isinstance(expr, IRBinaryExpr):
+        left_s, left_t = lower_expr(expr.left, ctx, top_level=False)
+        right_s, right_t = lower_expr(expr.right, ctx, top_level=False)
+        op = expr.op
+        if op == "%":
+            res_t = (
+                IRType.float()
+                if (left_t.kind == "float" or right_t.kind == "float")
+                else IRType.int()
+            )
+            return f"Math.mod({left_s}, {right_s})", res_t
+        if op == "+" and (left_t.kind == "string" or right_t.kind == "string"):
+            if left_t.kind == "string" and right_t.kind == "string":
+                out_s = f"{left_s} + {right_s}"
+            else:
+                l_part = lower_template_part(expr.left, ctx)
+                r_part = lower_template_part(expr.right, ctx)
+                out_s = f'"{l_part}{r_part}"'
+            return (out_s if top_level else f"({out_s})"), IRType.string()
+        if op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
+            res_t = IRType.bool()
+        elif op == "/" and (left_t.kind == "int" and right_t.kind == "int"):
+            res_t = IRType.float()
+        elif left_t.kind == "float" or right_t.kind == "float":
+            res_t = IRType.float()
+        elif left_t.kind == "length" or right_t.kind == "length":
+            res_t = IRType.length()
+        else:
+            res_t = left_t if left_t.kind != "unknown" else right_t
+        out_s = f"{left_s} {op} {right_s}"
+        return (out_s if top_level else f"({out_s})"), res_t
+
+    if isinstance(expr, IRTernaryExpr):
+        cond_s, _ = lower_expr(expr.condition, ctx, top_level=False)
+        t_s, t_t = lower_expr(expr.when_true, ctx, top_level=False)
+        f_s, f_t = lower_expr(expr.when_false, ctx, top_level=False)
+        res_t = t_t if t_t.kind != "unknown" else f_t
+        out_s = f"{cond_s} ? {t_s} : {f_s}"
+        return (out_s if top_level else f"({out_s})"), res_t
+
+    if isinstance(expr, IRTemplateExpr):
+        chunks: list[str] = []
+        for part in expr.parts:
+            if isinstance(part, str):
+                chunks.append(_escape_literal(part))
+            else:
+                chunks.append(lower_template_part(part, ctx))
+        return '"' + "".join(chunks) + '"', IRType.string()
+
+    if isinstance(expr, IRCallExpr):
+        callee = expr.callee.strip().lower()
+        if callee == "len" and len(expr.args) == 1:
+            arg_s, _ = lower_expr(expr.args[0], ctx, top_level=False)
+            return f"{arg_s}.length", IRType.int()
+        if callee == "str" and len(expr.args) == 1:
+            return lower_expr_as_string(expr.args[0], ctx), IRType.string()
+        if callee in ("math.min", "math.max", "min", "max") and len(expr.args) == 2:
+            fn = "min" if "min" in callee else "max"
+            a_s, a_t = lower_expr(expr.args[0], ctx)
+            b_s, b_t = lower_expr(expr.args[1], ctx)
+            res_t = IRType.float() if (a_t.kind == "float" or b_t.kind == "float") else a_t
+            return f"{fn}({a_s}, {b_s})", res_t
+        if callee in ("math.abs", "abs") and len(expr.args) == 1:
+            a_s, a_t = lower_expr(expr.args[0], ctx)
+            return f"abs({a_s})", a_t
+        if callee in ("math.floor", "math.ceil", "math.round") and len(expr.args) == 1:
+            fn_name = f"Math.{callee.split('.')[1]}"
+            a_s, _ = lower_expr(expr.args[0], ctx)
+            return f"{fn_name}({a_s})", IRType.int()
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="warning",
+                message=f"unsupported expression call '{expr.callee}'",
+            )
+        )
+        return '""', IRType.unknown()
+
+    if isinstance(expr, IRUnsupportedExpr):
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="warning",
+                message=f"unsupported expression: {expr.reason} ({expr.source})",
+            )
+        )
+        return default_literal_for_type(expr.fallback_type), expr.fallback_type
+
+    ctx.diagnostics.append(
+        Diagnostic(
+            level="warning",
+            message=f"unrecognized expression node {type(expr).__name__}",
+        )
+    )
+    return '""', IRType.unknown()
+
+
+def resolve_static_iterable(
+    expr: IRExpr, ctx: _ConvertContext
+) -> tuple[list[IRExpr], IRType] | None:
+    if isinstance(expr, IRListLiteralExpr):
+        return expr.items, expr.element_type or IRType.unknown()
+    if isinstance(expr, IRVarRefExpr) and expr.scope == "const" and ctx.scope:
+        raw_const = ctx.scope.const_values.get(expr.name)
+        if isinstance(raw_const, IRListLiteralExpr) and not expr.field_path:
+            elem_t = ctx.scope.member_types.get(("const", expr.name))
+            item_t = (
+                elem_t.element_type
+                if elem_t and elem_t.kind == "list" and elem_t.element_type
+                else (raw_const.element_type or IRType.unknown())
+            )
+            return raw_const.items, item_t
+    return None

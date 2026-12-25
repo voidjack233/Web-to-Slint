@@ -1,0 +1,86 @@
+component WebSelect inherits Rectangle {
+    in property <[string]> model: [];
+    in-out property <int> current-index: 0;
+    in property <color> text-color: #0f172a;
+    in property <length> font-size: 14px;
+    in property <int> font-weight: 400;
+    in property <string> font-family: "";
+    in property <length> pad-top: 0px;
+    in property <length> pad-right: 10px;
+    in property <length> pad-bottom: 0px;
+    in property <length> pad-left: 10px;
+    callback selected(string);
+
+    HorizontalLayout {
+        spacing: 8px;
+        padding-top: root.pad-top;
+        padding-right: root.pad-right;
+        padding-bottom: root.pad-bottom;
+        padding-left: root.pad-left;
+        Text {
+            horizontal-stretch: 1;
+            text: root.model[root.current-index];
+            color: root.text-color;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            font-family: root.font-family;
+            vertical-alignment: center;
+        }
+        Text {
+            horizontal-stretch: 0;
+            text: "▾";
+            color: root.text-color;
+            font-size: root.font-size;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { popup.show(); }
+    }
+
+    popup := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: root.width;
+        Rectangle {
+            background: #ffffff;
+            border-width: 1px;
+            border-color: #e2e8f0;
+            border-radius: root.border-radius;
+            drop-shadow-offset-y: 4px;
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #0f172a1a;
+            VerticalLayout {
+                padding: 4px;
+                spacing: 2px;
+                for item[idx] in root.model : Rectangle {
+                    height: 30px;
+                    border-radius: 6px;
+                    background: item-ta.has-hover ? #f1f5f9 : (idx == root.current-index ? #eff6ff : transparent);
+                    HorizontalLayout {
+                        padding-left: 8px;
+                        padding-right: 8px;
+                        Text {
+                            text: item;
+                            color: root.text-color;
+                            font-size: root.font-size;
+                            font-weight: idx == root.current-index ? 600 : root.font-weight;
+                            font-family: root.font-family;
+                            vertical-alignment: center;
+                        }
+                    }
+                    item-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.current-index = idx;
+                            root.selected(item);
+                            popup.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

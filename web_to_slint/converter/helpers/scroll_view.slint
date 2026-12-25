@@ -1,0 +1,217 @@
+component WebScrollView {
+    in property <bool> enabled: true;
+    in property <ScrollBarPolicy> vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+    in property <ScrollBarPolicy> horizontal-scrollbar-policy: ScrollBarPolicy.as-needed;
+    in property <bool> vertical-scrolling-enabled: true;
+    in property <bool> horizontal-scrolling-enabled: true;
+    in property <length> scrollbar-size: 6px;
+    in property <length> scrollbar-margin: 2px;
+    in property <length> scrollbar-min-thumb: 24px;
+    in property <length> scrollbar-radius: root.scrollbar-size / 2;
+    in property <brush> scrollbar-track-color: #94a3b826;
+    in property <brush> scrollbar-thumb-color: #94a3b899;
+    in property <brush> scrollbar-thumb-hover-color: #64748bcc;
+    in property <brush> scrollbar-thumb-active-color: #64748b;
+    out property <length> visible-width <=> viewport.width;
+    out property <length> visible-height <=> viewport.height;
+    out property <length> natural-width: content-box.preferred-width;
+    out property <length> natural-height: content-box.preferred-height;
+    in-out property <length> content-width: max(viewport.width, content-box.preferred-width);
+    in-out property <length> content-height: max(viewport.height, content-box.preferred-height);
+    in-out property <length> content-x: 0px;
+    in-out property <length> content-y: 0px;
+    callback scrolled;
+
+    min-width: 0px;
+    min-height: 0px;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+
+    private property <length> v-max: max(0px, root.content-height - viewport.height);
+    private property <length> h-max: max(0px, root.content-width - viewport.width);
+    private property <bool> has-v-overflow: root.v-max > 1px;
+    private property <bool> has-h-overflow: root.h-max > 1px;
+    private property <bool> can-scroll-v: root.vertical-scrolling-enabled && root.has-v-overflow;
+    private property <bool> can-scroll-h: root.horizontal-scrolling-enabled && root.has-h-overflow;
+    private property <bool> show-v-bar:
+        (root.vertical-scrollbar-policy == ScrollBarPolicy.always-on)
+        || (root.vertical-scrollbar-policy == ScrollBarPolicy.as-needed && root.has-v-overflow);
+    private property <bool> show-h-bar:
+        (root.horizontal-scrollbar-policy == ScrollBarPolicy.always-on)
+        || (root.horizontal-scrollbar-policy == ScrollBarPolicy.as-needed && root.has-h-overflow);
+    private property <length> bar-end-gap: root.scrollbar-size + 2 * root.scrollbar-margin;
+    private property <length> v-track: max(0px, root.height - (root.show-h-bar ? root.bar-end-gap : 2 * root.scrollbar-margin));
+    private property <length> h-track: max(0px, root.width - (root.show-v-bar ? root.bar-end-gap : 2 * root.scrollbar-margin));
+    private property <length> v-thumb: !root.has-v-overflow
+        ? root.v-track
+        : max(min(root.scrollbar-min-thumb, root.v-track), root.v-track * (viewport.height / max(1px, root.content-height)));
+    private property <length> h-thumb: !root.has-h-overflow
+        ? root.h-track
+        : max(min(root.scrollbar-min-thumb, root.h-track), root.h-track * (viewport.width / max(1px, root.content-width)));
+    private property <length> v-travel: max(0px, root.v-track - root.v-thumb);
+    private property <length> h-travel: max(0px, root.h-track - root.h-thumb);
+
+    changed v-max => {
+        root.content-y = max(-root.v-max, min(0px, root.content-y));
+    }
+    changed h-max => {
+        root.content-x = max(-root.h-max, min(0px, root.content-x));
+    }
+
+    wheel-ta := TouchArea {
+        enabled: root.enabled && (root.can-scroll-v || root.can-scroll-h);
+        scroll-event(event) => {
+            if (root.can-scroll-v && event.delta-y != 0px) {
+                let next-y = max(-root.v-max, min(0px, root.content-y + event.delta-y));
+                let next-x = (root.can-scroll-h && event.delta-x != 0px)
+                    ? max(-root.h-max, min(0px, root.content-x + event.delta-x))
+                    : root.content-x;
+                if (next-y != root.content-y || next-x != root.content-x) {
+                    root.content-y = next-y;
+                    root.content-x = next-x;
+                    root.scrolled();
+                    return accept;
+                }
+            }
+            if (root.can-scroll-h && event.delta-x != 0px) {
+                let next-x = max(-root.h-max, min(0px, root.content-x + event.delta-x));
+                if (next-x != root.content-x) {
+                    root.content-x = next-x;
+                    root.scrolled();
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+        viewport := Rectangle {
+            clip: true;
+
+            content-box := Rectangle {
+                x: root.content-x;
+                y: root.content-y;
+                width: root.content-width;
+                height: root.content-height;
+                @children
+            }
+        }
+    }
+
+    if root.show-v-bar : Rectangle {
+        x: root.width - self.width - root.scrollbar-margin;
+        y: root.scrollbar-margin;
+        width: root.scrollbar-size;
+        height: root.v-track;
+        border-radius: root.scrollbar-radius;
+        background: (v-ta.has-hover || v-ta.pressed || root.vertical-scrollbar-policy == ScrollBarPolicy.always-on)
+            ? root.scrollbar-track-color
+            : transparent;
+
+        Rectangle {
+            visible: root.has-v-overflow;
+            x: 0px;
+            y: root.has-v-overflow ? root.v-travel * max(0.0, min(1.0, -root.content-y / root.v-max)) : 0px;
+            width: parent.width;
+            height: root.v-thumb;
+            border-radius: root.scrollbar-radius;
+            background: v-ta.pressed ? root.scrollbar-thumb-active-color : (v-ta.has-hover ? root.scrollbar-thumb-hover-color : root.scrollbar-thumb-color);
+        }
+
+        v-ta := TouchArea {
+            enabled: root.enabled && root.has-v-overflow;
+            property <length> press-content-y: 0px;
+            property <length> press-mouse-y: 0px;
+            pointer-event(event) => {
+                if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                    self.press-content-y = root.content-y;
+                    self.press-mouse-y = self.mouse-y;
+                }
+            }
+            moved => {
+                if (self.enabled && self.pressed && root.v-travel > 0px) {
+                    let next-y = -max(
+                        0px,
+                        min(
+                            root.v-max,
+                            -self.press-content-y + (self.mouse-y - self.press-mouse-y) * (root.v-max / root.v-travel)
+                        )
+                    );
+                    if (next-y != root.content-y) {
+                        root.content-y = next-y;
+                        root.scrolled();
+                    }
+                }
+            }
+            scroll-event(event) => {
+                if (event.delta-y != 0px) {
+                    let next-y = max(-root.v-max, min(0px, root.content-y + event.delta-y));
+                    if (next-y != root.content-y) {
+                        root.content-y = next-y;
+                        root.scrolled();
+                        return accept;
+                    }
+                }
+                return reject;
+            }
+        }
+    }
+
+    if root.show-h-bar : Rectangle {
+        x: root.scrollbar-margin;
+        y: root.height - self.height - root.scrollbar-margin;
+        width: root.h-track;
+        height: root.scrollbar-size;
+        border-radius: root.scrollbar-radius;
+        background: (h-ta.has-hover || h-ta.pressed || root.horizontal-scrollbar-policy == ScrollBarPolicy.always-on)
+            ? root.scrollbar-track-color
+            : transparent;
+
+        Rectangle {
+            visible: root.has-h-overflow;
+            x: root.has-h-overflow ? root.h-travel * max(0.0, min(1.0, -root.content-x / root.h-max)) : 0px;
+            y: 0px;
+            width: root.h-thumb;
+            height: parent.height;
+            border-radius: root.scrollbar-radius;
+            background: h-ta.pressed ? root.scrollbar-thumb-active-color : (h-ta.has-hover ? root.scrollbar-thumb-hover-color : root.scrollbar-thumb-color);
+        }
+
+        h-ta := TouchArea {
+            enabled: root.enabled && root.has-h-overflow;
+            property <length> press-content-x: 0px;
+            property <length> press-mouse-x: 0px;
+            pointer-event(event) => {
+                if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                    self.press-content-x = root.content-x;
+                    self.press-mouse-x = self.mouse-x;
+                }
+            }
+            moved => {
+                if (self.enabled && self.pressed && root.h-travel > 0px) {
+                    let next-x = -max(
+                        0px,
+                        min(
+                            root.h-max,
+                            -self.press-content-x + (self.mouse-x - self.press-mouse-x) * (root.h-max / root.h-travel)
+                        )
+                    );
+                    if (next-x != root.content-x) {
+                        root.content-x = next-x;
+                        root.scrolled();
+                    }
+                }
+            }
+            scroll-event(event) => {
+                if (event.delta-x != 0px) {
+                    let next-x = max(-root.h-max, min(0px, root.content-x + event.delta-x));
+                    if (next-x != root.content-x) {
+                        root.content-x = next-x;
+                        root.scrolled();
+                        return accept;
+                    }
+                }
+                return reject;
+            }
+        }
+    }
+}

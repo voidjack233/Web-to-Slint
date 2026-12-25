@@ -1,0 +1,14 @@
+component WebProgress inherits Rectangle {
+    in property <float> progress: 0;
+    in property <brush> fill-color: #2563eb;
+    clip: true;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width * max(0.0, min(1.0, root.progress));
+        height: parent.height;
+        background: root.fill-color;
+        border-radius: root.border-radius;
+    }
+}

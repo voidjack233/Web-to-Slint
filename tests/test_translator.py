@@ -578,8 +578,12 @@ class TestIRInspectionAndBoundaries(unittest.TestCase):
         self.assertNotIn("bs4", ir_mods)
         self.assertFalse(any("emitter" in m or "converter" in m for m in ir_mods))
 
-        conv_mods = imported_modules("web_to_slint/converter.py")
-        self.assertNotIn("bs4", conv_mods)
+        conv_dir = REPO_ROOT / "web_to_slint" / "converter"
+        conv_files = sorted(conv_dir.rglob("*.py"))
+        self.assertTrue(conv_files)
+        for conv_file in conv_files:
+            conv_mods = imported_modules(str(conv_file.relative_to(REPO_ROOT)))
+            self.assertNotIn("bs4", conv_mods, f"{conv_file} must not import bs4")
 
         emit_mods = imported_modules("web_to_slint/emitter.py")
         self.assertNotIn("bs4", emit_mods)

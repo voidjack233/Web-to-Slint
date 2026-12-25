@@ -1,0 +1,38 @@
+component WebButton inherits Rectangle {
+    in property <string> text;
+    in property <color> text-color: #0f172a;
+    in property <length> font-size: 14px;
+    in property <int> font-weight: 400;
+    in property <string> font-family: "";
+    in property <brush> normal-background: transparent;
+    in property <brush> hover-background: root.normal-background;
+    in property <length> pad-top: 0px;
+    in property <length> pad-right: 0px;
+    in property <length> pad-bottom: 0px;
+    in property <length> pad-left: 0px;
+    callback clicked;
+
+    background: ta.has-hover ? root.hover-background : root.normal-background;
+
+    HorizontalLayout {
+        alignment: center;
+        padding-top: root.pad-top;
+        padding-right: root.pad-right;
+        padding-bottom: root.pad-bottom;
+        padding-left: root.pad-left;
+        Text {
+            text: root.text;
+            color: root.text-color;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            font-family: root.font-family;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
