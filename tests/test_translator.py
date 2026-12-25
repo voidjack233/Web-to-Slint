@@ -3982,6 +3982,165 @@ class TestJavaScriptPhase21MappingsAndSemantics(unittest.TestCase):
         self.assertIn("root.tmp-maint-3 = root.id-maint-checked;", res.code)
         self.assertFalse([d for d in res.diagnostics if d.level == "warning"], res.diagnostics)
 
+    def test_alias_chain_and_read_before_write_text_content(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <span id="out">Initial</span>
+            <span id="mirror">Empty</span>
+            <button id="read">Read</button>
+            <button id="write">Write</button>
+            <script>
+                const output = document.getElementById("out");
+                const alias = output;
+                const alias2 = alias;
+                const mirror = document.getElementById("mirror");
+                document.getElementById("read").addEventListener("click", () => {
+                    mirror.textContent = output.textContent;
+                });
+                document.getElementById("write").addEventListener("click", () => {
+                    alias2.textContent = "Updated";
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertIn('in-out property <string> id-out-text: "Initial";', res.code)
+        self.assertIn("root.id-mirror-text = root.id-out-text;", res.code)
+        self.assertNotIn('root.id-mirror-text = "Initial";', res.code)
+        self.assertIn('root.id-out-text = "Updated";', res.code)
+        self.assertFalse([d for d in res.diagnostics if d.level == "warning"], res.diagnostics)
+
+    def test_helper_parameter_and_nested_helper_text_mutation(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <span id="out">Initial</span>
+            <span id="mirror">Empty</span>
+            <button id="read">Read</button>
+            <button id="upd">Update</button>
+            <button id="fwd">Forward</button>
+            <script>
+                const output = document.getElementById("out");
+                const alias = output;
+                const mirror = document.getElementById("mirror");
+                document.getElementById("read").addEventListener("click", () => {
+                    mirror.textContent = output.textContent;
+                });
+                function outer(element) {
+                    function inner(el) {
+                        el.textContent = "Updated";
+                    }
+                    inner(element);
+                }
+                document.getElementById("upd").addEventListener("click", () => {
+                    outer(alias);
+                });
+                document.getElementById("fwd").addEventListener("click", () => {
+                    forwardUpdate(alias);
+                });
+                function forwardUpdate(target) {
+                    target.textContent = "Forwarded";
+                }
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertIn('in-out property <string> id-out-text: "Initial";', res.code)
+        self.assertIn("root.id-mirror-text = root.id-out-text;", res.code)
+        self.assertNotIn('root.id-mirror-text = "Initial";', res.code)
+        self.assertIn('root.id-out-text = "Updated";', res.code)
+        self.assertIn('root.id-out-text = "Forwarded";', res.code)
+        self.assertFalse([d for d in res.diagnostics if d.level == "warning"], res.diagnostics)
+
+    def test_lexical_shadowing_text_mutation_isolation(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <span id="a">StaticA</span>
+            <span id="b">InitialB</span>
+            <span id="mirror">None</span>
+            <button id="read">ReadA</button>
+            <button id="btn">Shadow</button>
+            <script>
+                const out = document.getElementById("a");
+                const other = document.getElementById("b");
+                const mirror = document.getElementById("mirror");
+                document.getElementById("read").addEventListener("click", () => {
+                    mirror.textContent = out.textContent;
+                });
+                function f(out) {
+                    out.textContent = "Shadowed";
+                }
+                document.getElementById("btn").addEventListener("click", () => {
+                    f(other);
+                    if (true) {
+                        const out = other;
+                        out.textContent = "Block";
+                    }
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertNotIn("id-a-text", res.code)
+        self.assertIn('in-out property <string> id-b-text: "InitialB";', res.code)
+        self.assertIn('root.id-mirror-text = "StaticA";', res.code)
+        self.assertIn('root.id-b-text = "Shadowed";', res.code)
+        self.assertIn('root.id-b-text = "Block";', res.code)
+        self.assertFalse([d for d in res.diagnostics if d.level == "warning"], res.diagnostics)
+
+    def test_enable_js_on_scriptless_documents_is_byte_for_byte_identical(self) -> None:
+        login_html = """<!DOCTYPE html>
+<html>
+<head>
+  <title>Login</title>
+  <style>
+    body {
+      width: 360px;
+      height: 300px;
+      background: #f3f4f6;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 24px;
+    }
+    .card {
+      background: #ffffff;
+      border-radius: 12px;
+      border: 1px solid #e5e7eb;
+      display: flex;
+      flex-direction: column;
+      padding: 24px;
+      gap: 12px;
+    }
+    h2 { font-size: 24px; font-weight: 700; color: #111827; }
+    p  { font-size: 14px; color: #6b7280; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Welcome Back</h2>
+    <p>Sign in to your account</p>
+    <input type="email" placeholder="Email" />
+    <input type="password" placeholder="Password" />
+    <button>Sign In</button>
+  </div>
+</body>
+</html>"""
+        res_off = compile_html(login_html, enable_js=False)
+        res_on = compile_html(login_html, enable_js=True)
+        self.assertEqual(res_off.code, res_on.code)
+        self.assertEqual(res_on.code.encode("utf-8"), LOGIN_FIXTURE.read_bytes())
+
+        multi_widget = """<!DOCTYPE html>
+        <html><head><style>
+            .box { display: flex; gap: 8px; padding: 12px; background: #fff; }
+        </style></head><body>
+            <div class="box">
+                <input type="text" placeholder="Name" />
+                <select><option>One</option><option>Two</option></select>
+                <button>Submit</button>
+            </div>
+        </body></html>"""
+        mw_off = compile_html(multi_widget, enable_js=False)
+        mw_on = compile_html(multi_widget, enable_js=True)
+        self.assertEqual(mw_off.code, mw_on.code)
+
 
 if __name__ == "__main__":
     unittest.main()

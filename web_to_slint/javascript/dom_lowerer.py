@@ -717,6 +717,15 @@ def _process_top_level_stmt(
                 else:
                     cb_stmts = []
                 for inner in cb_stmts:
+                    if isinstance(inner, JSFuncDecl):
+                        env.functions[inner.name] = inner
+                    elif isinstance(inner, JSExportDecl) and isinstance(
+                        inner.declaration, JSFuncDecl
+                    ):
+                        env.functions[inner.declaration.name] = inner.declaration
+                for inner in cb_stmts:
+                    if isinstance(inner, JSFuncDecl):
+                        continue
                     _process_top_level_stmt(
                         inner,
                         current_mod,
@@ -880,10 +889,11 @@ def _process_var_decl(
     dom_match = _match_dom_call(stmt.init, all_style_nodes, env, node_to_style)
     if dom_match is not None:
         kind, payload = dom_match
+        env.dom_refs.pop(stmt.name, None)
+        env.dom_list_refs.pop(stmt.name, None)
+        env.functions.pop(stmt.name, None)
         if kind == "node" and isinstance(payload, IRNode):
             env.dom_refs[stmt.name] = payload
-            if stmt.name in env.mutated_text_idents:
-                env.mutated_text_nodes.add(id(payload))
         elif kind == "list" and isinstance(payload, list):
             env.dom_list_refs[stmt.name] = payload
         else:
@@ -892,18 +902,29 @@ def _process_var_decl(
 
     # DOM element / collection aliases
     if isinstance(stmt.init, JSIdent) and stmt.init.name in env.dom_refs:
-        env.dom_refs[stmt.name] = env.dom_refs[stmt.init.name]
-        if stmt.name in env.mutated_text_idents:
-            env.mutated_text_nodes.add(id(env.dom_refs[stmt.name]))
+        target_node = env.dom_refs[stmt.init.name]
+        env.dom_list_refs.pop(stmt.name, None)
+        env.functions.pop(stmt.name, None)
+        env.dom_refs[stmt.name] = target_node
         return
     if isinstance(stmt.init, JSIdent) and stmt.init.name in env.dom_list_refs:
-        env.dom_list_refs[stmt.name] = env.dom_list_refs[stmt.init.name]
+        target_list = env.dom_list_refs[stmt.init.name]
+        env.dom_refs.pop(stmt.name, None)
+        env.functions.pop(stmt.name, None)
+        env.dom_list_refs[stmt.name] = target_list
         return
 
     # Arrow function assigned to variable: const inc = () => { ... }
     if isinstance(stmt.init, JSArrowFunc):
+        env.dom_refs.pop(stmt.name, None)
+        env.dom_list_refs.pop(stmt.name, None)
         env.functions[stmt.name] = stmt.init
         return
+
+    # Clear shadowed DOM/function bindings before storing non-DOM values.
+    env.dom_refs.pop(stmt.name, None)
+    env.dom_list_refs.pop(stmt.name, None)
+    env.functions.pop(stmt.name, None)
 
     # Static object / array literal dictionaries (e.g., const NAV_META = {...}; const RANGE_DATA = {...};)
     if isinstance(stmt.init, (JSObjectLiteral, JSArrayLiteral)):
@@ -1005,42 +1026,311 @@ def _process_var_decl(
         ir_doc.init_actions.append(IRSetStateAction(stmt.name, val_ir))
 
 
-def _prescan_text_mutations(graph: ModuleGraph) -> set[str]:
-    """Collect identifier names whose `.textContent` is mutated anywhere in loaded scripts."""
-    written_idents: set[str] = set()
+def _prescan_text_mutations(
+    graph: ModuleGraph,
+    base_dir: Path | None,
+    all_style_nodes: list[IRStyleNode],
+    node_to_style: dict[int, IRStyleNode],
+) -> set[int]:
+    """Resolve DOM identities whose `.textContent` is mutated through aliases or helpers."""
+    from .module_graph import resolve_import_path
 
-    def _scan_stmts(stmts: list[JSStmt]) -> None:
-        for s in stmts:
-            if isinstance(s, JSExprStmt):
-                e = s.expr
-                if (
-                    isinstance(e, JSAssignExpr)
-                    and isinstance(e.left, JSMemberExpr)
-                    and not e.left.computed
-                    and e.left.prop == "textContent"
-                    and isinstance(e.left.obj, JSIdent)
+    mutated: set[int] = set()
+    scan_env = JSLoweringEnv()
+
+    def _resolve_node(expr: JSExpr) -> IRNode | None:
+        if isinstance(expr, JSIdent):
+            return scan_env.dom_refs.get(expr.name)
+        if (
+            isinstance(expr, JSMemberExpr)
+            and not expr.computed
+            and expr.prop in ("target", "currentTarget")
+            and isinstance(expr.obj, JSIdent)
+            and scan_env.active_event_param is not None
+            and expr.obj.name == scan_env.active_event_param
+        ):
+            return scan_env.active_event_target_node
+        matched = _match_dom_call(expr, all_style_nodes, scan_env, node_to_style)
+        if matched is not None and matched[0] == "node" and isinstance(matched[1], IRNode):
+            return matched[1]
+        return None
+
+    def _resolve_list(expr: JSExpr) -> list[IRNode] | None:
+        if isinstance(expr, JSIdent):
+            return scan_env.dom_list_refs.get(expr.name)
+        matched = _match_dom_call(expr, all_style_nodes, scan_env, node_to_style)
+        if matched is not None and matched[0] == "list" and isinstance(matched[1], list):
+            return matched[1]
+        return None
+
+    def _fn_stmts(fn: JSFuncDecl | JSArrowFunc) -> list[JSStmt]:
+        return fn.body if isinstance(fn.body, list) else [JSExprStmt(fn.body, fn.span)]
+
+    def _scan_var_decl(name: str, init: JSExpr | None) -> None:
+        if isinstance(init, JSArrowFunc):
+            scan_env.dom_refs.pop(name, None)
+            scan_env.dom_list_refs.pop(name, None)
+            scan_env.functions[name] = init
+            return
+        resolved_node = _resolve_node(init) if init is not None else None
+        resolved_list = (
+            _resolve_list(init) if init is not None and resolved_node is None else None
+        )
+        scan_env.dom_refs.pop(name, None)
+        scan_env.dom_list_refs.pop(name, None)
+        scan_env.functions.pop(name, None)
+        if resolved_node is not None:
+            scan_env.dom_refs[name] = resolved_node
+        elif resolved_list is not None:
+            scan_env.dom_list_refs[name] = resolved_list
+
+    def _scan_call_with_bindings(
+        fn: JSFuncDecl | JSArrowFunc,
+        current_mod: LoadedModule,
+        *,
+        param_nodes: dict[str, IRNode] | None = None,
+        param_lists: dict[str, list[IRNode]] | None = None,
+        event_target: IRNode | None = None,
+        is_event_listener: bool = False,
+        call_name: str | None = None,
+    ) -> None:
+        saved_dom = dict(scan_env.dom_refs)
+        saved_lists = dict(scan_env.dom_list_refs)
+        saved_funcs = dict(scan_env.functions)
+        saved_ev_param = scan_env.active_event_param
+        saved_ev_target = scan_env.active_event_target_node
+        if call_name is not None:
+            scan_env.call_stack.add(call_name)
+        try:
+            for p_name in fn.params:
+                scan_env.dom_refs.pop(p_name, None)
+                scan_env.dom_list_refs.pop(p_name, None)
+                scan_env.functions.pop(p_name, None)
+            if param_nodes:
+                scan_env.dom_refs.update(param_nodes)
+            if param_lists:
+                scan_env.dom_list_refs.update(param_lists)
+            if is_event_listener:
+                scan_env.active_event_param = fn.params[0] if fn.params else None
+                scan_env.active_event_target_node = event_target
+            _scan_block(_fn_stmts(fn), current_mod, isolate_scope=False)
+        finally:
+            if call_name is not None:
+                scan_env.call_stack.discard(call_name)
+            scan_env.dom_refs = saved_dom
+            scan_env.dom_list_refs = saved_lists
+            scan_env.functions = saved_funcs
+            scan_env.active_event_param = saved_ev_param
+            scan_env.active_event_target_node = saved_ev_target
+
+    def _scan_block(
+        stmts: list[JSStmt], current_mod: LoadedModule, *, isolate_scope: bool = False
+    ) -> None:
+        saved_dom = dict(scan_env.dom_refs) if isolate_scope else None
+        saved_lists = dict(scan_env.dom_list_refs) if isolate_scope else None
+        saved_funcs = dict(scan_env.functions) if isolate_scope else None
+        try:
+            # Hoist function declarations so forward calls resolve within the block.
+            for s in stmts:
+                if isinstance(s, JSFuncDecl):
+                    scan_env.functions[s.name] = s
+                elif isinstance(s, JSExportDecl) and isinstance(
+                    s.declaration, JSFuncDecl
                 ):
-                    written_idents.add(e.left.obj.name)
-                elif isinstance(e, JSCallExpr):
-                    for arg in e.args:
-                        if isinstance(arg, JSArrowFunc) and isinstance(arg.body, list):
-                            _scan_stmts(arg.body)
-            elif isinstance(s, JSIfStmt):
-                _scan_stmts(s.consequent)
-                _scan_stmts(s.alternate)
-            elif isinstance(s, JSFuncDecl):
-                _scan_stmts(s.body)
-            elif isinstance(s, JSExportDecl) and isinstance(s.declaration, JSFuncDecl):
-                _scan_stmts(s.declaration.body)
-            elif isinstance(s, JSForOfStmt):
-                _scan_stmts(s.body)
-            elif isinstance(s, JSVarDecl) and isinstance(s.init, JSArrowFunc):
-                if isinstance(s.init.body, list):
-                    _scan_stmts(s.init.body)
+                    scan_env.functions[s.declaration.name] = s.declaration
 
-    for mod in graph.modules.values():
-        _scan_stmts(mod.program.body)
-    return written_idents
+            for s in stmts:
+                if isinstance(s, JSImportDecl):
+                    dep_key = resolve_import_path(current_mod, s.source, base_dir)
+                    if dep_key is None or dep_key not in graph.modules:
+                        continue
+                    dep_mod = graph.modules[dep_key]
+                    for dep_stmt in dep_mod.program.body:
+                        inner_decl = (
+                            dep_stmt.declaration
+                            if isinstance(dep_stmt, JSExportDecl)
+                            else dep_stmt
+                        )
+                        if isinstance(inner_decl, JSFuncDecl):
+                            scan_env.functions.setdefault(inner_decl.name, inner_decl)
+                        elif (
+                            isinstance(inner_decl, JSVarDecl)
+                            and inner_decl.kind == "const"
+                            and inner_decl.init is not None
+                            and inner_decl.name not in scan_env.dom_refs
+                            and inner_decl.name not in scan_env.dom_list_refs
+                            and inner_decl.name not in scan_env.functions
+                        ):
+                            _scan_var_decl(inner_decl.name, inner_decl.init)
+                    if s.default_local is not None and dep_mod.default_export is not None:
+                        dexp = dep_mod.default_export
+                        if isinstance(dexp, JSFuncDecl):
+                            scan_env.functions[s.default_local] = dexp
+                        elif isinstance(dexp, JSVarDecl):
+                            _scan_var_decl(s.default_local, dexp.init)
+                    for orig, local in s.specifiers:
+                        if orig in dep_mod.exported_funcs:
+                            scan_env.functions[local] = dep_mod.exported_funcs[orig]
+                        elif orig in dep_mod.exported_vars:
+                            _scan_var_decl(local, dep_mod.exported_vars[orig].init)
+                elif isinstance(s, JSExportDecl):
+                    if s.declaration is not None and not isinstance(
+                        s.declaration, JSExpr
+                    ):
+                        _scan_block([s.declaration], current_mod, isolate_scope=False)
+                elif isinstance(s, JSFuncDecl):
+                    # Scanned when invoked or attached as a listener.
+                    continue
+                elif isinstance(s, JSVarDecl):
+                    _scan_var_decl(s.name, s.init)
+                elif isinstance(s, JSIfStmt):
+                    _scan_block(s.consequent, current_mod, isolate_scope=True)
+                    _scan_block(s.alternate, current_mod, isolate_scope=True)
+                elif isinstance(s, JSForOfStmt):
+                    target_nodes = _resolve_list(s.iterable)
+                    if target_nodes is not None:
+                        clean_var = re.sub(
+                            r"^(?:const|let|var)\s+", "", s.var_name
+                        ).strip()
+                        for node in target_nodes:
+                            saved_d = dict(scan_env.dom_refs)
+                            saved_l = dict(scan_env.dom_list_refs)
+                            saved_f = dict(scan_env.functions)
+                            try:
+                                scan_env.dom_list_refs.pop(clean_var, None)
+                                scan_env.functions.pop(clean_var, None)
+                                scan_env.dom_refs[clean_var] = node
+                                _scan_block(s.body, current_mod, isolate_scope=False)
+                            finally:
+                                scan_env.dom_refs = saved_d
+                                scan_env.dom_list_refs = saved_l
+                                scan_env.functions = saved_f
+                elif isinstance(s, JSExprStmt):
+                    e = s.expr
+                    if isinstance(e, JSAssignExpr):
+                        if (
+                            isinstance(e.left, JSMemberExpr)
+                            and not e.left.computed
+                            and e.left.prop == "textContent"
+                        ):
+                            target = _resolve_node(e.left.obj)
+                            if target is not None:
+                                mutated.add(id(target))
+                        elif isinstance(e.left, JSIdent) and e.op == "=":
+                            _scan_var_decl(e.left.name, e.right)
+                    elif isinstance(e, JSCallExpr):
+                        callee = e.callee
+                        # addEventListener
+                        if (
+                            isinstance(callee, JSMemberExpr)
+                            and not callee.computed
+                            and callee.prop == "addEventListener"
+                            and len(e.args) >= 2
+                            and isinstance(e.args[0], JSLiteral)
+                            and e.args[0].kind == "string"
+                        ):
+                            ev_name = str(e.args[0].value)
+                            cb_arg = e.args[1]
+                            cb_fn: JSFuncDecl | JSArrowFunc | None = None
+                            if isinstance(cb_arg, JSArrowFunc):
+                                cb_fn = cb_arg
+                            elif (
+                                isinstance(cb_arg, JSIdent)
+                                and cb_arg.name in scan_env.functions
+                            ):
+                                cb_fn = scan_env.functions[cb_arg.name]
+                            if (
+                                isinstance(callee.obj, JSIdent)
+                                and callee.obj.name in ("document", "window")
+                                and ev_name == "DOMContentLoaded"
+                            ):
+                                if cb_fn is not None:
+                                    _scan_block(
+                                        _fn_stmts(cb_fn),
+                                        current_mod,
+                                        isolate_scope=False,
+                                    )
+                                continue
+                            if cb_fn is not None:
+                                target_node = _resolve_node(callee.obj)
+                                _scan_call_with_bindings(
+                                    cb_fn,
+                                    current_mod,
+                                    event_target=target_node,
+                                    is_event_listener=True,
+                                )
+                            continue
+
+                        # collection.forEach(cb)
+                        if (
+                            isinstance(callee, JSMemberExpr)
+                            and not callee.computed
+                            and callee.prop == "forEach"
+                            and len(e.args) >= 1
+                        ):
+                            nodes = _resolve_list(callee.obj)
+                            cb_arg = e.args[0]
+                            cb_fn = None
+                            if isinstance(cb_arg, JSArrowFunc):
+                                cb_fn = cb_arg
+                            elif (
+                                isinstance(cb_arg, JSIdent)
+                                and cb_arg.name in scan_env.functions
+                            ):
+                                cb_fn = scan_env.functions[cb_arg.name]
+                            if nodes is not None and cb_fn is not None:
+                                item_param = (
+                                    cb_fn.params[0] if cb_fn.params else None
+                                )
+                                for node in nodes:
+                                    _scan_call_with_bindings(
+                                        cb_fn,
+                                        current_mod,
+                                        param_nodes=(
+                                            {item_param: node} if item_param else None
+                                        ),
+                                    )
+                                continue
+
+                        # Direct helper call: resolve args in caller scope before binding params.
+                        if (
+                            isinstance(callee, JSIdent)
+                            and callee.name in scan_env.functions
+                            and callee.name not in scan_env.call_stack
+                        ):
+                            fn = scan_env.functions[callee.name]
+                            p_nodes: dict[str, IRNode] = {}
+                            p_lists: dict[str, list[IRNode]] = {}
+                            for p_name, arg_expr in zip(fn.params, e.args):
+                                node_arg = _resolve_node(arg_expr)
+                                if node_arg is not None:
+                                    p_nodes[p_name] = node_arg
+                                else:
+                                    list_arg = _resolve_list(arg_expr)
+                                    if list_arg is not None:
+                                        p_lists[p_name] = list_arg
+                            _scan_call_with_bindings(
+                                fn,
+                                current_mod,
+                                param_nodes=p_nodes,
+                                param_lists=p_lists,
+                                call_name=callee.name,
+                            )
+                            continue
+
+                        # Any other call with arrow function callbacks
+                        for arg in e.args:
+                            if isinstance(arg, JSArrowFunc):
+                                _scan_call_with_bindings(arg, current_mod)
+        finally:
+            if isolate_scope:
+                scan_env.dom_refs = saved_dom  # type: ignore[assignment]
+                scan_env.dom_list_refs = saved_lists  # type: ignore[assignment]
+                scan_env.functions = saved_funcs  # type: ignore[assignment]
+
+    for entry_mod in graph.entry_scripts:
+        _scan_block(entry_mod.program.body, entry_mod, isolate_scope=False)
+    return mutated
 
 
 def lower_javascript_into_ir(
@@ -1071,7 +1361,9 @@ def lower_javascript_into_ir(
     # Seed seen_diagnostics with any diagnostics already present from module loading.
     for d in ir_doc.diagnostics:
         env.seen_diagnostics.add((d.level, d.source, d.line, d.column, d.message))
-    env.mutated_text_idents = _prescan_text_mutations(graph)
+    env.mutated_text_nodes = _prescan_text_mutations(
+        graph, base_dir, all_style_nodes, node_to_style
+    )
 
     binder = _DOMStateBinder(ir_doc, env, tag_ordinals=tag_ordinals)
     env.ensure_dom_text_state = binder.ensure_text_state

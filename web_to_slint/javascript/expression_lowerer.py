@@ -81,7 +81,6 @@ class JSLoweringEnv:
     )
     js_registry: JSMappingRegistry = field(default_factory=get_js_mapping_registry)
     mutated_text_nodes: set[int] = field(default_factory=set)
-    mutated_text_idents: set[str] = field(default_factory=set)
     active_event_param: str | None = None
     active_event_target_node: IRNode | None = None
     active_event_target_type: IRType | None = None
@@ -197,12 +196,6 @@ def is_static_truthy(val: Any) -> bool:
     if isinstance(val, (dict, list, IRNode)):
         return True
     return bool(val)
-
-
-def _node_has_element_children(node: IRNode) -> bool:
-    return any(
-        isinstance(c, IRNode) and c.role != "text_node" for c in node.children
-    )
 
 
 def _node_text_is_static(node: IRNode, env: JSLoweringEnv) -> bool:
@@ -439,10 +432,7 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
             if isinstance(obj_val, (str, list)) and expr.prop == "length":
                 return True, len(obj_val)
             if isinstance(obj_val, IRNode):
-                if expr.prop == "textContent" and (
-                    _node_has_element_children(obj_val)
-                    or _node_text_is_static(obj_val, env)
-                ):
+                if expr.prop == "textContent" and _node_text_is_static(obj_val, env):
                     return True, obj_val.text
                 if expr.prop == "className":
                     return True, obj_val.attributes.get("class", "")
@@ -1210,9 +1200,7 @@ def lower_js_expr(expr: JSExpr, env: JSLoweringEnv) -> tuple[IRExpr, IRType]:
         dom_node = _resolve_dom_expr(expr.obj, env)
         if dom_node is not None:
             if expr.prop == "textContent":
-                if _node_has_element_children(dom_node) or _node_text_is_static(
-                    dom_node, env
-                ):
+                if _node_text_is_static(dom_node, env):
                     return IRLiteralExpr(dom_node.text, IRType.string()), IRType.string()
                 if env.ensure_dom_text_state is not None:
                     st_name = env.ensure_dom_text_state(dom_node)

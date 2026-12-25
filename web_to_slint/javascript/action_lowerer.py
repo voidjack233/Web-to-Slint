@@ -588,14 +588,26 @@ def _lower_call_in_stmts(
     saved_unsup = set(env.unsupported_locals)
     saved_dom = dict(env.dom_refs)
     saved_dom_lists = dict(env.dom_list_refs)
+    saved_funcs = dict(env.functions)
     saved_foreach = env.in_foreach_callback
 
     param_bindings: list[tuple[str, str, Any]] = []
     for p_name, arg_expr in zip(fn.params, args):
-        dom_arg = _resolve_dom_target(arg_expr, env) if isinstance(arg_expr, (JSIdent, JSCallExpr)) else None
+        dom_arg = (
+            _resolve_dom_target(arg_expr, env)
+            if isinstance(arg_expr, (JSIdent, JSCallExpr))
+            else None
+        )
+        dom_list_arg = (
+            _resolve_dom_list_target(arg_expr, env)
+            if dom_arg is None and isinstance(arg_expr, (JSIdent, JSCallExpr))
+            else None
+        )
         st_ok, st_val = try_eval_static(arg_expr, env)
         if dom_arg is not None and not (st_ok and not isinstance(st_val, IRNode)):
             param_bindings.append((p_name, "dom", dom_arg))
+        elif dom_list_arg is not None and not (st_ok and not isinstance(st_val, list)):
+            param_bindings.append((p_name, "dom_list", dom_list_arg))
         elif st_ok:
             param_bindings.append((p_name, "static", st_val))
         else:
@@ -611,16 +623,21 @@ def _lower_call_in_stmts(
 
     fn_stmts = fn.body if isinstance(fn.body, list) else [JSExprStmt(fn.body, fn.span)]
     env.in_foreach_callback = False
-    for p_name, kind, payload in param_bindings:
-        # Clear any shadowed entries first.
+    # Clear ALL parameter names first so omitted/non-DOM args never see shadowed outer bindings.
+    for p_name in fn.params:
         env.local_exprs.pop(p_name, None)
         env.local_mutated_deps.pop(p_name, None)
         env.static_values.pop(p_name, None)
         env.local_dict_lookups.pop(p_name, None)
         env.unsupported_locals.discard(p_name)
         env.dom_refs.pop(p_name, None)
+        env.dom_list_refs.pop(p_name, None)
+        env.functions.pop(p_name, None)
+    for p_name, kind, payload in param_bindings:
         if kind == "dom":
             env.dom_refs[p_name] = payload
+        elif kind == "dom_list":
+            env.dom_list_refs[p_name] = payload
         elif kind == "static":
             env.static_values[p_name] = payload
             sc = _static_to_ir(payload)
@@ -647,6 +664,7 @@ def _lower_call_in_stmts(
         env.unsupported_locals = saved_unsup
         env.dom_refs = saved_dom
         env.dom_list_refs = saved_dom_lists
+        env.functions = saved_funcs
         env.in_foreach_callback = saved_foreach
 
 
@@ -815,6 +833,7 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
     saved_unsup = set(env.unsupported_locals)
     saved_dom = dict(env.dom_refs)
     saved_dom_lists = dict(env.dom_list_refs)
+    saved_funcs = dict(env.functions)
 
     def _promote_locals_depending_on(mutated_state: str) -> None:
         for local_name, deps in list(env.local_mutated_deps.items()):
@@ -830,11 +849,19 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                     env.local_mutated_deps.pop(local_name, None)
 
     try:
+        # Hoist nested function declarations within this block.
+        for s in stmts:
+            if isinstance(s, JSFuncDecl):
+                env.functions[s.name] = s
+
         idx = 0
         n = len(stmts)
         while idx < n:
             stmt = stmts[idx]
             idx += 1
+
+            if isinstance(stmt, JSFuncDecl):
+                continue
 
             if isinstance(stmt, JSVarDecl):
                 if stmt.init is None:
@@ -846,6 +873,18 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                     env.unsupported_locals.add(stmt.name)
                     continue
 
+                # Evaluate DOM / alias candidates before clearing shadowed entries.
+                if isinstance(stmt.init, JSArrowFunc):
+                    env.local_exprs.pop(stmt.name, None)
+                    env.local_mutated_deps.pop(stmt.name, None)
+                    env.static_values.pop(stmt.name, None)
+                    env.local_dict_lookups.pop(stmt.name, None)
+                    env.unsupported_locals.discard(stmt.name)
+                    env.dom_refs.pop(stmt.name, None)
+                    env.dom_list_refs.pop(stmt.name, None)
+                    env.functions[stmt.name] = stmt.init
+                    continue
+
                 # Clear any shadowed binding.
                 env.local_exprs.pop(stmt.name, None)
                 env.local_mutated_deps.pop(stmt.name, None)
@@ -854,6 +893,7 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                 env.unsupported_locals.discard(stmt.name)
                 env.dom_refs.pop(stmt.name, None)
                 env.dom_list_refs.pop(stmt.name, None)
+                env.functions.pop(stmt.name, None)
 
                 # Local DOM query (e.g., const valEl = card.querySelector(".kpi-value"))
                 if env.resolve_inline_dom is not None:
@@ -1378,4 +1418,5 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
         env.unsupported_locals = saved_unsup
         env.dom_refs = saved_dom
         env.dom_list_refs = saved_dom_lists
+        env.functions = saved_funcs
     return actions
