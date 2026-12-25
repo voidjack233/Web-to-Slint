@@ -9,11 +9,53 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from web_to_slint import CompileResult, compile_file, compile_html, translate
-from web_to_slint.converter import RECTANGLE_ONLY_PROPS, SlintConverter, SlintNode
+from web_to_slint import CompileResult, compile_file, compile_html, compile_ir, translate
+from web_to_slint.converter import (
+    RECTANGLE_ONLY_PROPS,
+    SlintComponent,
+    SlintConverter,
+    SlintNode,
+    SlintProperty,
+    SlintSlot,
+    _eliminate_redundant_properties_in_tree,
+)
 from web_to_slint.emitter import emit_slint
-from web_to_slint.ir import ConversionStrategy, Diagnostic, IRDocument, IRNode
-from web_to_slint.parser import parse_html
+from web_to_slint.ir import (
+    ConversionStrategy,
+    Diagnostic,
+    IRAssetExpr,
+    IRBinaryExpr,
+    IRCallExpr,
+    IRCallbackDecl,
+    IRComponent,
+    IRComponentInstance,
+    IRConditionalNode,
+    IRConstDecl,
+    IRDerivedDecl,
+    IRDocument,
+    IREmitCallbackAction,
+    IRIfAction,
+    IRIndexExpr,
+    IRListLiteralExpr,
+    IRLiteralExpr,
+    IRNode,
+    IRPropDecl,
+    IRRepeatNode,
+    IRSetStateAction,
+    IRSlotNode,
+    IRStateDecl,
+    IRStruct,
+    IRStructField,
+    IRStructLiteralExpr,
+    IRTemplateExpr,
+    IRTernaryExpr,
+    IRType,
+    IRUnaryExpr,
+    IRUnsupportedAction,
+    IRUnsupportedExpr,
+    IRVarRefExpr,
+)
+from web_to_slint.parser import apply_css_to_ir, parse_html
 from web_to_slint.registry import parse_attr_mapping, strategy_for_role
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -2697,6 +2739,538 @@ class TestIntrinsicSizingAndWindowConstraints(unittest.TestCase):
             txt = out_p.read_text(encoding="utf-8")
             self.assertIn("min-width: 180px;", txt)
             self.assertNotIn("min-height:", txt)
+
+
+class TestReactiveIRAndSlintFoundation(unittest.TestCase):
+    def test_shared_style_node_parity_and_dynamic_classes(self) -> None:
+        css = """
+            :root { --accent: #4f46e5; }
+            .panel > .item { color: #334155; padding: 8px; }
+            .panel > .item:first-child { font-weight: 700; }
+            .panel > .item.active { color: var(--accent); background: #eef2ff; }
+            .panel > .item:hover { background: #e0e7ff; }
+            @media (max-width: 600px) {
+                .panel > .item { padding: 4px; }
+            }
+        """
+        html = """<!DOCTYPE html>
+        <html><head><style>""" + css + """</style></head>
+        <body><div class="panel">
+            <div class="item">First</div>
+            <div class="item">Second</div>
+        </div></body></html>
+        """
+        html_ir = parse_html(html)
+
+        active_flag = IRVarRefExpr("state", "isActive")
+        ir_first = IRNode(
+            tag="div",
+            role="container",
+            strategy=ConversionStrategy.COMPOSITE,
+            attributes={"class": "item"},
+            text="First",
+            dynamic_classes=[(active_flag, ["active"])],
+        )
+        ir_second = IRNode(
+            tag="div",
+            role="container",
+            strategy=ConversionStrategy.COMPOSITE,
+            attributes={"class": "item"},
+            text="Second",
+        )
+        ir_panel = IRNode(
+            tag="div",
+            role="container",
+            strategy=ConversionStrategy.COMPOSITE,
+            attributes={"class": "panel"},
+            children=[ir_first, ir_second],
+        )
+        ir_doc = IRDocument(
+            title="StyleParity",
+            root=IRNode(
+                tag="body",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                children=[ir_panel],
+            ),
+            state=[
+                IRStateDecl(
+                    name="isActive",
+                    value_type=IRType.bool(),
+                    initial_value=IRLiteralExpr(False, IRType.bool()),
+                )
+            ],
+        )
+        apply_css_to_ir(ir_doc, css)
+
+        html_panel = html_ir.root.children[0]
+        self.assertEqual(ir_first.styles.get("color"), html_panel.children[0].styles.get("color"))
+        self.assertEqual(ir_first.styles.get("font-weight"), "700")
+        self.assertNotEqual(ir_second.styles.get("font-weight"), "700")
+        self.assertEqual(ir_first.responsive_styles, html_panel.children[0].responsive_styles)
+        self.assertEqual(ir_first.state_styles, html_panel.children[0].state_styles)
+        # Dynamic class diff captures active color & background.
+        self.assertEqual(len(ir_first.conditional_styles), 1)
+        cond_expr, diff = ir_first.conditional_styles[0]
+        self.assertEqual(cond_expr, active_flag)
+        self.assertEqual(diff.get("color"), "#4f46e5")
+        self.assertEqual(diff.get("background"), "#eef2ff")
+
+        res = compile_ir(ir_doc)
+        self.assertIn("root.is-active ? #eef2ff : transparent", res.code)
+
+    def test_state_expressions_actions_conditionals_and_init(self) -> None:
+        count_ref = IRVarRefExpr("state", "count")
+        is_pos_ref = IRVarRefExpr("derived", "isPositive")
+        ir_doc = IRDocument(
+            title="Counter",
+            state=[
+                IRStateDecl("count", IRType.int(), IRLiteralExpr(0, IRType.int())),
+                IRStateDecl("step", IRType.int(), IRLiteralExpr(1, IRType.int()), visibility="private"),
+                IRStateDecl("label", IRType.string(), IRLiteralExpr("", IRType.string())),
+            ],
+            derived=[
+                IRDerivedDecl(
+                    "isPositive",
+                    IRType.bool(),
+                    IRBinaryExpr(">", count_ref, IRLiteralExpr(0, IRType.int())),
+                ),
+                IRDerivedDecl(
+                    "parity",
+                    IRType.int(),
+                    IRBinaryExpr("%", count_ref, IRLiteralExpr(2, IRType.int())),
+                ),
+                IRDerivedDecl(
+                    "clamped",
+                    IRType.int(),
+                    IRCallExpr("math.min", [count_ref, IRLiteralExpr(10, IRType.int())]),
+                ),
+                IRDerivedDecl(
+                    "summary",
+                    IRType.string(),
+                    IRTemplateExpr(["Count=", count_ref, " pos=", is_pos_ref]),
+                ),
+                IRDerivedDecl(
+                    "concatStr",
+                    IRType.string(),
+                    IRBinaryExpr("+", IRLiteralExpr("Value: ", IRType.string()), count_ref),
+                ),
+            ],
+            callbacks=[
+                IRCallbackDecl("changedCount", [IRType.int()]),
+            ],
+            init_actions=[
+                IRSetStateAction("label", IRLiteralExpr("ready", IRType.string())),
+            ],
+            root=IRNode(
+                tag="body",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                children=[
+                    IRNode(
+                        tag="span",
+                        role="text",
+                        strategy=ConversionStrategy.DIRECT,
+                        dynamic_text=IRVarRefExpr("derived", "summary"),
+                    ),
+                    IRNode(
+                        tag="button",
+                        role="widget",
+                        strategy=ConversionStrategy.DIRECT,
+                        text="+",
+                        events={
+                            "click": [
+                                IRSetStateAction(
+                                    "count",
+                                    IRBinaryExpr("+", count_ref, IRVarRefExpr("state", "step")),
+                                ),
+                                IREmitCallbackAction("changedCount", [count_ref]),
+                                IRIfAction(
+                                    IRBinaryExpr(">=", count_ref, IRLiteralExpr(5, IRType.int())),
+                                    [IRSetStateAction("label", IRLiteralExpr("high", IRType.string()))],
+                                    [IRSetStateAction("label", IRLiteralExpr("low", IRType.string()))],
+                                ),
+                            ]
+                        },
+                    ),
+                    IRConditionalNode(
+                        condition=is_pos_ref,
+                        then_children=[
+                            IRNode(
+                                tag="span",
+                                role="text",
+                                strategy=ConversionStrategy.DIRECT,
+                                text="Positive",
+                            )
+                        ],
+                        else_children=[
+                            IRNode(
+                                tag="span",
+                                role="text",
+                                strategy=ConversionStrategy.DIRECT,
+                                text="Zero",
+                            )
+                        ],
+                    ),
+                ],
+            ),
+        )
+        res = compile_ir(ir_doc)
+        code = res.code
+        self.assertIn("in-out property <int> count: 0;", code)
+        self.assertIn("private property <int> step: 1;", code)
+        self.assertIn("private property <bool> is-positive: root.count > 0;", code)
+        self.assertIn("private property <int> parity: Math.mod(root.count, 2);", code)
+        self.assertIn("private property <int> clamped: min(root.count, 10);", code)
+        self.assertIn('private property <string> summary: "Count=\\{root.count} pos=\\{root.is-positive}";', code)
+        self.assertIn('private property <string> concat-str: "Value: \\{root.count}";', code)
+        self.assertIn("callback changed-count(int);", code)
+        self.assertIn('root.label = "ready";', code)
+        self.assertIn("if root.is-positive : Text {", code)
+        self.assertIn("if !(root.is-positive) : Text {", code)
+        self.assertIn("root.count = root.count + root.step;", code)
+        self.assertIn("root.changed-count(root.count);", code)
+        self.assertIn("if (root.count >= 5) {", code)
+        self.assertFalse([d for d in res.diagnostics if d.level == "warning"])
+
+    def test_components_structs_slots_repeaters_and_grid_handling(self) -> None:
+        item_struct = IRStruct(
+            name="navItem",
+            fields=[
+                IRStructField("label", IRType.string()),
+                IRStructField("iconPath", IRType.image()),
+                IRStructField("active", IRType.bool()),
+            ],
+        )
+        badge_comp = IRComponent(
+            name="StatusBadge",
+            exported=False,
+            props=[
+                IRPropDecl("label", IRType.string(), IRLiteralExpr("", IRType.string())),
+                IRPropDecl("active", IRType.bool(), IRLiteralExpr(False, IRType.bool())),
+            ],
+            callbacks=[IRCallbackDecl("pressed")],
+            root=IRNode(
+                tag="div",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                styles={"background": "#1e293b", "border-radius": "6px"},
+                events={"click": [IREmitCallbackAction("pressed")]},
+                children=[
+                    IRNode(
+                        tag="span",
+                        role="text",
+                        strategy=ConversionStrategy.DIRECT,
+                        dynamic_text=IRVarRefExpr("prop", "label"),
+                    ),
+                    IRSlotNode(),
+                ],
+            ),
+        )
+        static_links = IRListLiteralExpr(
+            items=[
+                IRStructLiteralExpr(
+                    "navItem",
+                    {
+                        "label": IRLiteralExpr("Docs", IRType.string()),
+                        "iconPath": IRAssetExpr("docs.png"),
+                        "active": IRLiteralExpr(True, IRType.bool()),
+                    },
+                ),
+                IRStructLiteralExpr(
+                    "navItem",
+                    {
+                        "label": IRLiteralExpr("Code", IRType.string()),
+                        "iconPath": IRAssetExpr("code.png"),
+                        "active": IRLiteralExpr(False, IRType.bool()),
+                    },
+                ),
+            ],
+            element_type=IRType.struct_ref("navItem"),
+        )
+        ir_doc = IRDocument(
+            title="CompTest",
+            structs=[item_struct],
+            components=[badge_comp],
+            constants=[
+                IRConstDecl(
+                    "staticLinks",
+                    IRType.list_of(IRType.struct_ref("navItem")),
+                    static_links,
+                )
+            ],
+            state=[
+                IRStateDecl(
+                    "dynamicItems",
+                    IRType.list_of(IRType.struct_ref("navItem")),
+                    static_links,
+                ),
+                IRStateDecl("selected", IRType.string(), IRLiteralExpr("", IRType.string())),
+            ],
+            callbacks=[IRCallbackDecl("itemClicked", [IRType.struct_ref("navItem")])],
+            root=IRNode(
+                tag="body",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                children=[
+                    # Dynamic repeater inside list
+                    IRRepeatNode(
+                        iterable=IRVarRefExpr("state", "dynamicItems"),
+                        item_name="entry",
+                        index_name="i",
+                        template=IRComponentInstance(
+                            component_name="StatusBadge",
+                            prop_bindings={
+                                "label": IRVarRefExpr("loop_item", "entry", ("label",)),
+                                "active": IRVarRefExpr("loop_item", "entry", ("active",)),
+                            },
+                            event_handlers={
+                                "pressed": [
+                                    IRSetStateAction(
+                                        "selected",
+                                        IRVarRefExpr("loop_item", "entry", ("label",)),
+                                    ),
+                                    IREmitCallbackAction(
+                                        "itemClicked",
+                                        [IRVarRefExpr("loop_item", "entry")],
+                                    ),
+                                ]
+                            },
+                            children=[
+                                IRNode(
+                                    tag="span",
+                                    role="text",
+                                    strategy=ConversionStrategy.DIRECT,
+                                    dynamic_text=IRVarRefExpr("loop_index", "i"),
+                                )
+                            ],
+                        ),
+                    ),
+                    # Static const repeater inside CSS grid -> unrolled into row/col cells
+                    IRNode(
+                        tag="div",
+                        role="container",
+                        strategy=ConversionStrategy.COMPOSITE,
+                        styles={
+                            "display": "grid",
+                            "grid-template-columns": "1fr 1fr",
+                        },
+                        children=[
+                            IRRepeatNode(
+                                iterable=IRVarRefExpr("const", "staticLinks"),
+                                item_name="link",
+                                index_name="idx",
+                                template=IRNode(
+                                    tag="span",
+                                    role="text",
+                                    strategy=ConversionStrategy.DIRECT,
+                                    dynamic_text=IRVarRefExpr("loop_item", "link", ("label",)),
+                                ),
+                            )
+                        ],
+                    ),
+                    # Dynamic repeater inside CSS grid -> FlexboxLayout fallback + info diagnostic
+                    IRNode(
+                        tag="div",
+                        role="container",
+                        strategy=ConversionStrategy.COMPOSITE,
+                        styles={
+                            "display": "grid",
+                            "grid-template-columns": "1fr 1fr",
+                        },
+                        children=[
+                            IRRepeatNode(
+                                iterable=IRVarRefExpr("state", "dynamicItems"),
+                                item_name="d",
+                                template=IRNode(
+                                    tag="span",
+                                    role="text",
+                                    strategy=ConversionStrategy.DIRECT,
+                                    dynamic_text=IRVarRefExpr("loop_item", "d", ("label",)),
+                                ),
+                            )
+                        ],
+                    ),
+                    # Conditional wrapping a repeater
+                    IRConditionalNode(
+                        condition=IRBinaryExpr(
+                            ">",
+                            IRCallExpr("len", [IRVarRefExpr("state", "dynamicItems")]),
+                            IRLiteralExpr(0, IRType.int()),
+                        ),
+                        then_children=[
+                            IRRepeatNode(
+                                iterable=IRVarRefExpr("state", "dynamicItems"),
+                                item_name="sub",
+                                template=IRNode(
+                                    tag="span",
+                                    role="text",
+                                    strategy=ConversionStrategy.DIRECT,
+                                    dynamic_text=IRVarRefExpr("loop_item", "sub", ("label",)),
+                                ),
+                            )
+                        ],
+                    ),
+                ],
+            ),
+        )
+        res = compile_ir(ir_doc)
+        code = res.code
+        self.assertIn("export struct NavItem {", code)
+        self.assertIn("icon-path: image,", code)
+        self.assertIn("component StatusBadge inherits Rectangle {", code)
+        self.assertIn("@children", code)
+        self.assertIn("for entry[i] in root.dynamic-items : StatusBadge {", code)
+        self.assertIn('@image-url("docs.png")', code)
+        self.assertIn("GridLayout {", code)
+        self.assertIn('text: "Docs";', code)
+        self.assertIn('text: "Code";', code)
+        self.assertIn("FlexboxLayout {", code)
+        self.assertIn("if root.dynamic-items.length > 0 : VerticalLayout {", code)
+        self.assertTrue(
+            any("dynamic repeater inside CSS grid" in d.message for d in res.diagnostics)
+        )
+
+    def test_collision_safe_identifiers_and_nested_loop_scoping(self) -> None:
+        ir_doc = IRDocument(
+            title="Collisions",
+            state=[
+                IRStateDecl("title", IRType.string(), IRLiteralExpr("Hello", IRType.string())),
+                IRStateDecl("width", IRType.int(), IRLiteralExpr(42, IRType.int())),
+                IRStateDecl("userName", IRType.string(), IRLiteralExpr("Ada", IRType.string())),
+                IRStateDecl("user_name", IRType.string(), IRLiteralExpr("Grace", IRType.string())),
+                IRStateDecl(
+                    "matrix",
+                    IRType.list_of(IRType.list_of(IRType.string())),
+                    IRListLiteralExpr(
+                        [
+                            IRListLiteralExpr(
+                                [IRLiteralExpr("A", IRType.string())],
+                                IRType.string(),
+                            )
+                        ],
+                        IRType.list_of(IRType.string()),
+                    ),
+                ),
+            ],
+            root=IRNode(
+                tag="body",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                children=[
+                    IRNode(
+                        tag="span",
+                        role="text",
+                        strategy=ConversionStrategy.DIRECT,
+                        dynamic_text=IRTemplateExpr(
+                            [
+                                IRVarRefExpr("state", "title"),
+                                " ",
+                                IRVarRefExpr("state", "width"),
+                                " ",
+                                IRVarRefExpr("state", "userName"),
+                                " ",
+                                IRVarRefExpr("state", "user_name"),
+                            ]
+                        ),
+                    ),
+                    IRRepeatNode(
+                        iterable=IRVarRefExpr("state", "matrix"),
+                        item_name="item",
+                        template=IRRepeatNode(
+                            iterable=IRVarRefExpr("loop_item", "item"),
+                            item_name="item",
+                            template=IRNode(
+                                tag="span",
+                                role="text",
+                                strategy=ConversionStrategy.DIRECT,
+                                dynamic_text=IRVarRefExpr("loop_item", "item"),
+                            ),
+                        ),
+                    ),
+                ],
+            ),
+        )
+        res = compile_ir(ir_doc)
+        code = res.code
+        self.assertIn('in-out property <string> state-title: "Hello";', code)
+        self.assertIn("in-out property <int> state-width: 42;", code)
+        self.assertIn('in-out property <string> user-name: "Ada";', code)
+        self.assertIn('in-out property <string> user-name-2: "Grace";', code)
+        self.assertIn("for item in root.matrix : VerticalLayout {", code)
+        self.assertIn("for item-2 in item : Text {", code)
+        self.assertIn("text: item-2;", code)
+
+    def test_optimizer_preserves_reactive_and_referenced_properties(self) -> None:
+        from web_to_slint.converter import SlintHandler
+
+        rect = SlintNode(
+            element="Rectangle",
+            node_id="box-1",
+            properties=[
+                SlintProperty("background", "transparent", "raw"),
+                SlintProperty("opacity", "1", "raw"),
+                SlintProperty("border-radius", "root.active ? 8px : 0px", "raw"),
+                SlintProperty("clip", "false", "raw"),
+            ],
+        )
+        trigger = SlintNode(
+            element="TouchArea",
+            handlers=[
+                SlintHandler(name="clicked", body="box-1.background = #ff0000;")
+            ],
+        )
+        _eliminate_redundant_properties_in_tree([rect, trigger], parent_element="Window")
+        kept = {p.name: p.value for p in rect.properties}
+        # Referenced/mutated by handler -> preserved!
+        self.assertEqual(kept.get("background"), "transparent")
+        # Reactive binding -> preserved!
+        self.assertEqual(kept.get("border-radius"), "root.active ? 8px : 0px")
+        # Static unreferenced defaults -> eliminated!
+        self.assertNotIn("opacity", kept)
+        self.assertNotIn("clip", kept)
+
+    def test_unsupported_constructs_emit_structured_diagnostics(self) -> None:
+        ir_doc = IRDocument(
+            title="DiagnosticsTest",
+            root=IRNode(
+                tag="body",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                children=[
+                    IRNode(
+                        tag="span",
+                        role="text",
+                        strategy=ConversionStrategy.DIRECT,
+                        dynamic_text=IRUnsupportedExpr("fetch('/api')", "network fetch not supported", IRType.string()),
+                        dynamic_styles={
+                            "filter": IRLiteralExpr("blur(4px)", IRType.string())
+                        },
+                        events={
+                            "wheel": [IRUnsupportedAction("onWheel", "custom wheel handler unsupported")],
+                            "click": [IRUnsupportedAction("asyncFn()", "async action unsupported")],
+                        },
+                    ),
+                    IRNode(
+                        tag="span",
+                        role="text",
+                        strategy=ConversionStrategy.DIRECT,
+                        dynamic_text=IRCallExpr("unknownHelper", [IRLiteralExpr(1, IRType.int())]),
+                    ),
+                    IRComponentInstance(component_name="MissingWidget"),
+                ],
+            ),
+        )
+        res = compile_ir(ir_doc)
+        msgs = [d.message for d in res.diagnostics if d.level == "warning"]
+        self.assertTrue(any("network fetch not supported" in m for m in msgs))
+        self.assertTrue(any("unsupported dynamic style 'filter'" in m for m in msgs))
+        self.assertTrue(any("unsupported event 'wheel'" in m for m in msgs))
+        self.assertTrue(any("async action unsupported" in m for m in msgs))
+        self.assertTrue(any("unsupported expression call 'unknownHelper'" in m for m in msgs))
+        self.assertTrue(any("unknown component 'MissingWidget'" in m for m in msgs))
+        self.assertIn("// Unsupported action: async action unsupported", res.code)
+        self.assertIn("// Unknown component: MissingWidget", res.code)
 
 
 if __name__ == "__main__":

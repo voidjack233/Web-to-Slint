@@ -5,7 +5,43 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 from .css import media_condition_to_slint, parse_px
-from .ir import ConversionStrategy, Diagnostic, IRDocument, IRNode
+from .ir import (
+    ConversionStrategy,
+    Diagnostic,
+    IRAction,
+    IRAssetExpr,
+    IRBinaryExpr,
+    IRCallExpr,
+    IRCallbackDecl,
+    IRChild,
+    IRComponent,
+    IRComponentInstance,
+    IRConditionalNode,
+    IRConstDecl,
+    IRDerivedDecl,
+    IRDocument,
+    IREmitCallbackAction,
+    IRExpr,
+    IRIfAction,
+    IRIndexExpr,
+    IRListLiteralExpr,
+    IRLiteralExpr,
+    IRNode,
+    IRPropDecl,
+    IRRepeatNode,
+    IRSetStateAction,
+    IRSlotNode,
+    IRStateDecl,
+    IRStruct,
+    IRStructLiteralExpr,
+    IRTemplateExpr,
+    IRTernaryExpr,
+    IRType,
+    IRUnaryExpr,
+    IRUnsupportedAction,
+    IRUnsupportedExpr,
+    IRVarRefExpr,
+)
 from .registry import Registry, parse_attr_mapping
 
 PropertyKind = Literal["raw", "string", "image", "string_list"]
@@ -381,10 +417,60 @@ def _is_redundant_fill_parent(
     return False
 
 
+_DYNAMIC_PROP_MARKERS = ("root.", "self.", "parent.", "?", "\\{", "Math.", "min(", "max(", "abs(")
+
+
+def _is_dynamic_prop_value(prop: SlintProperty) -> bool:
+    if prop.kind != "raw" or not isinstance(prop.value, str):
+        return False
+    val = prop.value
+    return any(marker in val for marker in _DYNAMIC_PROP_MARKERS)
+
+
+_NODE_PROP_REF_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9_-]*)\.([a-zA-Z][a-zA-Z0-9_-]*)\b")
+
+
+def _collect_referenced_node_props(
+    nodes: list[SlintNode | SlintComment | SlintSlot],
+    extra_handlers: list[SlintHandler] | None = None,
+) -> dict[str, set[str]]:
+    refs: dict[str, set[str]] = {}
+
+    def _scan(text: str) -> None:
+        for node_id, prop_name in _NODE_PROP_REF_RE.findall(text):
+            if node_id in ("root", "self", "parent", "Palette", "ColorScheme", "Math", "ScrollBarPolicy", "InputType", "PointerEventButton", "PointerEventKind"):
+                continue
+            norm_id = node_id.replace("_", "-")
+            norm_prop = prop_name.replace("_", "-")
+            refs.setdefault(norm_id, set()).add(norm_prop)
+
+    def _walk(items: list[SlintNode | SlintComment | SlintSlot]) -> None:
+        for item in items:
+            if not isinstance(item, SlintNode):
+                continue
+            if item.condition:
+                _scan(item.condition)
+            if item.for_loop:
+                _scan(item.for_loop[2])
+            for prop in item.properties:
+                if prop.kind == "raw" and isinstance(prop.value, str):
+                    _scan(prop.value)
+            for handler in item.handlers:
+                _scan(handler.body)
+            if item.children:
+                _walk(item.children)
+
+    for handler in extra_handlers or ():
+        _scan(handler.body)
+    _walk(nodes)
+    return refs
+
+
 def _eliminate_redundant_props_for_element(
     element: str,
     properties: list[SlintProperty],
     parent_element: str | None,
+    protected_props: set[str] | None = None,
 ) -> list[SlintProperty]:
     defaults = _CUSTOM_COMPONENT_DEFAULTS.get(element) or _NATIVE_ELEMENT_DEFAULTS.get(
         element
@@ -400,6 +486,10 @@ def _eliminate_redundant_props_for_element(
     redundant_names: set[str] = set()
 
     for idx, prop in enumerate(properties):
+        if protected_props and prop.name.replace("_", "-") in protected_props:
+            continue
+        if _is_dynamic_prop_value(prop):
+            continue
         if has_drop_shadow and prop.name in _DROP_SHADOW_SHAPE_PROPS:
             continue
         if element == "Rectangle" and prop.name == "border-radius" and has_corner_radius:
@@ -460,18 +550,34 @@ def _eliminate_redundant_props_for_element(
 
 
 def _eliminate_redundant_properties_in_tree(
-    nodes: list[SlintNode | SlintComment],
+    nodes: list[SlintNode | SlintComment | SlintSlot],
     parent_element: str | None,
-) -> list[SlintNode | SlintComment]:
+    protected_by_id: dict[str, set[str]] | None = None,
+) -> list[SlintNode | SlintComment | SlintSlot]:
+    protected_map = (
+        protected_by_id
+        if protected_by_id is not None
+        else _collect_referenced_node_props(nodes)
+    )
     for item in nodes:
         if not isinstance(item, SlintNode):
             continue
+        item_protected = (
+            protected_map.get(item.node_id.replace("_", "-"))
+            if item.node_id
+            else None
+        )
         item.properties = _eliminate_redundant_props_for_element(
-            item.element, item.properties, parent_element=parent_element
+            item.element,
+            item.properties,
+            parent_element=parent_element,
+            protected_props=item_protected,
         )
         if item.children:
             _eliminate_redundant_properties_in_tree(
-                item.children, parent_element=item.element
+                item.children,
+                parent_element=item.element,
+                protected_by_id=protected_map,
             )
     return nodes
 
@@ -944,14 +1050,53 @@ class SlintComment:
 
 
 @dataclass
+class SlintSlot:
+    """Marker AST node emitted as @children inside a component definition."""
+
+
+@dataclass
+class SlintStructField:
+    name: str
+    slint_type: str
+
+
+@dataclass
+class SlintStruct:
+    name: str
+    fields: list[SlintStructField] = field(default_factory=list)
+    exported: bool = False
+
+
+@dataclass
+class SlintPropertyDecl:
+    visibility: Literal["in", "out", "in-out", "private"]
+    slint_type: str
+    name: str
+    default_value: str | None = None
+
+
+@dataclass
 class SlintNode:
     element: str
     properties: list[SlintProperty] = field(default_factory=list)
     handlers: list[SlintHandler] = field(default_factory=list)
-    children: list[SlintNode | SlintComment] = field(default_factory=list)
+    children: list[SlintNode | SlintComment | SlintSlot] = field(default_factory=list)
     inline: bool = False
     condition: str | None = None
     node_id: str | None = None
+    for_loop: tuple[str, str | None, str] | None = None
+
+
+@dataclass
+class SlintComponent:
+    name: str
+    inherits: str | None = None
+    exported: bool = False
+    property_decls: list[SlintPropertyDecl] = field(default_factory=list)
+    callbacks: list[str] = field(default_factory=list)
+    properties: list[SlintProperty] = field(default_factory=list)
+    handlers: list[SlintHandler] = field(default_factory=list)
+    children: list[SlintNode | SlintComment | SlintSlot] = field(default_factory=list)
 
 
 @dataclass
@@ -963,8 +1108,394 @@ class SlintDocument:
     callbacks: list[str] = field(default_factory=list)
     properties: list[SlintProperty] = field(default_factory=list)
     handlers: list[SlintHandler] = field(default_factory=list)
-    children: list[SlintNode | SlintComment] = field(default_factory=list)
+    children: list[SlintNode | SlintComment | SlintSlot] = field(default_factory=list)
     diagnostics: list[Diagnostic] = field(default_factory=list)
+    structs: list[SlintStruct] = field(default_factory=list)
+    components: list[SlintComponent] = field(default_factory=list)
+    property_decls: list[SlintPropertyDecl] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Collision-safe Slint identifier mapping & lexical scopes
+# ---------------------------------------------------------------------------
+
+_SLINT_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "in",
+        "out",
+        "in-out",
+        "private",
+        "property",
+        "callback",
+        "function",
+        "component",
+        "export",
+        "import",
+        "from",
+        "inherits",
+        "struct",
+        "enum",
+        "global",
+        "if",
+        "else",
+        "for",
+        "return",
+        "let",
+        "true",
+        "false",
+        "root",
+        "self",
+        "parent",
+        "animate",
+        "states",
+        "transitions",
+        "pure",
+        "public",
+        "protected",
+        "changed",
+        "init",
+        "menu",
+        "as",
+        "children",
+        "debug",
+        "easing",
+        "length",
+        "int",
+        "float",
+        "string",
+        "bool",
+        "color",
+        "brush",
+        "image",
+        "angle",
+        "duration",
+        "percent",
+        "physical-length",
+        "relative-font-size",
+    }
+)
+
+_WINDOW_BUILTIN_PROPS: frozenset[str] = frozenset(
+    {
+        "title",
+        "width",
+        "height",
+        "x",
+        "y",
+        "z",
+        "min-width",
+        "min-height",
+        "max-width",
+        "max-height",
+        "preferred-width",
+        "preferred-height",
+        "background",
+        "opacity",
+        "visible",
+        "icon",
+        "no-frame",
+        "always-on-top",
+        "full-screen",
+        "minimized",
+        "maximized",
+        "default-font-family",
+        "default-font-size",
+        "default-font-weight",
+        "resize-border-width",
+        "open-link",
+        "cache-rendering-hint",
+    }
+)
+
+_COMPONENT_BUILTIN_PROPS: frozenset[str] = frozenset(
+    {
+        "width",
+        "height",
+        "x",
+        "y",
+        "z",
+        "min-width",
+        "min-height",
+        "max-width",
+        "max-height",
+        "preferred-width",
+        "preferred-height",
+        "opacity",
+        "visible",
+        "background",
+        "border-width",
+        "border-color",
+        "border-radius",
+        "clip",
+        "horizontal-stretch",
+        "vertical-stretch",
+        "row",
+        "col",
+        "rowspan",
+        "colspan",
+        "cross-axis-self-alignment",
+        "layout-order",
+        "cache-rendering-hint",
+        "drop-shadow-offset-x",
+        "drop-shadow-offset-y",
+        "drop-shadow-blur",
+        "drop-shadow-color",
+    }
+)
+
+_SLINT_BUILTIN_TYPES: frozenset[str] = frozenset(
+    {
+        "app",
+        "window",
+        "rectangle",
+        "text",
+        "image",
+        "toucharea",
+        "focusscope",
+        "flickable",
+        "path",
+        "verticallayout",
+        "horizontallayout",
+        "gridlayout",
+        "flexboxlayout",
+        "row",
+        "button",
+        "lineedit",
+        "textedit",
+        "combobox",
+        "checkbox",
+        "slider",
+        "spinbox",
+        "progressindicator",
+        "groupbox",
+        "scrollview",
+        "popupwindow",
+        "timer",
+        "palette",
+        "colorscheme",
+        "scrollbarpolicy",
+        "inputtype",
+        "math",
+        "webbutton",
+        "webtextinput",
+        "webselect",
+        "webprogress",
+        "webscrollview",
+    }
+)
+
+
+def _norm_ident_key(name: str) -> str:
+    return name.replace("_", "-").lower()
+
+
+def _to_kebab_ident(raw: str, fallback: str = "item") -> str:
+    s = raw.strip()
+    if not s:
+        return fallback
+    # Split camelCase / PascalCase / acronyms and separators into lowercase kebab-case.
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", s)
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1-\2", s)
+    s = re.sub(r"[^a-zA-Z0-9]+", "-", s).strip("-").lower()
+    if not s:
+        return fallback
+    if not s[0].isalpha():
+        s = f"{fallback}-{s}"
+    return s
+
+
+def _to_pascal_ident(raw: str, fallback: str = "Item") -> str:
+    parts = [p for p in re.split(r"[^a-zA-Z0-9]+", raw.strip()) if p]
+    if not parts:
+        return fallback
+    out = "".join(p[:1].upper() + p[1:] for p in parts)
+    if not out[0].isalpha():
+        out = f"{fallback}{out}"
+    return out
+
+
+class _ComponentScope:
+    """Tracks collision-safe Slint identifiers and types for one component."""
+
+    def __init__(self, *, is_window: bool, component_name: str) -> None:
+        self.component_name = component_name
+        self.is_window = is_window
+        builtins = _WINDOW_BUILTIN_PROPS if is_window else _COMPONENT_BUILTIN_PROPS
+        self._reserved: set[str] = {
+            _norm_ident_key(k) for k in (_SLINT_KEYWORDS | builtins)
+        }
+        self._used: set[str] = set(self._reserved)
+        self.member_names: dict[tuple[str, str], str] = {}
+        self.member_types: dict[tuple[str, str], IRType] = {}
+        self.const_values: dict[str, IRExpr] = {}
+        self._loop_stack: list[tuple[str, str, IRType, str | None, str | None]] = []
+        self._const_loop_bindings: list[tuple[str, IRExpr, IRType, str | None, int | None]] = []
+        self.event_params: dict[str, tuple[str, IRType]] = {}
+
+    def _alloc(self, raw_name: str, collision_prefix: str) -> str:
+        base = _to_kebab_ident(raw_name, fallback=collision_prefix)
+        if _norm_ident_key(base) in self._reserved:
+            base = f"{collision_prefix}-{base}"
+        candidate = base
+        suffix = 2
+        while _norm_ident_key(candidate) in self._used:
+            candidate = f"{base}-{suffix}"
+            suffix += 1
+        self._used.add(_norm_ident_key(candidate))
+        return candidate
+
+    def register(
+        self,
+        scope: str,
+        raw_name: str,
+        value_type: IRType,
+        collision_prefix: str,
+        *,
+        const_value: IRExpr | None = None,
+    ) -> str:
+        key = (scope, raw_name)
+        if key in self.member_names:
+            return self.member_names[key]
+        mapped = self._alloc(raw_name, collision_prefix)
+        self.member_names[key] = mapped
+        self.member_types[key] = value_type
+        if scope == "const" and const_value is not None:
+            self.const_values[raw_name] = const_value
+        return mapped
+
+    def resolve_member(self, scope: str, raw_name: str) -> tuple[str, IRType] | None:
+        key = (scope, raw_name)
+        if key in self.member_names:
+            return self.member_names[key], self.member_types[key]
+        return None
+
+    def push_loop(
+        self, item_raw: str, item_type: IRType, index_raw: str | None
+    ) -> tuple[str, str | None]:
+        mapped_item = self._alloc(item_raw, "item")
+        mapped_index = self._alloc(index_raw, "idx") if index_raw else None
+        self._loop_stack.append(
+            (item_raw, mapped_item, item_type, index_raw, mapped_index)
+        )
+        return mapped_item, mapped_index
+
+    def pop_loop(self) -> None:
+        if self._loop_stack:
+            _, mapped_item, _, _, mapped_index = self._loop_stack.pop()
+            self._used.discard(_norm_ident_key(mapped_item))
+            if mapped_index:
+                self._used.discard(_norm_ident_key(mapped_index))
+
+    def push_const_loop(
+        self,
+        item_raw: str,
+        item_expr: IRExpr,
+        item_type: IRType,
+        index_raw: str | None,
+        index_val: int | None,
+    ) -> None:
+        self._const_loop_bindings.append(
+            (item_raw, item_expr, item_type, index_raw, index_val)
+        )
+
+    def pop_const_loop(self) -> None:
+        if self._const_loop_bindings:
+            self._const_loop_bindings.pop()
+
+    def resolve_const_loop_item(self, raw_name: str) -> tuple[IRExpr, IRType] | None:
+        for item_raw, item_expr, item_type, _, _ in reversed(self._const_loop_bindings):
+            if item_raw == raw_name:
+                return item_expr, item_type
+        return None
+
+    def resolve_const_loop_index(self, raw_name: str) -> int | None:
+        for _, _, _, idx_raw, idx_val in reversed(self._const_loop_bindings):
+            if idx_raw == raw_name and idx_val is not None:
+                return idx_val
+        return None
+
+    def resolve_loop_item(self, raw_name: str) -> tuple[str, IRType] | None:
+        for item_raw, mapped_item, item_type, _, _ in reversed(self._loop_stack):
+            if item_raw == raw_name:
+                return mapped_item, item_type
+        return None
+
+    def resolve_loop_index(self, raw_name: str) -> str | None:
+        for _, _, _, idx_raw, mapped_idx in reversed(self._loop_stack):
+            if idx_raw == raw_name and mapped_idx is not None:
+                return mapped_idx
+        return None
+
+
+class _DocSymbols:
+    """Document-level registry for struct names, field names, and component names."""
+
+    def __init__(self) -> None:
+        self._used_types: set[str] = set(_SLINT_BUILTIN_TYPES)
+        self.struct_names: dict[str, str] = {}
+        self.struct_defs: dict[str, IRStruct] = {}
+        self.struct_fields: dict[str, dict[str, str]] = {}
+        self.struct_field_types: dict[str, dict[str, IRType]] = {}
+        self.component_names: dict[str, str] = {}
+        self.component_defs: dict[str, IRComponent] = {}
+        self.component_scopes: dict[str, _ComponentScope] = {}
+
+    def _alloc_type(self, raw_name: str, fallback: str) -> str:
+        base = _to_pascal_ident(raw_name, fallback=fallback)
+        candidate = base
+        suffix = 2
+        while candidate.lower() in self._used_types:
+            candidate = f"{base}{suffix}"
+            suffix += 1
+        self._used_types.add(candidate.lower())
+        return candidate
+
+    def register_struct(self, ir_struct: IRStruct) -> str:
+        if ir_struct.name in self.struct_names:
+            return self.struct_names[ir_struct.name]
+        slint_name = self._alloc_type(ir_struct.name, "WebStruct")
+        self.struct_names[ir_struct.name] = slint_name
+        self.struct_defs[ir_struct.name] = ir_struct
+        used_fields: set[str] = {_norm_ident_key(k) for k in _SLINT_KEYWORDS}
+        field_map: dict[str, str] = {}
+        field_types: dict[str, IRType] = {}
+        for f in ir_struct.fields:
+            base = _to_kebab_ident(f.name, fallback="field")
+            if _norm_ident_key(base) in used_fields and base in {
+                k for k in _SLINT_KEYWORDS
+            }:
+                base = f"field-{base}"
+            cand = base
+            idx = 2
+            while _norm_ident_key(cand) in used_fields:
+                cand = f"{base}-{idx}"
+                idx += 1
+            used_fields.add(_norm_ident_key(cand))
+            field_map[f.name] = cand
+            field_types[f.name] = f.field_type
+        self.struct_fields[ir_struct.name] = field_map
+        self.struct_field_types[ir_struct.name] = field_types
+        return slint_name
+
+    def register_component(self, ir_comp: IRComponent) -> str:
+        if ir_comp.name in self.component_names:
+            return self.component_names[ir_comp.name]
+        slint_name = self._alloc_type(ir_comp.name, "WebComponent")
+        self.component_names[ir_comp.name] = slint_name
+        self.component_defs[ir_comp.name] = ir_comp
+        scope = _ComponentScope(is_window=False, component_name=slint_name)
+        for p in ir_comp.props:
+            scope.register("prop", p.name, p.value_type, "prop")
+        for s in ir_comp.state:
+            scope.register("state", s.name, s.value_type, "state")
+        for d in ir_comp.derived:
+            scope.register("derived", d.name, d.value_type, "derived")
+        for c in ir_comp.constants:
+            scope.register("const", c.name, c.value_type, "const", const_value=c.value)
+        for cb in ir_comp.callbacks:
+            scope.register("callback", cb.name, IRType.void(), "cb")
+        self.component_scopes[ir_comp.name] = scope
+        return slint_name
 
 
 DEFAULT_MIN_WINDOW_WIDTH = "320px"
@@ -1068,6 +1599,9 @@ class _ConvertContext:
     in_grid_cell: bool = False
     parent_definite_width: bool = True
     parent_definite_height: bool = False
+    symbols: _DocSymbols | None = None
+    scope: _ComponentScope | None = None
+    mutated_properties: set[str] = field(default_factory=set)
 
     def next_id(self, prefix: str) -> str:
         self.id_counter += 1
@@ -1097,6 +1631,8 @@ def _escape_literal(text: str) -> str:
 def _collect_options(node: IRNode) -> list[str]:
     options: list[str] = []
     for child in node.children:
+        if not isinstance(child, IRNode):
+            continue
         if child.tag == "option":
             options.append(child.text)
         else:
@@ -1813,11 +2349,15 @@ def _extract_primary_font(raw_family: str) -> str:
     return first
 
 
-def _subtree_references_root_size(nodes: list[SlintNode | SlintComment]) -> bool:
+def _subtree_references_root_size(
+    nodes: list[SlintNode | SlintComment | SlintSlot],
+) -> bool:
     for item in nodes:
         if not isinstance(item, SlintNode):
             continue
         if item.condition and ("root.width" in item.condition or "root.height" in item.condition):
+            return True
+        if item.for_loop and ("root.width" in item.for_loop[2] or "root.height" in item.for_loop[2]):
             return True
         for prop in item.properties:
             if isinstance(prop.value, str) and (
@@ -1879,7 +2419,9 @@ def _apply_wrap_to_flex_column_text(node: IRNode, slint_node: SlintNode) -> None
     if _get_prop_value(slint_node, "min-width") is None:
         _set_or_replace_prop(slint_node, SlintProperty("min-width", "0px", "raw"))
     text_children_ir = [
-        c for c in node.children if c.role == "text" or c.role == "text_node"
+        c
+        for c in node.children
+        if isinstance(c, IRNode) and (c.role == "text" or c.role == "text_node")
     ]
     text_children_slint = [
         c
@@ -1896,6 +2438,19 @@ def _apply_wrap_to_flex_column_text(node: IRNode, slint_node: SlintNode) -> None
 
 def _has_wrapping_flex_descendant(node: IRNode) -> bool:
     for child in node.children:
+        if isinstance(child, IRConditionalNode):
+            for sub in (*child.then_children, *child.else_children):
+                if isinstance(sub, IRNode) and _has_wrapping_flex_descendant(sub):
+                    return True
+            continue
+        if isinstance(child, IRRepeatNode):
+            if isinstance(child.template, IRNode) and _has_wrapping_flex_descendant(
+                child.template
+            ):
+                return True
+            continue
+        if not isinstance(child, IRNode):
+            continue
         if child.styles.get("flex-wrap", "").strip().lower() in ("wrap", "wrap-reverse"):
             return True
         if any(
@@ -1928,6 +2483,429 @@ class SlintConverter:
         self.registry = registry or Registry()
         self.window_constraints = window_constraints
 
+    def _ir_type_to_slint(self, ir_type: IRType, ctx: _ConvertContext) -> str:
+        if ir_type.kind in ("int", "float", "string", "bool", "color", "length", "image"):
+            return ir_type.kind
+        if ir_type.kind == "list":
+            elem = (
+                self._ir_type_to_slint(ir_type.element_type, ctx)
+                if ir_type.element_type is not None
+                else "string"
+            )
+            return f"[{elem}]"
+        if ir_type.kind == "struct":
+            if ctx.symbols and ir_type.struct_name in ctx.symbols.struct_names:
+                return ctx.symbols.struct_names[ir_type.struct_name]
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"unknown struct type '{ir_type.struct_name}'; falling back to string",
+                )
+            )
+            return "string"
+        if ir_type.kind == "unknown":
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message="unknown IR type encountered; falling back to string",
+                )
+            )
+        return "string"
+
+    def _default_literal_for_type(self, ir_type: IRType) -> str:
+        if ir_type.kind == "int":
+            return "0"
+        if ir_type.kind == "float":
+            return "0.0"
+        if ir_type.kind == "bool":
+            return "false"
+        if ir_type.kind == "color":
+            return "#000000"
+        if ir_type.kind == "length":
+            return "0px"
+        if ir_type.kind == "list":
+            return "[]"
+        if ir_type.kind == "struct":
+            return "{}"
+        return '""'
+
+    def _resolve_field_path(
+        self,
+        base_expr: str,
+        base_type: IRType,
+        field_path: tuple[str, ...],
+        ctx: _ConvertContext,
+    ) -> tuple[str, IRType]:
+        cur_expr = base_expr
+        cur_type = base_type
+        for field_name in field_path:
+            if cur_type.kind == "struct" and ctx.symbols and cur_type.struct_name:
+                fmap = ctx.symbols.struct_fields.get(cur_type.struct_name, {})
+                ftypes = ctx.symbols.struct_field_types.get(cur_type.struct_name, {})
+                if field_name in fmap:
+                    cur_expr = f"{cur_expr}.{fmap[field_name]}"
+                    cur_type = ftypes.get(field_name, IRType.unknown())
+                    continue
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=f"unknown field '{field_name}' on struct '{cur_type.struct_name}'",
+                    )
+                )
+            cur_expr = f"{cur_expr}.{_to_kebab_ident(field_name, 'field')}"
+            cur_type = IRType.unknown()
+        return cur_expr, cur_type
+
+    def _coerce_to_slint_string(
+        self, expr_str: str, expr_type: IRType
+    ) -> str:
+        if expr_type.kind == "string":
+            return expr_str
+        return f'"\\{{{expr_str}}}"'
+
+    def _lower_expr_as_string(self, expr: IRExpr, ctx: _ConvertContext) -> str:
+        if isinstance(expr, IRLiteralExpr) and expr.value_type.kind == "string":
+            return f'"{_escape_literal(str(expr.value or ""))}"'
+        val, vtype = self._lower_expr(expr, ctx)
+        return self._coerce_to_slint_string(val, vtype)
+
+    def _lower_template_part(self, expr: IRExpr, ctx: _ConvertContext) -> str:
+        val, vtype = self._lower_expr(expr, ctx)
+        if vtype.kind == "string" and val.startswith('"') and val.endswith('"') and "\\{" not in val:
+            return val[1:-1]
+        return f"\\{{{val}}}"
+
+    def _lower_expr(
+        self, expr: IRExpr, ctx: _ConvertContext, *, top_level: bool = True
+    ) -> tuple[str, IRType]:
+        if isinstance(expr, IRLiteralExpr):
+            vt = expr.value_type
+            if expr.value is None:
+                if vt.kind not in ("void", "unknown"):
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="warning",
+                            message=f"null literal used for typed value '{vt.kind}'; using default fallback",
+                        )
+                    )
+                return self._default_literal_for_type(vt), vt
+            if vt.kind == "bool":
+                return ("true" if expr.value else "false"), vt
+            if vt.kind == "int":
+                return str(int(expr.value)), vt
+            if vt.kind == "float":
+                num = float(expr.value)
+                return f"{num:g}", vt
+            if vt.kind == "string":
+                return f'"{_escape_literal(str(expr.value))}"', vt
+            if vt.kind in ("color", "length"):
+                return str(expr.value), vt
+            return f'"{_escape_literal(str(expr.value))}"', IRType.string()
+
+        if isinstance(expr, IRAssetExpr):
+            return f'@image-url("{_escape_literal(expr.path)}")', IRType.image()
+
+        if isinstance(expr, IRStructLiteralExpr):
+            s_type = IRType.struct_ref(expr.struct_name)
+            fmap = (
+                ctx.symbols.struct_fields.get(expr.struct_name, {})
+                if ctx.symbols
+                else {}
+            )
+            parts: list[str] = []
+            for k, v in expr.fields.items():
+                mapped_k = fmap.get(k, _to_kebab_ident(k, "field"))
+                v_str, _ = self._lower_expr(v, ctx)
+                parts.append(f"{mapped_k}: {v_str}")
+            return "{ " + ", ".join(parts) + " }", s_type
+
+        if isinstance(expr, IRListLiteralExpr):
+            items_out: list[str] = []
+            elem_type = expr.element_type
+            for item in expr.items:
+                item_str, item_t = self._lower_expr(item, ctx)
+                items_out.append(item_str)
+                if elem_type is None:
+                    elem_type = item_t
+            return "[" + ", ".join(items_out) + "]", IRType.list_of(
+                elem_type or IRType.unknown()
+            )
+
+        if isinstance(expr, IRVarRefExpr):
+            scope = ctx.scope
+            if scope is not None:
+                if expr.scope == "event":
+                    ev = scope.event_params.get(expr.name)
+                    if ev is not None:
+                        return self._resolve_field_path(
+                            ev[0], ev[1], expr.field_path, ctx
+                        )
+                elif expr.scope == "loop_item":
+                    const_item = scope.resolve_const_loop_item(expr.name)
+                    if const_item is not None:
+                        c_expr, c_type = const_item
+                        if expr.field_path and isinstance(c_expr, IRStructLiteralExpr):
+                            cur_e: IRExpr = c_expr
+                            cur_t = c_type
+                            matched_all = True
+                            for f_name in expr.field_path:
+                                if (
+                                    isinstance(cur_e, IRStructLiteralExpr)
+                                    and f_name in cur_e.fields
+                                ):
+                                    cur_e = cur_e.fields[f_name]
+                                    if ctx.symbols and cur_t.struct_name:
+                                        cur_t = ctx.symbols.struct_field_types.get(
+                                            cur_t.struct_name, {}
+                                        ).get(f_name, IRType.unknown())
+                                else:
+                                    matched_all = False
+                                    break
+                            if matched_all:
+                                return self._lower_expr(cur_e, ctx)
+                        base_s, base_t = self._lower_expr(c_expr, ctx)
+                        return self._resolve_field_path(
+                            base_s, base_t, expr.field_path, ctx
+                        )
+                    loop_item = scope.resolve_loop_item(expr.name)
+                    if loop_item is not None:
+                        return self._resolve_field_path(
+                            loop_item[0], loop_item[1], expr.field_path, ctx
+                        )
+                elif expr.scope == "loop_index":
+                    const_idx = scope.resolve_const_loop_index(expr.name)
+                    if const_idx is not None:
+                        return str(const_idx), IRType.int()
+                    loop_idx = scope.resolve_loop_index(expr.name)
+                    if loop_idx is not None:
+                        return loop_idx, IRType.int()
+                else:
+                    resolved = scope.resolve_member(expr.scope, expr.name)
+                    if resolved is not None:
+                        return self._resolve_field_path(
+                            f"root.{resolved[0]}", resolved[1], expr.field_path, ctx
+                        )
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"unresolved {expr.scope} reference '{expr.name}'",
+                )
+            )
+            return '""', IRType.unknown()
+
+        if isinstance(expr, IRIndexExpr):
+            target_s, target_t = self._lower_expr(expr.target, ctx, top_level=False)
+            idx_s, _ = self._lower_expr(expr.index, ctx)
+            elem_t = (
+                target_t.element_type
+                if target_t.kind == "list" and target_t.element_type is not None
+                else IRType.unknown()
+            )
+            return f"{target_s}[{idx_s}]", elem_t
+
+        if isinstance(expr, IRUnaryExpr):
+            op_s, op_t = self._lower_expr(expr.operand, ctx, top_level=False)
+            res_t = IRType.bool() if expr.op == "!" else op_t
+            return f"{expr.op}{op_s}", res_t
+
+        if isinstance(expr, IRBinaryExpr):
+            left_s, left_t = self._lower_expr(expr.left, ctx, top_level=False)
+            right_s, right_t = self._lower_expr(expr.right, ctx, top_level=False)
+            op = expr.op
+            if op == "%":
+                res_t = (
+                    IRType.float()
+                    if (left_t.kind == "float" or right_t.kind == "float")
+                    else IRType.int()
+                )
+                return f"Math.mod({left_s}, {right_s})", res_t
+            if op == "+" and (left_t.kind == "string" or right_t.kind == "string"):
+                if left_t.kind == "string" and right_t.kind == "string":
+                    out_s = f"{left_s} + {right_s}"
+                else:
+                    l_part = self._lower_template_part(expr.left, ctx)
+                    r_part = self._lower_template_part(expr.right, ctx)
+                    out_s = f'"{l_part}{r_part}"'
+                return (out_s if top_level else f"({out_s})"), IRType.string()
+            if op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
+                res_t = IRType.bool()
+            elif op == "/" and (left_t.kind == "int" and right_t.kind == "int"):
+                res_t = IRType.float()
+            elif left_t.kind == "float" or right_t.kind == "float":
+                res_t = IRType.float()
+            elif left_t.kind == "length" or right_t.kind == "length":
+                res_t = IRType.length()
+            else:
+                res_t = left_t if left_t.kind != "unknown" else right_t
+            out_s = f"{left_s} {op} {right_s}"
+            return (out_s if top_level else f"({out_s})"), res_t
+
+        if isinstance(expr, IRTernaryExpr):
+            cond_s, _ = self._lower_expr(expr.condition, ctx, top_level=False)
+            t_s, t_t = self._lower_expr(expr.when_true, ctx, top_level=False)
+            f_s, f_t = self._lower_expr(expr.when_false, ctx, top_level=False)
+            res_t = t_t if t_t.kind != "unknown" else f_t
+            out_s = f"{cond_s} ? {t_s} : {f_s}"
+            return (out_s if top_level else f"({out_s})"), res_t
+
+        if isinstance(expr, IRTemplateExpr):
+            chunks: list[str] = []
+            for part in expr.parts:
+                if isinstance(part, str):
+                    chunks.append(_escape_literal(part))
+                else:
+                    chunks.append(self._lower_template_part(part, ctx))
+            return '"' + "".join(chunks) + '"', IRType.string()
+
+        if isinstance(expr, IRCallExpr):
+            callee = expr.callee.strip().lower()
+            if callee == "len" and len(expr.args) == 1:
+                arg_s, _ = self._lower_expr(expr.args[0], ctx, top_level=False)
+                return f"{arg_s}.length", IRType.int()
+            if callee == "str" and len(expr.args) == 1:
+                return self._lower_expr_as_string(expr.args[0], ctx), IRType.string()
+            if callee in ("math.min", "math.max", "min", "max") and len(expr.args) == 2:
+                fn = "min" if "min" in callee else "max"
+                a_s, a_t = self._lower_expr(expr.args[0], ctx)
+                b_s, b_t = self._lower_expr(expr.args[1], ctx)
+                res_t = IRType.float() if (a_t.kind == "float" or b_t.kind == "float") else a_t
+                return f"{fn}({a_s}, {b_s})", res_t
+            if callee in ("math.abs", "abs") and len(expr.args) == 1:
+                a_s, a_t = self._lower_expr(expr.args[0], ctx)
+                return f"abs({a_s})", a_t
+            if callee in ("math.floor", "math.ceil", "math.round") and len(expr.args) == 1:
+                fn_name = f"Math.{callee.split('.')[1]}"
+                a_s, _ = self._lower_expr(expr.args[0], ctx)
+                return f"{fn_name}({a_s})", IRType.int()
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"unsupported expression call '{expr.callee}'",
+                )
+            )
+            return '""', IRType.unknown()
+
+        if isinstance(expr, IRUnsupportedExpr):
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"unsupported expression: {expr.reason} ({expr.source})",
+                )
+            )
+            return self._default_literal_for_type(expr.fallback_type), expr.fallback_type
+
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="warning",
+                message=f"unrecognized expression node {type(expr).__name__}",
+            )
+        )
+        return '""', IRType.unknown()
+
+    def _lower_actions(
+        self,
+        actions: list[IRAction],
+        ctx: _ConvertContext,
+        *,
+        event_params: dict[str, tuple[str, IRType]] | None = None,
+    ) -> list[str]:
+        scope = ctx.scope
+        prev_params = scope.event_params if scope is not None else {}
+        if scope is not None and event_params is not None:
+            scope.event_params = event_params
+        stmts: list[str] = []
+        try:
+            for action in actions:
+                if isinstance(action, IRSetStateAction):
+                    resolved = (
+                        scope.resolve_member("state", action.state_name)
+                        if scope is not None
+                        else None
+                    )
+                    if resolved is None:
+                        ctx.diagnostics.append(
+                            Diagnostic(
+                                level="warning",
+                                message=f"unknown state target '{action.state_name}' in set-state action",
+                            )
+                        )
+                        stmts.append(f"// Unknown state target: {action.state_name}")
+                        continue
+                    mapped_name, target_type = resolved
+                    if target_type.kind == "string":
+                        val_s = self._lower_expr_as_string(action.value, ctx)
+                    else:
+                        val_s, _ = self._lower_expr(action.value, ctx)
+                    stmts.append(f"root.{mapped_name} = {val_s};")
+                    ctx.mutated_properties.add(mapped_name)
+                elif isinstance(action, IREmitCallbackAction):
+                    resolved = (
+                        scope.resolve_member("callback", action.callback_name)
+                        if scope is not None
+                        else None
+                    )
+                    if resolved is not None:
+                        cb_name = resolved[0]
+                    elif action.callback_name == "open-link":
+                        ctx.callbacks.add("callback open-link(string);")
+                        cb_name = "open-link"
+                    else:
+                        ctx.diagnostics.append(
+                            Diagnostic(
+                                level="warning",
+                                message=f"unknown callback '{action.callback_name}' in emit-callback action",
+                            )
+                        )
+                        stmts.append(f"// Unknown callback: {action.callback_name}")
+                        continue
+                    arg_strs = [self._lower_expr(a, ctx)[0] for a in action.args]
+                    stmts.append(f"root.{cb_name}({', '.join(arg_strs)});")
+                elif isinstance(action, IRIfAction):
+                    cond_s, _ = self._lower_expr(action.condition, ctx)
+                    then_stmts = self._lower_actions(action.then_actions, ctx)
+                    else_stmts = self._lower_actions(action.else_actions, ctx)
+                    block = [f"if ({cond_s}) {{"]
+                    block.extend(f"    {s}" for s in then_stmts)
+                    if else_stmts:
+                        block.append("} else {")
+                        block.extend(f"    {s}" for s in else_stmts)
+                    block.append("}")
+                    stmts.append("\n".join(block))
+                elif isinstance(action, IRUnsupportedAction):
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="warning",
+                            message=f"unsupported action: {action.reason} ({action.source})",
+                        )
+                    )
+                    stmts.append(f"// Unsupported action: {action.reason}")
+        finally:
+            if scope is not None:
+                scope.event_params = prev_params
+        return stmts
+
+    def _format_action_body(self, stmts: list[str]) -> str:
+        if len(stmts) == 1 and "\n" not in stmts[0]:
+            return stmts[0]
+        return "\n".join(stmts)
+
+    def _resolve_static_iterable(
+        self, expr: IRExpr, ctx: _ConvertContext
+    ) -> tuple[list[IRExpr], IRType] | None:
+        if isinstance(expr, IRListLiteralExpr):
+            return expr.items, expr.element_type or IRType.unknown()
+        if isinstance(expr, IRVarRefExpr) and expr.scope == "const" and ctx.scope:
+            raw_const = ctx.scope.const_values.get(expr.name)
+            if isinstance(raw_const, IRListLiteralExpr) and not expr.field_path:
+                elem_t = ctx.scope.member_types.get(("const", expr.name))
+                item_t = (
+                    elem_t.element_type
+                    if elem_t and elem_t.kind == "list" and elem_t.element_type
+                    else (raw_const.element_type or IRType.unknown())
+                )
+                return raw_const.items, item_t
+        return None
+
     def _translate_responsive(
         self, node: IRNode, ctx: _ConvertContext
     ) -> list[tuple[str, dict[str, str]]]:
@@ -1946,6 +2924,9 @@ class SlintConverter:
                     )
                 continue
             translated.append((slint_cond, styles))
+        for cond_expr, styles in node.conditional_styles:
+            cond_str, _ = self._lower_expr(cond_expr, ctx)
+            translated.append((cond_str, styles))
         return translated
 
     def _collect_css_props(
@@ -2667,12 +3648,192 @@ class SlintConverter:
         return [out], has_base_grow, resp_grow_conds
 
     def _convert_children(
-        self, node: IRNode, ctx: _ConvertContext
-    ) -> list[SlintNode | SlintComment]:
-        result: list[SlintNode | SlintComment] = []
+        self, node: IRNode, ctx: _ConvertContext, parent_layout: str = "VerticalLayout"
+    ) -> list[SlintNode | SlintComment | SlintSlot]:
+        result: list[SlintNode | SlintComment | SlintSlot] = []
         for child in node.children:
-            result.extend(self._convert_node(child, ctx))
+            result.extend(self._convert_child(child, ctx, parent_layout=parent_layout))
         return result
+
+    def _apply_condition_to_items(
+        self,
+        items: list[SlintNode | SlintComment | SlintSlot],
+        cond_str: str,
+        parent_layout: str,
+    ) -> list[SlintNode | SlintComment | SlintSlot]:
+        out: list[SlintNode | SlintComment | SlintSlot] = []
+        for item in items:
+            if not isinstance(item, SlintNode):
+                out.append(item)
+                continue
+            if item.for_loop is not None:
+                wrapper_el = (
+                    parent_layout
+                    if parent_layout in ("VerticalLayout", "HorizontalLayout", "FlexboxLayout")
+                    else "VerticalLayout"
+                )
+                out.append(
+                    SlintNode(
+                        element=wrapper_el,
+                        condition=cond_str,
+                        children=[item],
+                    )
+                )
+            elif item.condition:
+                item.condition = f"({cond_str}) && ({item.condition})"
+                out.append(item)
+            else:
+                item.condition = cond_str
+                out.append(item)
+        return out
+
+    def _convert_child(
+        self,
+        child: IRChild,
+        ctx: _ConvertContext,
+        parent_layout: str = "VerticalLayout",
+    ) -> list[SlintNode | SlintComment | SlintSlot]:
+        if isinstance(child, IRNode):
+            return self._convert_node(child, ctx)
+        if isinstance(child, IRSlotNode):
+            return [SlintSlot()]
+        if isinstance(child, IRConditionalNode):
+            cond_s, _ = self._lower_expr(child.condition, ctx)
+            out: list[SlintNode | SlintComment | SlintSlot] = []
+            then_nodes: list[SlintNode | SlintComment | SlintSlot] = []
+            for sub in child.then_children:
+                then_nodes.extend(
+                    self._convert_child(sub, ctx, parent_layout=parent_layout)
+                )
+            out.extend(self._apply_condition_to_items(then_nodes, cond_s, parent_layout))
+            if child.else_children:
+                else_nodes: list[SlintNode | SlintComment | SlintSlot] = []
+                for sub in child.else_children:
+                    else_nodes.extend(
+                        self._convert_child(sub, ctx, parent_layout=parent_layout)
+                    )
+                out.extend(
+                    self._apply_condition_to_items(
+                        else_nodes, f"!({cond_s})", parent_layout
+                    )
+                )
+            return out
+        if isinstance(child, IRRepeatNode):
+            iter_s, iter_t = self._lower_expr(child.iterable, ctx)
+            item_t = (
+                iter_t.element_type
+                if iter_t.kind == "list" and iter_t.element_type is not None
+                else IRType.unknown()
+            )
+            if ctx.scope is not None:
+                mapped_item, mapped_idx = ctx.scope.push_loop(
+                    child.item_name, item_t, child.index_name
+                )
+            else:
+                mapped_item = _to_kebab_ident(child.item_name, "item")
+                mapped_idx = (
+                    _to_kebab_ident(child.index_name, "idx") if child.index_name else None
+                )
+            try:
+                rendered = self._convert_child(
+                    child.template, ctx, parent_layout=parent_layout
+                )
+            finally:
+                if ctx.scope is not None:
+                    ctx.scope.pop_loop()
+            if (
+                len(rendered) == 1
+                and isinstance(rendered[0], SlintNode)
+                and rendered[0].for_loop is None
+                and rendered[0].condition is None
+            ):
+                rendered[0].for_loop = (mapped_item, mapped_idx, iter_s)
+                rendered[0].inline = False
+                return rendered
+            wrapper_el = (
+                parent_layout
+                if parent_layout in ("VerticalLayout", "HorizontalLayout", "FlexboxLayout")
+                else "VerticalLayout"
+            )
+            return [
+                SlintNode(
+                    element=wrapper_el,
+                    for_loop=(mapped_item, mapped_idx, iter_s),
+                    children=rendered,
+                )
+            ]
+        if isinstance(child, IRComponentInstance):
+            symbols = ctx.symbols
+            if not symbols or child.component_name not in symbols.component_names:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=f"unknown component '{child.component_name}'",
+                    )
+                )
+                return [SlintComment(f"Unknown component: {child.component_name}")]
+            slint_name = symbols.component_names[child.component_name]
+            target_scope = symbols.component_scopes[child.component_name]
+            props: list[SlintProperty] = []
+            if child.styles:
+                props.extend(
+                    self._collect_css_props(
+                        child.styles, "paint", ctx=ctx, tag_name=child.component_name
+                    )
+                )
+            for prop_raw, expr in child.prop_bindings.items():
+                resolved = target_scope.resolve_member("prop", prop_raw)
+                if resolved is None:
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="warning",
+                            message=(
+                                f"unknown property '{prop_raw}' on component "
+                                f"'{child.component_name}'"
+                            ),
+                        )
+                    )
+                    continue
+                mapped_p, p_type = resolved
+                if p_type.kind == "string":
+                    val_s = self._lower_expr_as_string(expr, ctx)
+                else:
+                    val_s, _ = self._lower_expr(expr, ctx)
+                props.append(SlintProperty(mapped_p, val_s, "raw"))
+            handlers: list[SlintHandler] = []
+            for ev_raw, actions in child.event_handlers.items():
+                resolved_cb = target_scope.resolve_member("callback", ev_raw)
+                if resolved_cb is None:
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="warning",
+                            message=(
+                                f"unknown callback '{ev_raw}' on component "
+                                f"'{child.component_name}'"
+                            ),
+                        )
+                    )
+                    continue
+                cb_name = resolved_cb[0]
+                stmts = self._lower_actions(actions, ctx)
+                if stmts:
+                    handlers.append(
+                        SlintHandler(name=cb_name, body=self._format_action_body(stmts))
+                    )
+            slot_children: list[SlintNode | SlintComment | SlintSlot] = []
+            for sub in child.children:
+                slot_children.extend(
+                    self._convert_child(sub, ctx, parent_layout=parent_layout)
+                )
+            return [
+                SlintNode(
+                    element=slint_name,
+                    properties=props,
+                    handlers=handlers,
+                    children=slot_children,
+                )
+            ]
+        return []
 
     def _convert_grid_container(
         self,
@@ -3112,13 +4273,14 @@ class SlintConverter:
             paint_props.append(SlintProperty("clip", "true", "raw"))
 
         # Separate positioned overlay children (absolute / fixed).
-        flow_children: list[IRNode] = []
+        flow_children: list[IRChild] = []
         overlay_children: list[IRNode] = []
         for child in node.children:
-            pos = child.styles.get("position", "")
-            if pos in ("absolute", "fixed"):
-                overlay_children.append(child)
-            else:
+            if isinstance(child, IRNode):
+                pos = child.styles.get("position", "")
+                if pos in ("absolute", "fixed"):
+                    overlay_children.append(child)
+                    continue
                 if pos == "sticky":
                     ctx.diagnostics.append(
                         Diagnostic(
@@ -3127,7 +4289,7 @@ class SlintConverter:
                             tag=child.tag,
                         )
                     )
-                flow_children.append(child)
+            flow_children.append(child)
 
         # Propagate definite/indefinite parent dimension context to descendants.
         prev_def_w = ctx.parent_definite_width
@@ -3203,6 +4365,37 @@ class SlintConverter:
         grid_fallback_for_wrapping = (
             cross_axis_flip and _has_wrapping_flex_descendant(node)
         )
+
+        has_dynamic_grid_repeater = False
+        if is_grid:
+            expanded_grid_children: list[IRChild] = []
+            for fc in flow_children:
+                if isinstance(fc, IRRepeatNode):
+                    static_iter = self._resolve_static_iterable(fc.iterable, ctx)
+                    if static_iter is None:
+                        has_dynamic_grid_repeater = True
+                        break
+                    items_list, _ = static_iter
+                    # Keep the original repeaters for unrolling below.
+                    expanded_grid_children.append(fc)
+                else:
+                    expanded_grid_children.append(fc)
+            if has_dynamic_grid_repeater:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="info",
+                        message=(
+                            f"dynamic repeater inside CSS grid <{node.tag}> "
+                            "approximated with wrapping FlexboxLayout"
+                        ),
+                        tag=node.tag,
+                    )
+                )
+                is_grid = False
+                is_flex = True
+                is_row = True
+                flex_wrap = "wrap"
+                has_wrap = True
 
         use_flexbox = not is_grid and not grid_fallback_for_wrapping and is_flex and (
             has_wrap
@@ -3293,9 +4486,77 @@ class SlintConverter:
         resp_growing_conds: list[str] = []
 
         if is_grid:
-            layout_node = self._convert_grid_container(
-                node, flow_children, layout_props, resp, ctx
-            )
+            has_grid_non_ir = any(not isinstance(fc, IRNode) for fc in flow_children)
+            if has_grid_non_ir:
+                grid_items: list[SlintNode | SlintComment | SlintSlot] = []
+                for fc in flow_children:
+                    if isinstance(fc, IRRepeatNode):
+                        static_iter = self._resolve_static_iterable(fc.iterable, ctx)
+                        if static_iter is not None:
+                            items_list, item_t = static_iter
+                            for idx_val, item_expr in enumerate(items_list):
+                                if ctx.scope is not None:
+                                    ctx.scope.push_const_loop(
+                                        fc.item_name,
+                                        item_expr,
+                                        item_t,
+                                        fc.index_name,
+                                        idx_val,
+                                    )
+                                try:
+                                    grid_items.extend(
+                                        self._convert_child(
+                                            fc.template, ctx, parent_layout="GridLayout"
+                                        )
+                                    )
+                                finally:
+                                    if ctx.scope is not None:
+                                        ctx.scope.pop_const_loop()
+                            continue
+                    grid_items.extend(
+                        self._convert_child(fc, ctx, parent_layout="GridLayout")
+                    )
+                col_tracks = (
+                    _parse_grid_tracks(
+                        styles.get("grid-template-columns", ""),
+                        len(grid_items),
+                        ctx.diagnostics,
+                        node.tag,
+                    )
+                    if styles.get("grid-template-columns")
+                    else []
+                )
+                num_cols = max(1, len(col_tracks)) if col_tracks else max(1, len(grid_items))
+                placed_grid: list[SlintNode | SlintComment | SlintSlot] = []
+                for g_idx, g_item in enumerate(grid_items):
+                    if isinstance(g_item, SlintNode):
+                        _set_or_replace_prop(
+                            g_item, SlintProperty("row", str(g_idx // num_cols), "raw")
+                        )
+                        _set_or_replace_prop(
+                            g_item, SlintProperty("col", str(g_idx % num_cols), "raw")
+                        )
+                        if col_tracks:
+                            track_props = _compute_track_cell_props(
+                                col_tracks, g_idx % num_cols, "h"
+                            )
+                            for tp_k, tp_v in track_props.items():
+                                if _get_prop_value(g_item, tp_k) is None:
+                                    g_item.properties.append(
+                                        SlintProperty(tp_k, tp_v, "raw")
+                                    )
+                        _sanitize_layout_child_sizing(g_item, "GridLayout")
+                        _reconcile_dimension_constraints(g_item)
+                    placed_grid.append(g_item)
+                layout_node = SlintNode(
+                    element="GridLayout",
+                    properties=layout_props,
+                    children=placed_grid,
+                )
+            else:
+                layout_node = self._convert_grid_container(
+                    node, flow_children, layout_props, resp, ctx
+                )
         elif grid_fallback_for_wrapping:
             container_align = styles.get("align-items")
             slint_align = (
@@ -3308,6 +4569,11 @@ class SlintConverter:
             grid_children: list[SlintNode | SlintComment] = []
             rendered_cells: list[tuple[IRNode, SlintNode]] = []
             for idx, child in enumerate(flow_children):
+                if not isinstance(child, IRNode):
+                    grid_children.extend(
+                        self._convert_child(child, ctx, parent_layout="GridLayout")
+                    )
+                    continue
                 rendered = self._convert_node(child, ctx)
                 if not rendered:
                     continue
@@ -3391,6 +4657,8 @@ class SlintConverter:
             if (
                 not has_explicit_alignment
                 and len(flow_children) == 2
+                and isinstance(flow_children[0], IRNode)
+                and isinstance(flow_children[1], IRNode)
                 and flow_children[1].styles.get(auto_margin_prop) == "auto"
                 and flow_children[0].styles.get("margin-right" if is_row else "margin-bottom") != "auto"
                 and flow_children[1].styles.get("margin-right" if is_row else "margin-bottom") != "auto"
@@ -3398,6 +4666,7 @@ class SlintConverter:
                     (g := c.styles.get("flex-grow")) is not None
                     and g not in ("0", "0.0")
                     for c in flow_children
+                    if isinstance(c, IRNode)
                 )
             ):
                 child1_resp = self._translate_responsive(flow_children[1], ctx)
@@ -3410,6 +4679,11 @@ class SlintConverter:
                 )
 
             for idx, child in enumerate(flow_children):
+                if not isinstance(child, IRNode):
+                    built_children.extend(
+                        self._convert_child(child, ctx, parent_layout=layout_type)
+                    )
+                    continue
                 rendered = self._convert_node(child, ctx)
                 if not rendered:
                     continue
@@ -3897,18 +5171,23 @@ class SlintConverter:
         if only_stretch_paint and not side_dividers and not overlay_nodes:
             for p in paint_props:
                 _set_or_replace_prop(layout_node, p)
-            return [layout_node]
-
-        if paint_props or side_dividers or overlay_nodes:
-            return [
+            result_container: list[SlintNode | SlintComment] = [layout_node]
+        elif paint_props or side_dividers or overlay_nodes:
+            result_container = [
                 SlintNode(
                     element="Rectangle",
                     properties=paint_props,
                     children=[layout_node, *side_dividers, *overlay_nodes],
                 )
             ]
+        else:
+            result_container = [layout_node]
 
-        return [layout_node]
+        if node.dynamic_styles and isinstance(result_container[0], SlintNode):
+            self._apply_dynamic_styles(node, result_container[0], ctx)
+        if node.events and isinstance(result_container[0], SlintNode):
+            result_container = self._attach_generic_events(node, result_container, ctx)
+        return result_container
 
     def _filter_widget_paint_props(
         self,
@@ -4009,13 +5288,226 @@ class SlintConverter:
         except ValueError:
             return raw_val or "0"
 
+    def _apply_dynamic_styles(
+        self, node: IRNode, target: SlintNode, ctx: _ConvertContext
+    ) -> None:
+        if not node.dynamic_styles:
+            return
+        prop_map = {
+            "color": "color",
+            "background": "background",
+            "background-color": "background",
+            "opacity": "opacity",
+            "width": "width",
+            "height": "height",
+            "min-width": "min-width",
+            "min-height": "min-height",
+            "max-width": "max-width",
+            "max-height": "max-height",
+            "font-size": "font-size",
+            "border-color": "border-color",
+            "border-width": "border-width",
+            "border-radius": "border-radius",
+            "visible": "visible",
+        }
+        for css_prop, expr in node.dynamic_styles.items():
+            slint_prop = prop_map.get(css_prop.strip().lower())
+            if slint_prop is None:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=f"unsupported dynamic style '{css_prop}' on <{node.tag}>",
+                        tag=node.tag,
+                    )
+                )
+                continue
+            val_s, _ = self._lower_expr(expr, ctx)
+            dest = target
+            if slint_prop in RECTANGLE_ONLY_PROPS and target.element != "Rectangle":
+                if (
+                    target.element in _STD_WIDGET_ELEMENTS
+                    or target.element == "Text"
+                    or target.element == "Image"
+                ):
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="warning",
+                            message=(
+                                f"dynamic surface style '{css_prop}' cannot be placed directly "
+                                f"on {target.element} (<{node.tag}>)"
+                            ),
+                            tag=node.tag,
+                        )
+                    )
+                    continue
+            _set_or_replace_prop(dest, SlintProperty(slint_prop, val_s, "raw"))
+
+    def _apply_dynamic_attributes(
+        self, node: IRNode, target: SlintNode, ctx: _ConvertContext
+    ) -> None:
+        if not node.dynamic_attributes:
+            return
+        el = target.element
+        for attr, expr in node.dynamic_attributes.items():
+            low = attr.strip().lower()
+            if low == "value":
+                if el in ("LineEdit", "WebTextInput", "TextEdit"):
+                    val_s = self._lower_expr_as_string(expr, ctx)
+                    _set_or_replace_prop(target, SlintProperty("text", val_s, "raw"))
+                elif el in ("ProgressIndicator", "WebProgress"):
+                    val_s, _ = self._lower_expr(expr, ctx)
+                    _set_or_replace_prop(target, SlintProperty("progress", val_s, "raw"))
+                elif el in ("Slider", "SpinBox"):
+                    val_s, _ = self._lower_expr(expr, ctx)
+                    _set_or_replace_prop(target, SlintProperty("value", val_s, "raw"))
+                else:
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="info",
+                            message=f"dynamic attribute 'value' ignored on {el} (<{node.tag}>)",
+                            tag=node.tag,
+                        )
+                    )
+            elif low == "placeholder" and el in ("LineEdit", "WebTextInput"):
+                val_s = self._lower_expr_as_string(expr, ctx)
+                _set_or_replace_prop(
+                    target, SlintProperty("placeholder-text", val_s, "raw")
+                )
+            elif low == "disabled" and el in _STD_WIDGET_ELEMENTS:
+                val_s, _ = self._lower_expr(expr, ctx, top_level=False)
+                _set_or_replace_prop(target, SlintProperty("enabled", f"!{val_s}", "raw"))
+            elif low == "checked" and el == "CheckBox":
+                val_s, _ = self._lower_expr(expr, ctx)
+                _set_or_replace_prop(target, SlintProperty("checked", val_s, "raw"))
+            elif low == "src" and el == "Image":
+                val_s, _ = self._lower_expr(expr, ctx)
+                _set_or_replace_prop(target, SlintProperty("source", val_s, "raw"))
+            elif low == "href" and node.role == "link":
+                continue
+            else:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="info",
+                        message=f"unsupported dynamic attribute '{attr}' on <{node.tag}>",
+                        tag=node.tag,
+                    )
+                )
+
+    def _attach_generic_events(
+        self,
+        node: IRNode,
+        nodes: list[SlintNode | SlintComment],
+        ctx: _ConvertContext,
+    ) -> list[SlintNode | SlintComment]:
+        if not node.events or not nodes or not isinstance(nodes[0], SlintNode):
+            return nodes
+        target = nodes[0]
+        el = target.element
+        for ev_name, actions in node.events.items():
+            ev_low = ev_name.strip().lower()
+            if ev_low == "click":
+                stmts = self._lower_actions(actions, ctx)
+                if not stmts:
+                    continue
+                body = self._format_action_body(stmts)
+                if el in ("Button", "WebButton", "TouchArea"):
+                    target.handlers = [
+                        h for h in target.handlers if h.name != "clicked"
+                    ]
+                    target.handlers.append(SlintHandler(name="clicked", body=body))
+                elif el == "Rectangle":
+                    ta = SlintNode(
+                        element="TouchArea",
+                        properties=[SlintProperty("mouse-cursor", "pointer", "raw")],
+                        handlers=[SlintHandler(name="clicked", body=body)],
+                    )
+                    target.children.append(ta)
+                else:
+                    wrapper = SlintNode(
+                        element="TouchArea",
+                        properties=[SlintProperty("mouse-cursor", "pointer", "raw")],
+                        handlers=[SlintHandler(name="clicked", body=body)],
+                    )
+                    nodes[0] = _wrap_preserving_hoisted(wrapper, target)
+                    target = nodes[0]
+                    el = target.element
+            elif ev_low in ("input", "change"):
+                if el in ("LineEdit", "TextEdit"):
+                    stmts = self._lower_actions(
+                        actions, ctx, event_params={"value": ("text", IRType.string())}
+                    )
+                    if stmts:
+                        target.handlers.append(
+                            SlintHandler(
+                                name="edited(text)", body=self._format_action_body(stmts)
+                            )
+                        )
+                elif el == "WebTextInput":
+                    stmts = self._lower_actions(
+                        actions,
+                        ctx,
+                        event_params={"value": ("self.text", IRType.string())},
+                    )
+                    if stmts:
+                        target.handlers.append(
+                            SlintHandler(
+                                name="changed text",
+                                body=self._format_action_body(stmts),
+                            )
+                        )
+                elif el == "CheckBox":
+                    stmts = self._lower_actions(
+                        actions,
+                        ctx,
+                        event_params={"checked": ("self.checked", IRType.bool())},
+                    )
+                    if stmts:
+                        target.handlers.append(
+                            SlintHandler(
+                                name="toggled", body=self._format_action_body(stmts)
+                            )
+                        )
+                elif el in ("ComboBox", "WebSelect"):
+                    stmts = self._lower_actions(
+                        actions, ctx, event_params={"value": ("val", IRType.string())}
+                    )
+                    if stmts:
+                        target.handlers.append(
+                            SlintHandler(
+                                name="selected(val)",
+                                body=self._format_action_body(stmts),
+                            )
+                        )
+                else:
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="warning",
+                            message=f"unsupported event '{ev_name}' on {el} (<{node.tag}>)",
+                            tag=node.tag,
+                        )
+                    )
+            else:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=f"unsupported event '{ev_name}' on <{node.tag}>",
+                        tag=node.tag,
+                    )
+                )
+        return nodes
+
     def _convert_text_node(
         self,
         node: IRNode,
         ctx: _ConvertContext,
     ) -> list[SlintNode]:
-        raw_text = _apply_text_transform(node.text, node.styles.get("text-transform"))
-        props: list[SlintProperty] = [SlintProperty("text", raw_text, "string")]
+        if node.dynamic_text is not None:
+            props: list[SlintProperty] = [
+                SlintProperty("text", self._lower_expr_as_string(node.dynamic_text, ctx), "raw")
+            ]
+        else:
+            raw_text = _apply_text_transform(node.text, node.styles.get("text-transform"))
+            props = [SlintProperty("text", raw_text, "string")]
         if "font-family" in node.styles:
             primary_font = _extract_primary_font(node.styles["font-family"])
             if primary_font:
@@ -4037,9 +5529,16 @@ class SlintConverter:
     ) -> list[SlintNode]:
         ctx.helpers.add("WebButton")
         props: list[SlintProperty] = []
-        raw_label = node.text or node.attributes.get("value", "")
-        raw_label = _apply_text_transform(raw_label, node.styles.get("text-transform"))
-        props.append(SlintProperty("text", raw_label, "string"))
+        if node.dynamic_text is not None:
+            props.append(
+                SlintProperty(
+                    "text", self._lower_expr_as_string(node.dynamic_text, ctx), "raw"
+                )
+            )
+        else:
+            raw_label = node.text or node.attributes.get("value", "")
+            raw_label = _apply_text_transform(raw_label, node.styles.get("text-transform"))
+            props.append(SlintProperty("text", raw_label, "string"))
 
         hover_bg = node.state_styles.get("hover", {}).get("background")
         for p in paint_props:
@@ -4147,6 +5646,60 @@ class SlintConverter:
             node.styles, "paint", responsive=resp, ctx=ctx, tag_name=node.tag
         )
 
+        # Rich <button> containing element children lowers to Rectangle + inner layout + TouchArea.
+        if (
+            node.tag == "button"
+            and node.children
+            and any(not isinstance(c, IRNode) or c.role != "text_node" for c in node.children)
+        ):
+            inner_children = self._convert_children(
+                node, ctx, parent_layout="HorizontalLayout"
+            )
+            padding_props = [
+                p
+                for p in self._collect_css_props(node.styles, "layout", responsive=resp)
+                if p.name in _PADDING_PROPS
+                and not (isinstance(p.value, str) and p.value.strip() in _ZERO_VALUES)
+            ]
+            spacing_props = [
+                p
+                for p in self._collect_css_props(node.styles, "layout", responsive=resp)
+                if p.name == "spacing"
+            ]
+            inner_layout = SlintNode(
+                element="HorizontalLayout",
+                properties=[
+                    SlintProperty("alignment", "center", "raw"),
+                    *spacing_props,
+                    *padding_props,
+                ],
+                children=inner_children,
+            )
+            wrapper_props, _ = self._partition_surface_props(paint_props)
+            rect_children: list[SlintNode | SlintComment | SlintSlot] = [inner_layout]
+            if node.events.get("click"):
+                stmts = self._lower_actions(node.events["click"], ctx)
+                if stmts:
+                    rect_children.append(
+                        SlintNode(
+                            element="TouchArea",
+                            properties=[SlintProperty("mouse-cursor", "pointer", "raw")],
+                            handlers=[
+                                SlintHandler(
+                                    name="clicked",
+                                    body=self._format_action_body(stmts),
+                                )
+                            ],
+                        )
+                    )
+            return [
+                SlintNode(
+                    element="Rectangle",
+                    properties=wrapper_props,
+                    children=rect_children,
+                )
+            ]
+
         # Styled native controls use reusable Rectangle-backed Slint components so CSS
         # surface properties (background, border, radius, padding, accent/focus/hover) survive.
         if self._has_widget_styling(node):
@@ -4190,11 +5743,19 @@ class SlintConverter:
 
         if role == "text" and has_surface:
             wrapper_props, remaining_paint = self._partition_surface_props(paint_props)
-            if not node.text:
+            if not node.text and node.dynamic_text is None:
                 return [SlintNode(element="Rectangle", properties=wrapper_props)]
 
             text_props: list[SlintProperty] = []
-            if "text_prop" in spec:
+            if node.dynamic_text is not None and "text_prop" in spec:
+                text_props.append(
+                    SlintProperty(
+                        spec["text_prop"],
+                        self._lower_expr_as_string(node.dynamic_text, ctx),
+                        "raw",
+                    )
+                )
+            elif "text_prop" in spec:
                 raw_text = _apply_text_transform(
                     node.text, node.styles.get("text-transform")
                 )
@@ -4292,7 +5853,15 @@ class SlintConverter:
 
         props: list[SlintProperty] = []
 
-        if "text_prop" in spec:
+        if node.dynamic_text is not None and "text_prop" in spec:
+            props.append(
+                SlintProperty(
+                    spec["text_prop"],
+                    self._lower_expr_as_string(node.dynamic_text, ctx),
+                    "raw",
+                )
+            )
+        elif "text_prop" in spec:
             raw_text = _apply_text_transform(
                 node.text, node.styles.get("text-transform")
             )
@@ -4420,7 +5989,11 @@ class SlintConverter:
     ) -> list[SlintNode]:
         ctx.callbacks.add("callback open-link(string);")
         resp = responsive if responsive is not None else self._translate_responsive(node, ctx)
-        escaped_href = _escape_literal(node.attributes.get("href", ""))
+        if "href" in node.dynamic_attributes:
+            href_arg = self._lower_expr_as_string(node.dynamic_attributes["href"], ctx)
+        else:
+            escaped_href = _escape_literal(node.attributes.get("href", ""))
+            href_arg = f'"{escaped_href}"'
         paint_props = self._collect_css_props(node.styles, "paint", responsive=resp)
         hover_styles = node.state_styles.get("hover", {})
         hover_bg = hover_styles.get("background")
@@ -4440,10 +6013,19 @@ class SlintConverter:
             if ta_id and hover_color:
                 self._apply_hover_color(content_nodes, ta_id, hover_color, base_color)
         else:
-            link_text = _apply_text_transform(
-                node.text, node.styles.get("text-transform")
-            )
-            text_props: list[SlintProperty] = [SlintProperty("text", link_text, "string")]
+            if node.dynamic_text is not None:
+                text_props: list[SlintProperty] = [
+                    SlintProperty(
+                        "text",
+                        self._lower_expr_as_string(node.dynamic_text, ctx),
+                        "raw",
+                    )
+                ]
+            else:
+                link_text = _apply_text_transform(
+                    node.text, node.styles.get("text-transform")
+                )
+                text_props = [SlintProperty("text", link_text, "string")]
             if "font-family" in node.styles:
                 primary_font = _extract_primary_font(node.styles["font-family"])
                 if primary_font:
@@ -4500,7 +6082,7 @@ class SlintConverter:
                 handlers=[
                     SlintHandler(
                         name="clicked",
-                        body=f'root.open-link("{escaped_href}");',
+                        body=f"root.open-link({href_arg});",
                     )
                 ],
             )
@@ -4523,7 +6105,7 @@ class SlintConverter:
                 handlers=[
                     SlintHandler(
                         name="clicked",
-                        body=f'root.open-link("{escaped_href}");',
+                        body=f"root.open-link({href_arg});",
                     )
                 ],
                 children=content_nodes,
@@ -4587,7 +6169,7 @@ class SlintConverter:
         items: list[SlintNode | SlintComment] = []
         idx = 1
         for child in node.children:
-            if child.tag != "li":
+            if not isinstance(child, IRNode) or child.tag != "li":
                 continue
             marker = f"{idx}." if ordered else "•"
             idx += 1
@@ -4596,17 +6178,37 @@ class SlintConverter:
                 properties=[SlintProperty("text", marker, "string")],
                 inline=True,
             )
-            plain_text_only = not child.children or (
-                len(child.children) == 1 and child.children[0].role == "text_node"
+            plain_text_only = (
+                not child.children
+                or (
+                    len(child.children) == 1
+                    and isinstance(child.children[0], IRNode)
+                    and child.children[0].role == "text_node"
+                )
             )
             if plain_text_only:
-                text_val = (
-                    child.children[0].text if child.children else child.text
-                )
-                body: list[SlintNode | SlintComment] = [
+                if child.children and isinstance(child.children[0], IRNode):
+                    first_t = child.children[0]
+                    if first_t.dynamic_text is not None:
+                        text_prop = SlintProperty(
+                            "text",
+                            self._lower_expr_as_string(first_t.dynamic_text, ctx),
+                            "raw",
+                        )
+                    else:
+                        text_prop = SlintProperty("text", first_t.text, "string")
+                elif child.dynamic_text is not None:
+                    text_prop = SlintProperty(
+                        "text",
+                        self._lower_expr_as_string(child.dynamic_text, ctx),
+                        "raw",
+                    )
+                else:
+                    text_prop = SlintProperty("text", child.text, "string")
+                body: list[SlintNode | SlintComment | SlintSlot] = [
                     SlintNode(
                         element="Text",
-                        properties=[SlintProperty("text", text_val, "string")],
+                        properties=[text_prop],
                         inline=True,
                     )
                 ]
@@ -4663,7 +6265,7 @@ class SlintConverter:
         ctx.imports.add("GroupBox")
         title = ""
         for child in node.children:
-            if child.tag == "legend":
+            if isinstance(child, IRNode) and child.tag == "legend":
                 title = child.text
                 break
         return [
@@ -4931,6 +6533,27 @@ class SlintConverter:
         if not out:
             return []
 
+        # Ensure widget/input elements receive dynamic attributes, styles, and events.
+        if (
+            node.role not in ("container", "table_group")
+            and isinstance(out[0], SlintNode)
+        ):
+            target_for_attrs = out[0]
+            # If wrapped in Rectangle for surface/rich button, prefer inner widget only if no direct attrs.
+            if node.dynamic_attributes:
+                self._apply_dynamic_attributes(node, target_for_attrs, ctx)
+            if node.dynamic_styles:
+                self._apply_dynamic_styles(node, target_for_attrs, ctx)
+            if node.events and not (
+                node.tag == "button"
+                and node.children
+                and any(
+                    not isinstance(c, IRNode) or c.role != "text_node"
+                    for c in node.children
+                )
+            ):
+                out = self._attach_generic_events(node, out, ctx)
+
         if not _positioned:
             if node.styles.get("position") == "relative":
                 out = self._apply_relative_offset(node, out)
@@ -4944,6 +6567,201 @@ class SlintConverter:
 
         return out
 
+    def _collect_exported_structs(
+        self,
+        ir_doc: IRDocument,
+        symbols: _DocSymbols,
+    ) -> set[str]:
+        """Collect struct names transitively reachable from exported component interfaces."""
+        exported: set[str] = set()
+        queue: list[IRType] = []
+
+        # Root App component is always exported.
+        for p in ir_doc.props:
+            queue.append(p.value_type)
+        for s in ir_doc.state:
+            if s.visibility in ("in-out", "out"):
+                queue.append(s.value_type)
+        for d in ir_doc.derived:
+            if d.visibility == "out":
+                queue.append(d.value_type)
+        for cb in ir_doc.callbacks:
+            queue.extend(cb.param_types)
+            if cb.return_type is not None:
+                queue.append(cb.return_type)
+
+        for comp in ir_doc.components:
+            if not comp.exported:
+                continue
+            for p in comp.props:
+                queue.append(p.value_type)
+            for s in comp.state:
+                if s.visibility in ("in-out", "out"):
+                    queue.append(s.value_type)
+            for d in comp.derived:
+                if d.visibility == "out":
+                    queue.append(d.value_type)
+            for cb in comp.callbacks:
+                queue.extend(cb.param_types)
+                if cb.return_type is not None:
+                    queue.append(cb.return_type)
+
+        while queue:
+            t = queue.pop()
+            if t.kind == "list" and t.element_type is not None:
+                queue.append(t.element_type)
+            elif t.kind == "struct" and t.struct_name and t.struct_name not in exported:
+                exported.add(t.struct_name)
+                s_def = symbols.struct_defs.get(t.struct_name)
+                if s_def is not None:
+                    for f in s_def.fields:
+                        queue.append(f.field_type)
+        return exported
+
+    def _build_scope_declarations(
+        self,
+        scope: _ComponentScope,
+        props: list[IRPropDecl],
+        state: list[IRStateDecl],
+        derived: list[IRDerivedDecl],
+        constants: list[IRConstDecl],
+        callbacks: list[IRCallbackDecl],
+        ctx: _ConvertContext,
+    ) -> tuple[list[SlintPropertyDecl], list[str]]:
+        decls: list[SlintPropertyDecl] = []
+        cb_lines: list[str] = []
+
+        for p in props:
+            mapped = scope.resolve_member("prop", p.name)
+            name = mapped[0] if mapped else scope.register("prop", p.name, p.value_type, "prop")
+            s_type = self._ir_type_to_slint(p.value_type, ctx)
+            default_v = (
+                self._lower_expr(p.default_value, ctx)[0]
+                if p.default_value is not None
+                else None
+            )
+            decls.append(SlintPropertyDecl(p.visibility, s_type, name, default_v))
+
+        for s in state:
+            mapped = scope.resolve_member("state", s.name)
+            name = mapped[0] if mapped else scope.register("state", s.name, s.value_type, "state")
+            s_type = self._ir_type_to_slint(s.value_type, ctx)
+            init_v = self._lower_expr(s.initial_value, ctx)[0]
+            decls.append(SlintPropertyDecl(s.visibility, s_type, name, init_v))
+
+        for d in derived:
+            mapped = scope.resolve_member("derived", d.name)
+            name = mapped[0] if mapped else scope.register("derived", d.name, d.value_type, "derived")
+            s_type = self._ir_type_to_slint(d.value_type, ctx)
+            expr_v = (
+                self._lower_expr_as_string(d.expression, ctx)
+                if d.value_type.kind == "string"
+                else self._lower_expr(d.expression, ctx)[0]
+            )
+            decls.append(SlintPropertyDecl(d.visibility, s_type, name, expr_v))
+
+        for c in constants:
+            mapped = scope.resolve_member("const", c.name)
+            name = (
+                mapped[0]
+                if mapped
+                else scope.register("const", c.name, c.value_type, "const", const_value=c.value)
+            )
+            s_type = self._ir_type_to_slint(c.value_type, ctx)
+            val_v = self._lower_expr(c.value, ctx)[0]
+            decls.append(SlintPropertyDecl("private", s_type, name, val_v))
+
+        for cb in callbacks:
+            mapped = scope.resolve_member("callback", cb.name)
+            cb_name = mapped[0] if mapped else scope.register("callback", cb.name, IRType.void(), "cb")
+            if cb.param_types:
+                param_s = ", ".join(self._ir_type_to_slint(pt, ctx) for pt in cb.param_types)
+                sig = f"callback {cb_name}({param_s})"
+            else:
+                sig = f"callback {cb_name}"
+            if cb.return_type is not None and cb.return_type.kind != "void":
+                sig = f"{sig} -> {self._ir_type_to_slint(cb.return_type, ctx)}"
+            cb_lines.append(f"{sig};")
+
+        return decls, cb_lines
+
+    def _convert_component(
+        self,
+        ir_comp: IRComponent,
+        symbols: _DocSymbols,
+        shared_imports: set[str],
+        shared_helpers: set[str],
+        diagnostics: list[Diagnostic],
+    ) -> SlintComponent:
+        scope = symbols.component_scopes[ir_comp.name]
+        slint_name = symbols.component_names[ir_comp.name]
+        comp_ctx = _ConvertContext(
+            imports=shared_imports,
+            callbacks=set(),
+            diagnostics=diagnostics,
+            helpers=shared_helpers,
+            symbols=symbols,
+            scope=scope,
+            parent_definite_width=True,
+            parent_definite_height=_is_definite_length(
+                ir_comp.root.styles.get("height"), False
+            ),
+        )
+        prop_decls, cb_lines = self._build_scope_declarations(
+            scope,
+            ir_comp.props,
+            ir_comp.state,
+            ir_comp.derived,
+            ir_comp.constants,
+            ir_comp.callbacks,
+            comp_ctx,
+        )
+        comp_children = self._convert_node(ir_comp.root, comp_ctx)
+        comp_callbacks = sorted(set(cb_lines) | comp_ctx.callbacks)
+        comp_handlers: list[SlintHandler] = []
+        if ir_comp.init_actions:
+            init_stmts = self._lower_actions(ir_comp.init_actions, comp_ctx)
+            if init_stmts:
+                comp_handlers.append(
+                    SlintHandler(name="init", body=self._format_action_body(init_stmts))
+                )
+
+        inherits: str | None = None
+        comp_props: list[SlintProperty] = []
+        if (
+            len(comp_children) == 1
+            and isinstance(comp_children[0], SlintNode)
+            and comp_children[0].element == "Rectangle"
+            and comp_children[0].condition is None
+            and comp_children[0].for_loop is None
+            and comp_children[0].node_id is None
+        ):
+            root_rect = comp_children[0]
+            inherits = "Rectangle"
+            comp_props = root_rect.properties
+            comp_handlers.extend(root_rect.handlers)
+            comp_children = root_rect.children
+
+        protected = _collect_referenced_node_props(comp_children, comp_handlers)
+        comp_props = _eliminate_redundant_props_for_element(
+            inherits or "Rectangle", comp_props, parent_element=None
+        )
+        comp_children = _eliminate_redundant_properties_in_tree(
+            comp_children,
+            parent_element=inherits or "Rectangle",
+            protected_by_id=protected,
+        )
+        return SlintComponent(
+            name=slint_name,
+            inherits=inherits,
+            exported=ir_comp.exported,
+            property_decls=prop_decls,
+            callbacks=comp_callbacks,
+            properties=comp_props,
+            handlers=comp_handlers,
+            children=comp_children,
+        )
+
     def convert(
         self,
         ir_doc: IRDocument,
@@ -4954,6 +6772,35 @@ class SlintConverter:
             if window_constraints is not None
             else (self.window_constraints or WindowConstraints())
         )
+        has_reactive = bool(
+            ir_doc.structs
+            or ir_doc.components
+            or ir_doc.state
+            or ir_doc.props
+            or ir_doc.derived
+            or ir_doc.callbacks
+            or ir_doc.constants
+            or ir_doc.init_actions
+        )
+        symbols = _DocSymbols()
+        for ir_struct in ir_doc.structs:
+            symbols.register_struct(ir_struct)
+        for ir_comp in ir_doc.components:
+            symbols.register_component(ir_comp)
+
+        app_scope = _ComponentScope(is_window=True, component_name="App")
+        if has_reactive:
+            for p in ir_doc.props:
+                app_scope.register("prop", p.name, p.value_type, "prop")
+            for s in ir_doc.state:
+                app_scope.register("state", s.name, s.value_type, "state")
+            for d in ir_doc.derived:
+                app_scope.register("derived", d.name, d.value_type, "derived")
+            for c in ir_doc.constants:
+                app_scope.register("const", c.name, c.value_type, "const", const_value=c.value)
+            for cb in ir_doc.callbacks:
+                app_scope.register("callback", cb.name, IRType.void(), "cb")
+
         root_height = ir_doc.root.styles.get("height")
         ctx = _ConvertContext(
             imports={"Palette"},
@@ -4961,7 +6808,60 @@ class SlintConverter:
             diagnostics=list(ir_doc.diagnostics),
             parent_definite_width=True,
             parent_definite_height=_is_definite_length(root_height, False),
+            symbols=symbols,
+            scope=app_scope,
         )
+
+        # Build struct definitions (auto-exporting any transitively reachable from exported APIs).
+        exported_struct_names = (
+            self._collect_exported_structs(ir_doc, symbols) if has_reactive else set()
+        )
+        slint_structs: list[SlintStruct] = []
+        for ir_struct in ir_doc.structs:
+            s_name = symbols.struct_names[ir_struct.name]
+            fmap = symbols.struct_fields[ir_struct.name]
+            s_fields = [
+                SlintStructField(
+                    name=fmap[f.name],
+                    slint_type=self._ir_type_to_slint(f.field_type, ctx),
+                )
+                for f in ir_struct.fields
+            ]
+            slint_structs.append(
+                SlintStruct(
+                    name=s_name,
+                    fields=s_fields,
+                    exported=ir_struct.name in exported_struct_names,
+                )
+            )
+
+        # Convert reusable user components before root App.
+        slint_components: list[SlintComponent] = []
+        for ir_comp in ir_doc.components:
+            slint_components.append(
+                self._convert_component(
+                    ir_comp,
+                    symbols,
+                    ctx.imports,
+                    ctx.helpers,
+                    ctx.diagnostics,
+                )
+            )
+
+        app_prop_decls: list[SlintPropertyDecl] = []
+        app_cb_lines: list[str] = []
+        if has_reactive:
+            app_prop_decls, app_cb_lines = self._build_scope_declarations(
+                app_scope,
+                ir_doc.props,
+                ir_doc.state,
+                ir_doc.derived,
+                ir_doc.constants,
+                ir_doc.callbacks,
+                ctx,
+            )
+            ctx.callbacks.update(app_cb_lines)
+
         root_resp = self._translate_responsive(ir_doc.root, ctx)
         body_children = self._convert_container(
             ir_doc.root, ctx, skip_paint=True, responsive=root_resp
@@ -5096,13 +6996,17 @@ class SlintConverter:
                 window_props.append(
                     SlintProperty(prop_name, resolved_constraints[prop_name], "raw")
                 )
+        init_body_stmts = ["Palette.color-scheme = ColorScheme.light;"]
+        if has_reactive and ir_doc.init_actions:
+            init_body_stmts.extend(self._lower_actions(ir_doc.init_actions, ctx))
         window_handlers = [
             SlintHandler(
                 name="init",
-                body="Palette.color-scheme = ColorScheme.light;",
+                body=self._format_action_body(init_body_stmts),
             )
         ]
 
+        protected_app_refs = _collect_referenced_node_props(body_children, window_handlers)
         return SlintDocument(
             title=ir_doc.title,
             component_name="App",
@@ -5113,8 +7017,13 @@ class SlintConverter:
             ),
             handlers=window_handlers,
             children=_eliminate_redundant_properties_in_tree(
-                body_children, parent_element="Window"
+                body_children,
+                parent_element="Window",
+                protected_by_id=protected_app_refs,
             ),
             diagnostics=ctx.diagnostics,
             helper_components=[_HELPER_COMPONENTS[name] for name in sorted(ctx.helpers)],
+            structs=slint_structs,
+            components=slint_components,
+            property_decls=app_prop_decls,
         )

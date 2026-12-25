@@ -20,6 +20,301 @@ class Diagnostic:
     tag: str | None = None
 
 
+IRTypeKind = Literal[
+    "int",
+    "float",
+    "string",
+    "bool",
+    "color",
+    "length",
+    "image",
+    "list",
+    "struct",
+    "void",
+    "unknown",
+]
+
+
+@dataclass(frozen=True)
+class IRType:
+    """Framework-agnostic static type descriptor for reactive IR values."""
+
+    kind: IRTypeKind
+    element_type: IRType | None = None
+    struct_name: str | None = None
+
+    @classmethod
+    def int(cls) -> IRType:
+        return cls("int")
+
+    @classmethod
+    def float(cls) -> IRType:
+        return cls("float")
+
+    @classmethod
+    def string(cls) -> IRType:
+        return cls("string")
+
+    @classmethod
+    def bool(cls) -> IRType:
+        return cls("bool")
+
+    @classmethod
+    def color(cls) -> IRType:
+        return cls("color")
+
+    @classmethod
+    def length(cls) -> IRType:
+        return cls("length")
+
+    @classmethod
+    def image(cls) -> IRType:
+        return cls("image")
+
+    @classmethod
+    def list_of(cls, element_type: IRType) -> IRType:
+        return cls("list", element_type=element_type)
+
+    @classmethod
+    def struct_ref(cls, name: str) -> IRType:
+        return cls("struct", struct_name=name)
+
+    @classmethod
+    def void(cls) -> IRType:
+        return cls("void")
+
+    @classmethod
+    def unknown(cls) -> IRType:
+        return cls("unknown")
+
+
+@dataclass
+class IRStructField:
+    name: str
+    field_type: IRType
+    default_value: IRExpr | None = None
+
+
+@dataclass
+class IRStruct:
+    name: str
+    fields: list[IRStructField] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Typed Expression AST (framework-agnostic)
+# ---------------------------------------------------------------------------
+
+IRVarScope = Literal[
+    "state", "prop", "derived", "const", "loop_item", "loop_index", "event"
+]
+IRUnaryOp = Literal["!", "-"]
+IRBinaryOp = Literal[
+    "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||"
+]
+
+
+@dataclass
+class IRLiteralExpr:
+    value: int | float | str | bool | None
+    value_type: IRType
+
+
+@dataclass
+class IRAssetExpr:
+    path: str
+
+
+@dataclass
+class IRStructLiteralExpr:
+    struct_name: str
+    fields: dict[str, IRExpr] = field(default_factory=dict)
+
+
+@dataclass
+class IRListLiteralExpr:
+    items: list[IRExpr] = field(default_factory=list)
+    element_type: IRType | None = None
+
+
+@dataclass
+class IRVarRefExpr:
+    scope: IRVarScope
+    name: str
+    field_path: tuple[str, ...] = ()
+
+
+@dataclass
+class IRIndexExpr:
+    target: IRExpr
+    index: IRExpr
+
+
+@dataclass
+class IRUnaryExpr:
+    op: IRUnaryOp
+    operand: IRExpr
+
+
+@dataclass
+class IRBinaryExpr:
+    op: IRBinaryOp
+    left: IRExpr
+    right: IRExpr
+
+
+@dataclass
+class IRTernaryExpr:
+    condition: IRExpr
+    when_true: IRExpr
+    when_false: IRExpr
+
+
+@dataclass
+class IRTemplateExpr:
+    parts: list[str | IRExpr] = field(default_factory=list)
+
+
+@dataclass
+class IRCallExpr:
+    callee: str
+    args: list[IRExpr] = field(default_factory=list)
+
+
+@dataclass
+class IRUnsupportedExpr:
+    source: str
+    reason: str
+    fallback_type: IRType = field(default_factory=IRType.unknown)
+
+
+IRExpr = (
+    IRLiteralExpr
+    | IRAssetExpr
+    | IRStructLiteralExpr
+    | IRListLiteralExpr
+    | IRVarRefExpr
+    | IRIndexExpr
+    | IRUnaryExpr
+    | IRBinaryExpr
+    | IRTernaryExpr
+    | IRTemplateExpr
+    | IRCallExpr
+    | IRUnsupportedExpr
+)
+
+
+# ---------------------------------------------------------------------------
+# Imperative Actions (event handlers, init hooks)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class IRSetStateAction:
+    state_name: str
+    value: IRExpr
+
+
+@dataclass
+class IREmitCallbackAction:
+    callback_name: str
+    args: list[IRExpr] = field(default_factory=list)
+
+
+@dataclass
+class IRIfAction:
+    condition: IRExpr
+    then_actions: list[IRAction] = field(default_factory=list)
+    else_actions: list[IRAction] = field(default_factory=list)
+
+
+@dataclass
+class IRUnsupportedAction:
+    source: str
+    reason: str
+
+
+IRAction = IRSetStateAction | IREmitCallbackAction | IRIfAction | IRUnsupportedAction
+
+
+# ---------------------------------------------------------------------------
+# Component-level Declarations
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class IRStateDecl:
+    name: str
+    value_type: IRType
+    initial_value: IRExpr
+    visibility: Literal["in-out", "private", "out"] = "in-out"
+
+
+@dataclass
+class IRPropDecl:
+    name: str
+    value_type: IRType
+    default_value: IRExpr | None = None
+    visibility: Literal["in", "in-out", "out"] = "in"
+
+
+@dataclass
+class IRDerivedDecl:
+    name: str
+    value_type: IRType
+    expression: IRExpr
+    visibility: Literal["private", "out"] = "private"
+
+
+@dataclass
+class IRCallbackDecl:
+    name: str
+    param_types: list[IRType] = field(default_factory=list)
+    return_type: IRType | None = None
+
+
+@dataclass
+class IRConstDecl:
+    name: str
+    value_type: IRType
+    value: IRExpr
+
+
+# ---------------------------------------------------------------------------
+# UI Tree Nodes (static + reactive control flow & composition)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class IRConditionalNode:
+    condition: IRExpr
+    then_children: list[IRChild] = field(default_factory=list)
+    else_children: list[IRChild] = field(default_factory=list)
+
+
+@dataclass
+class IRRepeatNode:
+    iterable: IRExpr
+    item_name: str
+    template: IRChild
+    index_name: str | None = None
+    key_expr: IRExpr | None = None
+
+
+@dataclass
+class IRComponentInstance:
+    component_name: str
+    prop_bindings: dict[str, IRExpr] = field(default_factory=dict)
+    event_handlers: dict[str, list[IRAction]] = field(default_factory=dict)
+    children: list[IRChild] = field(default_factory=list)
+    styles: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class IRSlotNode:
+    """Placeholder representing child slot content passed to a component."""
+
+
 @dataclass
 class IRNode:
     tag: str
@@ -28,9 +323,33 @@ class IRNode:
     attributes: dict[str, str] = field(default_factory=dict)
     styles: dict[str, str] = field(default_factory=dict)
     text: str = ""
-    children: list[IRNode] = field(default_factory=list)
+    children: list[IRChild] = field(default_factory=list)
     responsive_styles: list[tuple[str, dict[str, str]]] = field(default_factory=list)
     state_styles: dict[str, dict[str, str]] = field(default_factory=dict)
+    dynamic_text: IRExpr | None = None
+    dynamic_attributes: dict[str, IRExpr] = field(default_factory=dict)
+    dynamic_classes: list[tuple[IRExpr, list[str]]] = field(default_factory=list)
+    dynamic_styles: dict[str, IRExpr] = field(default_factory=dict)
+    conditional_styles: list[tuple[IRExpr, dict[str, str]]] = field(default_factory=list)
+    events: dict[str, list[IRAction]] = field(default_factory=dict)
+
+
+IRChild = (
+    IRNode | IRConditionalNode | IRRepeatNode | IRComponentInstance | IRSlotNode
+)
+
+
+@dataclass
+class IRComponent:
+    name: str
+    root: IRNode
+    props: list[IRPropDecl] = field(default_factory=list)
+    state: list[IRStateDecl] = field(default_factory=list)
+    derived: list[IRDerivedDecl] = field(default_factory=list)
+    callbacks: list[IRCallbackDecl] = field(default_factory=list)
+    constants: list[IRConstDecl] = field(default_factory=list)
+    init_actions: list[IRAction] = field(default_factory=list)
+    exported: bool = False
 
 
 @dataclass
@@ -38,3 +357,11 @@ class IRDocument:
     title: str
     root: IRNode
     diagnostics: list[Diagnostic] = field(default_factory=list)
+    structs: list[IRStruct] = field(default_factory=list)
+    components: list[IRComponent] = field(default_factory=list)
+    state: list[IRStateDecl] = field(default_factory=list)
+    props: list[IRPropDecl] = field(default_factory=list)
+    derived: list[IRDerivedDecl] = field(default_factory=list)
+    callbacks: list[IRCallbackDecl] = field(default_factory=list)
+    constants: list[IRConstDecl] = field(default_factory=list)
+    init_actions: list[IRAction] = field(default_factory=list)

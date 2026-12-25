@@ -6,8 +6,10 @@ from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from .css import (
     INHERITED_PROPERTIES,
+    IRStyleNode,
     MediaRule,
     apply_box_sizing,
+    build_ir_style_node,
     compute_media_styles,
     compute_raw_styles,
     compute_state_styles,
@@ -15,10 +17,18 @@ from .css import (
     extract_root_vars,
     load_all_styles_with_media,
     normalize_length_values,
+    parse_css_with_media,
     parse_px,
     resolve_var_references,
 )
-from .ir import ConversionStrategy, Diagnostic, IRDocument, IRNode
+from .ir import (
+    ConversionStrategy,
+    Diagnostic,
+    IRConditionalNode,
+    IRDocument,
+    IRNode,
+    IRRepeatNode,
+)
 from .registry import Registry, strategy_for_role
 
 _SHORTHAND_LONGHANDS: dict[str, tuple[str, ...]] = {
@@ -434,3 +444,226 @@ def parse_file(
         base_dir=path.parent,
         registry=registry,
     )
+
+
+def _style_ir_children(
+    children: list,
+    style_children_map: dict[int, IRStyleNode],
+    rules: list[tuple[str, dict[str, str]]],
+    media_rules: list[MediaRule],
+    registry: Registry,
+    inherited_styles: dict[str, str],
+    inherited_vars: dict[str, str],
+    root_font_size: float,
+    parent_font_size: float,
+    diagnostics: list[Diagnostic],
+    parent_styles: dict[str, str] | None = None,
+) -> None:
+    for child in children:
+        if isinstance(child, IRNode):
+            if child.role == "text_node":
+                continue
+            s_node = style_children_map.get(id(child))
+            if s_node is None:
+                continue
+            _style_ir_subtree(
+                s_node,
+                style_children_map,
+                rules,
+                media_rules,
+                registry,
+                inherited_styles,
+                inherited_vars,
+                root_font_size,
+                parent_font_size,
+                diagnostics,
+                parent_styles=parent_styles,
+            )
+        elif isinstance(child, IRConditionalNode):
+            _style_ir_children(
+                child.then_children,
+                style_children_map,
+                rules,
+                media_rules,
+                registry,
+                inherited_styles,
+                inherited_vars,
+                root_font_size,
+                parent_font_size,
+                diagnostics,
+                parent_styles=parent_styles,
+            )
+            _style_ir_children(
+                child.else_children,
+                style_children_map,
+                rules,
+                media_rules,
+                registry,
+                inherited_styles,
+                inherited_vars,
+                root_font_size,
+                parent_font_size,
+                diagnostics,
+                parent_styles=parent_styles,
+            )
+        elif isinstance(child, IRRepeatNode):
+            _style_ir_children(
+                [child.template],
+                style_children_map,
+                rules,
+                media_rules,
+                registry,
+                inherited_styles,
+                inherited_vars,
+                root_font_size,
+                parent_font_size,
+                diagnostics,
+                parent_styles=parent_styles,
+            )
+
+
+def _index_ir_style_tree(
+    style_node: IRStyleNode, out: dict[int, IRStyleNode]
+) -> None:
+    out[id(style_node.node)] = style_node
+    for child_s in style_node.child_elements:
+        if isinstance(child_s, IRStyleNode):
+            _index_ir_style_tree(child_s, out)
+
+
+def _style_ir_subtree(
+    style_node: IRStyleNode,
+    style_children_map: dict[int, IRStyleNode],
+    rules: list[tuple[str, dict[str, str]]],
+    media_rules: list[MediaRule],
+    registry: Registry,
+    inherited_styles: dict[str, str],
+    inherited_vars: dict[str, str],
+    root_font_size: float,
+    parent_font_size: float,
+    diagnostics: list[Diagnostic],
+    parent_styles: dict[str, str] | None = None,
+) -> None:
+    node = style_node.node
+    spec = registry.get_element(node.tag)
+    defaults = spec.get("defaults", {}) if spec else {}
+
+    raw_own = compute_raw_styles(style_node, rules)
+    node_vars = dict(inherited_vars)
+    for prop, val in raw_own.items():
+        if prop.startswith("--"):
+            node_vars[prop] = val
+
+    styles, next_inherited, current_fs = _resolve_node_styles(
+        defaults=defaults,
+        raw_own=raw_own,
+        inherited_styles=inherited_styles,
+        custom_vars=node_vars,
+        root_font_size=root_font_size,
+        parent_font_size=parent_font_size,
+        diagnostics=diagnostics,
+        tag_name=node.tag,
+        parent_styles=parent_styles,
+    )
+    node.styles = styles
+
+    raw_media = compute_media_styles(style_node, media_rules)
+    node.responsive_styles = _resolve_media_styles(
+        raw_media=raw_media,
+        base_vars=node_vars,
+        root_font_size=root_font_size,
+        current_font_size=current_fs,
+        parent_font_size=parent_font_size,
+        diagnostics=diagnostics,
+        tag_name=node.tag,
+        base_styles=styles,
+    )
+
+    raw_states = compute_state_styles(style_node, rules)
+    node.state_styles = _resolve_state_styles(
+        raw_states=raw_states,
+        base_vars=node_vars,
+        root_font_size=root_font_size,
+        current_font_size=current_fs,
+        parent_font_size=parent_font_size,
+        diagnostics=diagnostics,
+        tag_name=node.tag,
+    )
+
+    if node.dynamic_classes:
+        conditional: list[tuple] = []
+        for cond_expr, extra_cls in node.dynamic_classes:
+            if not extra_cls:
+                continue
+            alt_style_node = style_node.with_extra_classes(extra_cls)
+            alt_raw = compute_raw_styles(alt_style_node, rules)
+            alt_vars = dict(inherited_vars)
+            for prop, val in alt_raw.items():
+                if prop.startswith("--"):
+                    alt_vars[prop] = val
+            alt_styles, _, _ = _resolve_node_styles(
+                defaults=defaults,
+                raw_own=alt_raw,
+                inherited_styles=inherited_styles,
+                custom_vars=alt_vars,
+                root_font_size=root_font_size,
+                parent_font_size=parent_font_size,
+                diagnostics=diagnostics,
+                tag_name=node.tag,
+                parent_styles=parent_styles,
+            )
+            diff = {k: v for k, v in alt_styles.items() if styles.get(k) != v}
+            if diff:
+                conditional.append((cond_expr, diff))
+        node.conditional_styles = conditional
+
+    _style_ir_children(
+        node.children,
+        style_children_map,
+        rules,
+        media_rules,
+        registry,
+        next_inherited,
+        node_vars,
+        root_font_size,
+        current_fs,
+        diagnostics,
+        parent_styles=styles,
+    )
+
+
+def apply_css_to_ir(
+    ir_doc: IRDocument,
+    css_text: str,
+    registry: Registry | None = None,
+) -> IRDocument:
+    """Resolve CSS rules onto an IRDocument (and its components) using IRStyleNode."""
+    reg = registry or Registry()
+    rules, media_rules = parse_css_with_media(css_text)
+    root_vars = extract_root_vars(rules)
+    root_font_size = 16.0
+    if "font-size" in root_vars:
+        parsed_fs = parse_px(root_vars["font-size"], 16.0, 16.0)
+        if parsed_fs is not None:
+            root_font_size = parsed_fs
+
+    roots: list[IRNode] = [ir_doc.root]
+    roots.extend(comp.root for comp in ir_doc.components)
+
+    for root_node in roots:
+        style_root = build_ir_style_node(root_node)
+        style_map: dict[int, IRStyleNode] = {}
+        _index_ir_style_tree(style_root, style_map)
+        _style_ir_subtree(
+            style_root,
+            style_map,
+            rules,
+            media_rules,
+            reg,
+            inherited_styles={},
+            inherited_vars=dict(root_vars),
+            root_font_size=root_font_size,
+            parent_font_size=root_font_size,
+            diagnostics=ir_doc.diagnostics,
+        )
+    return ir_doc

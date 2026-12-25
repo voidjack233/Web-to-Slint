@@ -3,8 +3,11 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 from bs4 import BeautifulSoup, Tag
+
+from .ir import IRConditionalNode, IRNode, IRRepeatNode
 
 INHERITED_PROPERTIES: frozenset[str] = frozenset(
     {
@@ -967,14 +970,213 @@ def _match_nth(expr: str, index_1based: int) -> bool:
     return diff % a == 0 and (diff // a) >= 0
 
 
-def _match_structural_pseudo(tag: Tag, pseudo: str) -> bool:
-    parent = tag.parent
-    if not isinstance(parent, Tag):
+class StyleNode(Protocol):
+    """Framework-agnostic element interface for CSS selector matching."""
+
+    @property
+    def tag_name(self) -> str: ...
+
+    @property
+    def element_id(self) -> str | None: ...
+
+    @property
+    def classes(self) -> tuple[str, ...]: ...
+
+    @property
+    def inline_style(self) -> str | None: ...
+
+    @property
+    def parent_element(self) -> StyleNode | None: ...
+
+    @property
+    def child_elements(self) -> tuple[StyleNode, ...]: ...
+
+    @property
+    def has_non_empty_content(self) -> bool: ...
+
+    @property
+    def node_identity(self) -> int: ...
+
+
+class Bs4StyleNode:
+    """StyleNode adapter backed by a BeautifulSoup Tag."""
+
+    __slots__ = ("_tag",)
+
+    def __init__(self, tag: Tag) -> None:
+        self._tag = tag
+
+    @property
+    def tag_name(self) -> str:
+        return self._tag.name or ""
+
+    @property
+    def element_id(self) -> str | None:
+        val = self._tag.get("id")
+        if val is None:
+            return None
+        return str(val)
+
+    @property
+    def classes(self) -> tuple[str, ...]:
+        val = self._tag.get("class")
+        if not val:
+            return ()
+        if isinstance(val, (list, tuple)):
+            return tuple(str(c) for c in val)
+        return tuple(str(val).split())
+
+    @property
+    def inline_style(self) -> str | None:
+        val = self._tag.get("style")
+        return str(val) if val else None
+
+    @property
+    def parent_element(self) -> StyleNode | None:
+        parent = self._tag.parent
+        return Bs4StyleNode(parent) if isinstance(parent, Tag) else None
+
+    @property
+    def child_elements(self) -> tuple[StyleNode, ...]:
+        return tuple(Bs4StyleNode(c) for c in self._tag.children if isinstance(c, Tag))
+
+    @property
+    def has_non_empty_content(self) -> bool:
+        return any(
+            isinstance(c, Tag) or (isinstance(c, str) and c.strip())
+            for c in self._tag.children
+        )
+
+    @property
+    def node_identity(self) -> int:
+        return id(self._tag)
+
+
+class IRStyleNode:
+    """StyleNode adapter backed by an IRNode (with optional overlaid classes)."""
+
+    __slots__ = ("node", "_parent", "_children", "_extra_classes")
+
+    def __init__(
+        self,
+        node: IRNode,
+        parent: IRStyleNode | None = None,
+        children: tuple[IRStyleNode, ...] = (),
+        extra_classes: tuple[str, ...] = (),
+    ) -> None:
+        self.node = node
+        self._parent = parent
+        self._children = children
+        self._extra_classes = extra_classes
+
+    @property
+    def tag_name(self) -> str:
+        return self.node.tag
+
+    @property
+    def element_id(self) -> str | None:
+        val = self.node.attributes.get("id")
+        return val if val is not None else None
+
+    @property
+    def classes(self) -> tuple[str, ...]:
+        base = self.node.attributes.get("class", "")
+        base_tokens = tuple(base.split()) if base else ()
+        if not self._extra_classes:
+            return base_tokens
+        seen = set(base_tokens)
+        merged = list(base_tokens)
+        for cls in self._extra_classes:
+            if cls and cls not in seen:
+                merged.append(cls)
+                seen.add(cls)
+        return tuple(merged)
+
+    @property
+    def inline_style(self) -> str | None:
+        val = self.node.attributes.get("style")
+        return val if val else None
+
+    @property
+    def parent_element(self) -> StyleNode | None:
+        return self._parent
+
+    @property
+    def child_elements(self) -> tuple[StyleNode, ...]:
+        return self._children
+
+    @property
+    def has_non_empty_content(self) -> bool:
+        return (
+            bool(self.node.children)
+            or bool(self.node.text.strip())
+            or (self.node.dynamic_text is not None)
+        )
+
+    @property
+    def node_identity(self) -> int:
+        return id(self.node)
+
+    def with_extra_classes(self, extra: list[str] | tuple[str, ...]) -> IRStyleNode:
+        return IRStyleNode(
+            self.node,
+            parent=self._parent,
+            children=self._children,
+            extra_classes=self._extra_classes + tuple(extra),
+        )
+
+
+def _collect_ir_child_style_nodes(
+    children: list, parent_style: IRStyleNode
+) -> list[IRStyleNode]:
+    collected: list[IRStyleNode] = []
+    for child in children:
+        if isinstance(child, IRNode):
+            if child.role == "text_node":
+                continue
+            collected.append(build_ir_style_node(child, parent=parent_style))
+        elif isinstance(child, IRConditionalNode):
+            collected.extend(
+                _collect_ir_child_style_nodes(child.then_children, parent_style)
+            )
+            collected.extend(
+                _collect_ir_child_style_nodes(child.else_children, parent_style)
+            )
+        elif isinstance(child, IRRepeatNode):
+            collected.extend(
+                _collect_ir_child_style_nodes([child.template], parent_style)
+            )
+    return collected
+
+
+def build_ir_style_node(
+    node: IRNode, parent: IRStyleNode | None = None
+) -> IRStyleNode:
+    """Build an IRStyleNode tree mirroring an IRNode subtree."""
+    style_node = IRStyleNode(node, parent=parent)
+    child_nodes = _collect_ir_child_style_nodes(node.children, style_node)
+    style_node._children = tuple(child_nodes)
+    return style_node
+
+
+def _as_style_node(tag: Tag | StyleNode) -> StyleNode:
+    if isinstance(tag, Tag):
+        return Bs4StyleNode(tag)
+    return tag
+
+
+def _match_structural_pseudo(tag: Tag | StyleNode, pseudo: str) -> bool:
+    node = _as_style_node(tag)
+    parent = node.parent_element
+    if parent is None:
         return False
-    siblings = [c for c in parent.children if isinstance(c, Tag)]
-    if tag not in siblings:
+    siblings = parent.child_elements
+    idx = next(
+        (i for i, s in enumerate(siblings) if s.node_identity == node.node_identity),
+        None,
+    )
+    if idx is None:
         return False
-    idx = siblings.index(tag)
 
     low = pseudo.strip().lower()
     if low == "first-child":
@@ -984,28 +1186,26 @@ def _match_structural_pseudo(tag: Tag, pseudo: str) -> bool:
     if low == "only-child":
         return len(siblings) == 1
     if low == "first-of-type":
-        same = [c for c in siblings if c.name == tag.name]
-        return bool(same) and same[0] is tag
+        same = [c for c in siblings if c.tag_name == node.tag_name]
+        return bool(same) and same[0].node_identity == node.node_identity
     if low == "last-of-type":
-        same = [c for c in siblings if c.name == tag.name]
-        return bool(same) and same[-1] is tag
+        same = [c for c in siblings if c.tag_name == node.tag_name]
+        return bool(same) and same[-1].node_identity == node.node_identity
     if low == "empty":
-        return not any(
-            isinstance(c, Tag) or (isinstance(c, str) and c.strip())
-            for c in tag.children
-        )
+        return not node.has_non_empty_content
     if low.startswith("nth-child(") and low.endswith(")"):
         return _match_nth(low[10:-1], idx + 1)
     return False
 
 
-def _match_compound(tag: Tag, part: str) -> tuple[int, int, int] | None:
+def _match_compound(tag: Tag | StyleNode, part: str) -> tuple[int, int, int] | None:
     """Match a compound selector like 'div.card#main:last-child' -> (ids, classes, tags) or None."""
-    if not isinstance(tag, Tag) or not tag.name:
+    node = _as_style_node(tag)
+    if not node.tag_name:
         return None
 
     if part == ":root":
-        return (0, 1, 0) if tag.name == "html" else None
+        return (0, 1, 0) if node.tag_name == "html" else None
 
     if "::" in part:
         return None
@@ -1042,26 +1242,27 @@ def _match_compound(tag: Tag, part: str) -> tuple[int, int, int] | None:
         tokens = re.findall(r"([#.]?[a-zA-Z0-9_-]+|\*)", base)
         if not tokens or "".join(tokens) != base:
             return None
+        node_classes = node.classes
         for tok in tokens:
             if tok == "*":
                 continue
             elif tok.startswith("#"):
-                if tag.get("id") != tok[1:]:
+                if node.element_id != tok[1:]:
                     return None
                 ids += 1
             elif tok.startswith("."):
-                if tok[1:] not in (tag.get("class") or []):
+                if tok[1:] not in node_classes:
                     return None
                 classes += 1
             else:
-                if tag.name != tok:
+                if node.tag_name != tok:
                     return None
                 tags += 1
     elif not pseudos:
         return None
 
     for pseudo in pseudos:
-        if not _match_structural_pseudo(tag, pseudo):
+        if not _match_structural_pseudo(node, pseudo):
             return None
         classes += 1
 
@@ -1106,34 +1307,35 @@ def _tokenize_selector_chain(selector: str) -> list[tuple[str, str]]:
     return tokens
 
 
-def _specificity(tag: Tag, selector: str) -> tuple[int, int, int] | None:
+def _specificity(tag: Tag | StyleNode, selector: str) -> tuple[int, int, int] | None:
     """Match simple, compound, descendant, child ('>'), and structural pseudo selectors."""
+    node = _as_style_node(tag)
     chain = _tokenize_selector_chain(selector)
     if not chain:
         return None
 
-    last_spec = _match_compound(tag, chain[-1][1])
+    last_spec = _match_compound(node, chain[-1][1])
     if last_spec is None:
         return None
 
     tot_id, tot_cls, tot_tag = last_spec
-    current = tag.parent
+    current = node.parent_element
     next_comb = chain[-1][0]
 
     for comb, part in reversed(chain[:-1]):
         matched_spec: tuple[int, int, int] | None = None
         if next_comb == ">":
-            if isinstance(current, Tag):
+            if current is not None:
                 matched_spec = _match_compound(current, part)
-                current = current.parent
+                current = current.parent_element
         else:
-            while isinstance(current, Tag):
+            while current is not None:
                 s = _match_compound(current, part)
                 if s is not None:
                     matched_spec = s
-                    current = current.parent
+                    current = current.parent_element
                     break
-                current = current.parent
+                current = current.parent_element
         if matched_spec is None:
             return None
         tot_id += matched_spec[0]
@@ -1144,10 +1346,13 @@ def _specificity(tag: Tag, selector: str) -> tuple[int, int, int] | None:
     return (tot_id, tot_cls, tot_tag)
 
 
-def compute_styles(tag: Tag, rules: list[tuple[str, dict[str, str]]]) -> dict[str, str]:
+def compute_styles(
+    tag: Tag | StyleNode, rules: list[tuple[str, dict[str, str]]]
+) -> dict[str, str]:
+    node = _as_style_node(tag)
     matched: list[tuple[tuple[int, int, int], int, dict[str, str]]] = []
     for index, (selector, decls) in enumerate(rules):
-        spec = _specificity(tag, selector)
+        spec = _specificity(node, selector)
         if spec is not None:
             matched.append((spec, index, decls))
 
@@ -1157,17 +1362,20 @@ def compute_styles(tag: Tag, rules: list[tuple[str, dict[str, str]]]) -> dict[st
     for _, _, decls in matched:
         final_styles.update(decls)
 
-    if tag.get("style"):
-        final_styles.update(parse_declarations(tag["style"]))
+    if node.inline_style:
+        final_styles.update(parse_declarations(node.inline_style))
 
     return expand_shorthands(final_styles)
 
 
-def compute_raw_styles(tag: Tag, rules: list[tuple[str, dict[str, str]]]) -> dict[str, str]:
+def compute_raw_styles(
+    tag: Tag | StyleNode, rules: list[tuple[str, dict[str, str]]]
+) -> dict[str, str]:
     """Compute matched CSS declarations (including custom properties) before expansion."""
+    node = _as_style_node(tag)
     matched: list[tuple[tuple[int, int, int], int, dict[str, str]]] = []
     for index, (selector, decls) in enumerate(rules):
-        spec = _specificity(tag, selector)
+        spec = _specificity(node, selector)
         if spec is not None:
             matched.append((spec, index, decls))
 
@@ -1177,21 +1385,22 @@ def compute_raw_styles(tag: Tag, rules: list[tuple[str, dict[str, str]]]) -> dic
     for _, _, decls in matched:
         final_styles.update(decls)
 
-    if tag.get("style"):
-        final_styles.update(parse_declarations(tag["style"]))
+    if node.inline_style:
+        final_styles.update(parse_declarations(node.inline_style))
 
     return final_styles
 
 
 def compute_state_styles(
-    tag: Tag, rules: list[tuple[str, dict[str, str]]]
+    tag: Tag | StyleNode, rules: list[tuple[str, dict[str, str]]]
 ) -> dict[str, dict[str, str]]:
     """Compute matched raw declarations for interactive (:hover/:focus) and progress pseudo-elements."""
+    node = _as_style_node(tag)
     # Compute base cascade rank per expanded property so :hover/:focus cannot
     # override higher-specificity or later equal-specificity base rules (e.g. .nav-link.active).
     base_rank: dict[str, tuple[tuple[int, int, int], int]] = {}
     for index, (selector, decls) in enumerate(rules):
-        spec = _specificity(tag, selector)
+        spec = _specificity(node, selector)
         if spec is None:
             continue
         rank = (spec, index)
@@ -1199,9 +1408,9 @@ def compute_state_styles(
             prev = base_rank.get(prop)
             if prev is None or rank >= prev:
                 base_rank[prop] = rank
-    if tag.get("style"):
+    if node.inline_style:
         inline_rank = ((1000, 0, 0), len(rules))
-        for prop in expand_shorthands(parse_declarations(tag["style"])):
+        for prop in expand_shorthands(parse_declarations(node.inline_style)):
             base_rank[prop] = inline_rank
 
     grouped: dict[str, list[tuple[tuple[int, int, int], int, dict[str, str]]]] = {}
@@ -1212,7 +1421,7 @@ def compute_state_styles(
                 base_sel = stripped[: -len(suffix)].strip()
                 if not base_sel:
                     break
-                spec = _specificity(tag, base_sel)
+                spec = _specificity(node, base_sel)
                 if spec is not None:
                     eff_spec = (
                         (spec[0], spec[1] + 1, spec[2])
@@ -1241,15 +1450,16 @@ def compute_state_styles(
 
 
 def compute_media_styles(
-    tag: Tag, media_rules: list[MediaRule]
+    tag: Tag | StyleNode, media_rules: list[MediaRule]
 ) -> list[tuple[str, dict[str, str]]]:
     """Return ordered (condition, raw_declarations) pairs matching tag."""
     if not media_rules:
         return []
+    node = _as_style_node(tag)
     cond_order: list[str] = []
     grouped: dict[str, list[tuple[tuple[int, int, int], int, dict[str, str]]]] = {}
     for index, mrule in enumerate(media_rules):
-        spec = _specificity(tag, mrule.selector)
+        spec = _specificity(node, mrule.selector)
         if spec is not None:
             if mrule.condition not in grouped:
                 cond_order.append(mrule.condition)

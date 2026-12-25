@@ -24,6 +24,7 @@ __all__ = [
     "WindowConstraints",
     "compile_file",
     "compile_html",
+    "compile_ir",
     "translate",
 ]
 
@@ -34,6 +35,24 @@ class CompileResult:
     slint_doc: SlintDocument
     code: str
     diagnostics: list[Diagnostic]
+
+
+def compile_ir(
+    ir_doc: IRDocument,
+    registry: Registry | None = None,
+    window_constraints: WindowConstraints | None = None,
+) -> CompileResult:
+    reg = registry or Registry()
+    slint_doc = SlintConverter(
+        registry=reg, window_constraints=window_constraints
+    ).convert(ir_doc)
+    code = emit_slint(slint_doc)
+    return CompileResult(
+        ir=ir_doc,
+        slint_doc=slint_doc,
+        code=code,
+        diagnostics=slint_doc.diagnostics,
+    )
 
 
 def compile_html(
