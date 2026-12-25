@@ -97,19 +97,104 @@ class _RuntimeInfo:
     all_runtime_vars: set[str]
 
 
+def _ast_contains_modulepreload_markers(node: Any) -> bool:
+    has_mp = False
+    has_rel = False
+    has_ce = False
+
+    def _walk(n: Any) -> None:
+        nonlocal has_mp, has_rel, has_ce
+        if has_mp and has_rel and has_ce:
+            return
+        if n.type == "string":
+            raw = _node_text(n)
+            if raw.strip("'\"`") == "modulepreload":
+                has_mp = True
+        elif n.type == "template_string":
+            raw = _node_text(n)
+            if raw.strip("`") == "modulepreload":
+                has_mp = True
+        elif n.type == "member_expression":
+            prop = n.child_by_field_name("property")
+            if prop is not None:
+                p_txt = _node_text(prop)
+                if p_txt == "relList":
+                    has_rel = True
+                elif p_txt == "createElement":
+                    has_ce = True
+        for ch in n.named_children:
+            _walk(ch)
+
+    _walk(node)
+    return has_mp and has_rel and has_ce
+
+
 def _is_modulepreload_polyfill(stmt_node: Any, raw_text: str) -> bool:
     if stmt_node.type != "expression_statement":
         return False
-    inner = next((c for c in stmt_node.named_children if c.type != "comment"), None)
+    inner = _unwrap_parens(next((c for c in stmt_node.named_children if c.type != "comment"), None))
     if inner is None or inner.type != "call_expression":
         return False
-    return "modulepreload" in raw_text and "relList" in raw_text and "createElement" in raw_text
+    args = inner.child_by_field_name("arguments")
+    if args is not None and any(c.type != "comment" for c in args.named_children):
+        return False
+    callee = _unwrap_parens(inner.child_by_field_name("function"))
+    if callee is None or callee.type not in ("function_expression", "arrow_function"):
+        return False
+    return _ast_contains_modulepreload_markers(callee)
 
 
 def _is_cjs_wrapper_helper(init_node: Any, raw_text: str) -> bool:
-    if init_node is None or init_node.type not in ("arrow_function", "function_expression"):
+    fn = _unwrap_parens(init_node)
+    if fn is None or fn.type not in ("arrow_function", "function_expression"):
         return False
-    return "exports" in raw_text and ".exports" in raw_text and len(raw_text) < 260
+    if len(raw_text) >= 260:
+        return False
+    params_node = fn.child_by_field_name("parameters")
+    if params_node is not None:
+        param_count = len([c for c in params_node.named_children if c.type != "comment"])
+        if param_count < 1 or param_count > 2:
+            return False
+    body = _unwrap_parens(fn.child_by_field_name("body"))
+    if body is None:
+        return False
+    # Must return a 0-arg lazy thunk function.
+    returned_thunk: Any | None = None
+    if body.type in ("arrow_function", "function_expression"):
+        returned_thunk = body
+    elif body.type == "statement_block":
+        for ch in body.named_children:
+            if ch.type == "return_statement" and ch.named_children:
+                cand = _unwrap_parens(ch.named_children[0])
+                if cand is not None and cand.type in ("arrow_function", "function_expression"):
+                    returned_thunk = cand
+                    break
+    if returned_thunk is None:
+        return False
+    rt_params = returned_thunk.child_by_field_name("parameters")
+    if rt_params is not None and any(c.type != "comment" for c in rt_params.named_children):
+        return False
+    # Must allocate `{ exports: {} }` and access `.exports`.
+    has_exports_obj = False
+    has_exports_member = False
+
+    def _walk(n: Any) -> None:
+        nonlocal has_exports_obj, has_exports_member
+        if n.type == "object":
+            for pair in n.named_children:
+                if pair.type == "pair":
+                    k = pair.child_by_field_name("key")
+                    if k is not None and _node_text(k).strip("'\"") == "exports":
+                        has_exports_obj = True
+        elif n.type == "member_expression":
+            prop = n.child_by_field_name("property")
+            if prop is not None and _node_text(prop) == "exports":
+                has_exports_member = True
+        for ch in n.named_children:
+            _walk(ch)
+
+    _walk(returned_thunk)
+    return has_exports_obj and has_exports_member
 
 
 def _unwrap_parens(node: Any) -> Any:
@@ -121,8 +206,31 @@ def _unwrap_parens(node: Any) -> Any:
     return node
 
 
+def _collect_local_decls_in_block(block_node: Any) -> set[str]:
+    names: set[str] = set()
+    if block_node is None:
+        return names
+
+    def _walk(n: Any, is_root: bool = False) -> None:
+        if not is_root and n.type in ("function_declaration", "function_expression", "arrow_function"):
+            if n.type == "function_declaration":
+                nm = n.child_by_field_name("name")
+                if nm is not None:
+                    names.add(_node_text(nm))
+            return
+        if n.type == "variable_declarator":
+            nm = n.child_by_field_name("name")
+            if nm is not None and nm.type == "identifier":
+                names.add(_node_text(nm))
+        for ch in n.named_children:
+            _walk(ch, False)
+
+    _walk(block_node, True)
+    return names
+
+
 def _extract_exports_call_target(thunk_call_node: Any, declarator_names: set[str]) -> str | None:
-    """For `W((e, mod) => { ... mod.exports = target(); })`, return `target` if it's a top-level var."""
+    """For `W((e, mod) => { ... mod.exports = target(); })`, return `target` if it's an unshadowed 0-arg call."""
     args_node = thunk_call_node.child_by_field_name("arguments")
     if args_node is None or not args_node.named_children:
         return None
@@ -131,18 +239,25 @@ def _extract_exports_call_target(thunk_call_node: Any, declarator_names: set[str
         return None
     params_node = fn.child_by_field_name("parameters")
     mod_param: str | None = None
-    if params_node is not None and len(params_node.named_children) >= 2:
-        p1 = params_node.named_children[1]
-        if p1.type == "identifier":
-            mod_param = _node_text(p1)
+    param_names: set[str] = set()
+    if params_node is not None:
+        for i, p in enumerate(params_node.named_children):
+            if p.type == "identifier":
+                pn = _node_text(p)
+                param_names.add(pn)
+                if i == 1:
+                    mod_param = pn
     if mod_param is None:
         return None
     body = fn.child_by_field_name("body")
     if body is None:
         return None
+    shadowed = param_names | _collect_local_decls_in_block(body)
     found: list[str] = []
 
     def _walk(n: Any) -> None:
+        if n.type in ("function_declaration", "function_expression", "arrow_function"):
+            return
         if n.type == "assignment_expression":
             left = n.child_by_field_name("left")
             right = n.child_by_field_name("right")
@@ -155,8 +270,11 @@ def _extract_exports_call_target(thunk_call_node: Any, declarator_names: set[str
                 obj = left.child_by_field_name("object")
                 prop = left.child_by_field_name("property")
                 callee = right.child_by_field_name("function")
+                r_args = right.child_by_field_name("arguments")
+                zero_args = r_args is None or not any(c.type != "comment" for c in r_args.named_children)
                 if (
-                    obj is not None
+                    zero_args
+                    and obj is not None
                     and obj.type == "identifier"
                     and _node_text(obj) == mod_param
                     and prop is not None
@@ -165,7 +283,7 @@ def _extract_exports_call_target(thunk_call_node: Any, declarator_names: set[str
                     and callee.type == "identifier"
                 ):
                     nm = _node_text(callee)
-                    if nm in declarator_names:
+                    if nm in declarator_names and nm not in shadowed:
                         found.append(nm)
         for ch in n.named_children:
             _walk(ch)
@@ -174,9 +292,71 @@ def _extract_exports_call_target(thunk_call_node: Any, declarator_names: set[str
     return found[-1] if len(found) == 1 else None
 
 
+def _inspect_cjs_thunk_exports(thunk_call_node: Any) -> tuple[set[str], set[str]]:
+    """Return (exported_props, symbol_for_args) found at a CJS thunk's module top level."""
+    exported_props: set[str] = set()
+    symbol_for_args: set[str] = set()
+    args_node = thunk_call_node.child_by_field_name("arguments")
+    if args_node is None or not args_node.named_children:
+        return exported_props, symbol_for_args
+    fn = _unwrap_parens(args_node.named_children[0])
+    if fn is None or fn.type not in ("arrow_function", "function_expression"):
+        return exported_props, symbol_for_args
+    params_node = fn.child_by_field_name("parameters")
+    exports_param: str | None = None
+    if params_node is not None and params_node.named_children:
+        p0 = params_node.named_children[0]
+        if p0.type == "identifier":
+            exports_param = _node_text(p0)
+    elif fn.type == "arrow_function":
+        p_single = fn.child_by_field_name("parameter")
+        if p_single is not None and p_single.type == "identifier":
+            exports_param = _node_text(p_single)
+    body = fn.child_by_field_name("body")
+    if body is None:
+        return exported_props, symbol_for_args
+
+    def _walk(n: Any) -> None:
+        # STOP at nested function boundaries so shadowed inner params cannot false-match.
+        if n.type in ("function_declaration", "function_expression", "arrow_function"):
+            return
+        if exports_param is not None and n.type == "assignment_expression":
+            left = n.child_by_field_name("left")
+            if left is not None and left.type == "member_expression":
+                obj = left.child_by_field_name("object")
+                prop = left.child_by_field_name("property")
+                if (
+                    obj is not None
+                    and obj.type == "identifier"
+                    and _node_text(obj) == exports_param
+                    and prop is not None
+                ):
+                    exported_props.add(_node_text(prop))
+        elif n.type == "call_expression":
+            callee = n.child_by_field_name("function")
+            c_args = n.child_by_field_name("arguments")
+            if callee is not None and callee.type == "member_expression" and c_args is not None:
+                c_obj = callee.child_by_field_name("object")
+                c_prop = callee.child_by_field_name("property")
+                if (
+                    c_obj is not None
+                    and c_obj.type == "identifier"
+                    and _node_text(c_obj) == "Symbol"
+                    and c_prop is not None
+                    and _node_text(c_prop) == "for"
+                ):
+                    named_args = [c for c in c_args.named_children if c.type != "comment"]
+                    if len(named_args) == 1 and named_args[0].type in ("string", "template_string"):
+                        symbol_for_args.add(_node_text(named_args[0]).strip("'\"`"))
+        for ch in n.named_children:
+            _walk(ch)
+
+    _walk(body)
+    return exported_props, symbol_for_args
+
+
 def _collect_thunk_header_deps(thunk_call_node: Any, cjs_thunk_names: set[str]) -> set[str]:
-    """Collect top-level CJS thunk calls made at module top-level inside a thunk body
-    (e.g. `var T = i(), t = n(), r = o();`), avoiding shadowed local identifiers."""
+    """Collect unshadowed 0-arg CJS thunk calls at module top-level inside a thunk body."""
     deps: set[str] = set()
     args_node = thunk_call_node.child_by_field_name("arguments")
     if args_node is None or not args_node.named_children:
@@ -187,21 +367,45 @@ def _collect_thunk_header_deps(thunk_call_node: Any, cjs_thunk_names: set[str]) 
     body = fn.child_by_field_name("body")
     if body is None or body.type != "statement_block":
         return deps
-    for st in body.named_children:
-        if st.type in ("variable_declaration", "lexical_declaration"):
-            for d in st.named_children:
-                if d.type == "variable_declarator":
-                    val = d.child_by_field_name("value")
-                    if val is not None and val.type == "call_expression":
-                        callee = val.child_by_field_name("function")
-                        if callee is not None and callee.type == "identifier":
-                            nm = _node_text(callee)
-                            if nm in cjs_thunk_names:
-                                deps.add(nm)
-        elif st.type == "expression_statement":
-            _collect_called_idents(st, deps)
-            deps &= cjs_thunk_names
+    param_names: set[str] = set()
+    params_node = fn.child_by_field_name("parameters")
+    if params_node is not None:
+        for p in params_node.named_children:
+            if p.type == "identifier":
+                param_names.add(_node_text(p))
+    shadowed = param_names | _collect_local_decls_in_block(body)
+
+    def _walk_top(n: Any) -> None:
+        if n.type in ("function_declaration", "function_expression", "arrow_function"):
+            return
+        if n.type == "call_expression":
+            callee = n.child_by_field_name("function")
+            c_args = n.child_by_field_name("arguments")
+            zero_args = c_args is None or not any(c.type != "comment" for c in c_args.named_children)
+            if zero_args and callee is not None and callee.type == "identifier":
+                nm = _node_text(callee)
+                if nm in cjs_thunk_names and nm not in shadowed:
+                    deps.add(nm)
+        for ch in n.named_children:
+            _walk_top(ch)
+
+    _walk_top(body)
     return deps
+
+
+def _is_zero_arg_call_to(call_node: Any, target_names: set[str]) -> str | None:
+    if call_node is None or call_node.type != "call_expression":
+        return None
+    fn = call_node.child_by_field_name("function")
+    if fn is None or fn.type != "identifier":
+        return None
+    fn_name = _node_text(fn)
+    if fn_name not in target_names:
+        return None
+    c_args = call_node.child_by_field_name("arguments")
+    if c_args is not None and any(c.type != "comment" for c in c_args.named_children):
+        return None
+    return fn_name
 
 
 def _fingerprint_runtimes(
@@ -209,7 +413,7 @@ def _fingerprint_runtimes(
     declarator_texts: dict[str, str],
     wrapper_helpers: set[str],
 ) -> _RuntimeInfo:
-    """Classify minified CJS/ESM runtime bindings structurally (zero hardcoded names)."""
+    """Classify minified CJS/ESM runtime bindings structurally via AST inspection."""
     raw_react: set[str] = set()
     raw_react_dom: set[str] = set()
     raw_jsx: set[str] = set()
@@ -223,27 +427,30 @@ def _fingerprint_runtimes(
 
     thunk_deps: dict[str, set[str]] = {}
     exports_retarget: dict[str, str] = {}
-    all_decl_names = set(declarators.keys())
 
-    for nm, init_node in declarators.items():
-        txt = declarator_texts[nm]
-        has_elem_sym = (
-            "react.transitional.element" in txt or "react.element" in txt
-        )
-        if has_elem_sym and (".useState=" in txt or ".useState =" in txt):
-            raw_react.add(nm)
-        if ".createRoot=" in txt or ".createRoot =" in txt or ".hydrateRoot=" in txt:
-            raw_react_dom.add(nm)
-        if has_elem_sym and (
-            ".jsx=" in txt or ".jsx =" in txt or ".jsxs=" in txt or ".jsxs =" in txt
-        ):
-            raw_jsx.add(nm)
+    # ONLY inspect actual CJS wrapper thunks — never classify plain app strings/objects/functions.
+    for nm in cjs_thunk_names:
+        init_node = declarators[nm]
+        exported_props, sym_args = _inspect_cjs_thunk_exports(init_node)
+        has_elem_sym = bool(sym_args & {"react.transitional.element", "react.element"})
+        is_react = has_elem_sym and "useState" in exported_props
+        is_react_dom = "createRoot" in exported_props or "hydrateRoot" in exported_props
+        is_jsx = has_elem_sym and bool(exported_props & {"jsx", "jsxs"})
 
-        if nm in cjs_thunk_names and init_node is not None:
-            thunk_deps[nm] = _collect_thunk_header_deps(init_node, cjs_thunk_names)
-            re_target = _extract_exports_call_target(init_node, cjs_thunk_names)
-            if re_target is not None:
-                exports_retarget[nm] = re_target
+        # Disjoint classification: skip ambiguous multi-role thunks safely.
+        role_count = int(is_react) + int(is_react_dom) + int(is_jsx)
+        if role_count == 1:
+            if is_react:
+                raw_react.add(nm)
+            elif is_react_dom:
+                raw_react_dom.add(nm)
+            elif is_jsx:
+                raw_jsx.add(nm)
+
+        thunk_deps[nm] = _collect_thunk_header_deps(init_node, cjs_thunk_names)
+        re_target = _extract_exports_call_target(init_node, cjs_thunk_names)
+        if re_target is not None:
+            exports_retarget[nm] = re_target
 
     # Propagate re-export wrappers (`n = W((e,m) => m.exports = t()); l = n();`).
     react_ns = set(raw_react)
@@ -257,20 +464,16 @@ def _fingerprint_runtimes(
         for nm, init_node in declarators.items():
             if init_node is None or init_node.type != "call_expression":
                 continue
-            fn = init_node.child_by_field_name("function")
-            if fn is None:
-                continue
-            fn_name = _node_text(fn) if fn.type == "identifier" else ""
-            # Direct instantiation `l = n()` where n is a classified runtime thunk.
-            if fn_name in react_ns and nm not in react_ns:
+            # Direct 0-arg instantiation `l = n()` where n is a classified runtime thunk.
+            if _is_zero_arg_call_to(init_node, react_ns) and nm not in react_ns:
                 react_ns.add(nm)
                 all_rt.add(nm)
                 changed = True
-            elif fn_name in react_dom_ns and nm not in react_dom_ns:
+            elif _is_zero_arg_call_to(init_node, react_dom_ns) and nm not in react_dom_ns:
                 react_dom_ns.add(nm)
                 all_rt.add(nm)
                 changed = True
-            elif fn_name in jsx_ns and nm not in jsx_ns:
+            elif _is_zero_arg_call_to(init_node, jsx_ns) and nm not in jsx_ns:
                 jsx_ns.add(nm)
                 all_rt.add(nm)
                 changed = True
@@ -289,8 +492,11 @@ def _fingerprint_runtimes(
                     jsx_ns.add(nm)
                     all_rt.add(nm)
                     changed = True
-            # Immediately invoked wrapper `m = W((e,t) => { t.exports = p() })()`
-            if fn.type == "call_expression":
+            # Immediately invoked 0-arg wrapper `m = W((e,t) => { t.exports = p() })()`
+            fn = init_node.child_by_field_name("function")
+            c_args = init_node.child_by_field_name("arguments")
+            outer_zero_args = c_args is None or not any(c.type != "comment" for c in c_args.named_children)
+            if outer_zero_args and fn is not None and fn.type == "call_expression":
                 inner_fn = fn.child_by_field_name("function")
                 if inner_fn is not None and inner_fn.type == "identifier" and _node_text(inner_fn) in wrapper_helpers:
                     only = _extract_exports_call_target(fn, cjs_thunk_names)
@@ -309,7 +515,7 @@ def _fingerprint_runtimes(
                             changed = True
 
     # Pull in internal support thunks (e.g. scheduler, react-dom base) ONLY if they are
-    # actual CJS wrapper thunks referenced by classified runtime thunks.
+    # unshadowed CJS wrapper thunks referenced at module top-level by classified runtime thunks.
     queue = list(all_rt & set(thunk_deps.keys()))
     while queue:
         cur = queue.pop()

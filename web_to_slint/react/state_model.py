@@ -129,6 +129,226 @@ def _collect_state_refs(expr: IRExpr, out: set[str]) -> None:
             _collect_state_refs(v, out)
 
 
+def _substitute_prop_ref(expr: IRExpr, prop_name: str, new_expr: IRExpr) -> IRExpr:
+    if isinstance(expr, IRVarRefExpr):
+        if expr.scope == "prop" and expr.name == prop_name and not expr.field_path:
+            return new_expr
+        return expr
+    if isinstance(expr, IRUnaryExpr):
+        return IRUnaryExpr(expr.op, _substitute_prop_ref(expr.operand, prop_name, new_expr))
+    if isinstance(expr, IRBinaryExpr):
+        return IRBinaryExpr(
+            expr.op,
+            _substitute_prop_ref(expr.left, prop_name, new_expr),
+            _substitute_prop_ref(expr.right, prop_name, new_expr),
+        )
+    if isinstance(expr, IRTernaryExpr):
+        return IRTernaryExpr(
+            _substitute_prop_ref(expr.condition, prop_name, new_expr),
+            _substitute_prop_ref(expr.when_true, prop_name, new_expr),
+            _substitute_prop_ref(expr.when_false, prop_name, new_expr),
+        )
+    if isinstance(expr, IRTemplateExpr):
+        return IRTemplateExpr(
+            [
+                p if isinstance(p, str) else _substitute_prop_ref(p, prop_name, new_expr)
+                for p in expr.parts
+            ]
+        )
+    if isinstance(expr, IRIndexExpr):
+        return IRIndexExpr(
+            _substitute_prop_ref(expr.target, prop_name, new_expr),
+            _substitute_prop_ref(expr.index, prop_name, new_expr),
+        )
+    if isinstance(expr, IRListLiteralExpr):
+        return IRListLiteralExpr(
+            [_substitute_prop_ref(it, prop_name, new_expr) for it in expr.items],
+            expr.element_type,
+        )
+    if isinstance(expr, IRStructLiteralExpr):
+        return IRStructLiteralExpr(
+            expr.struct_name,
+            {k: _substitute_prop_ref(v, prop_name, new_expr) for k, v in expr.fields.items()},
+        )
+    return expr
+
+
+def _collect_prop_refs(expr: IRExpr, out: set[str]) -> None:
+    if isinstance(expr, IRVarRefExpr):
+        if expr.scope == "prop":
+            out.add(expr.name)
+    elif isinstance(expr, IRUnaryExpr):
+        _collect_prop_refs(expr.operand, out)
+    elif isinstance(expr, IRBinaryExpr):
+        _collect_prop_refs(expr.left, out)
+        _collect_prop_refs(expr.right, out)
+    elif isinstance(expr, IRTernaryExpr):
+        _collect_prop_refs(expr.condition, out)
+        _collect_prop_refs(expr.when_true, out)
+        _collect_prop_refs(expr.when_false, out)
+    elif isinstance(expr, IRTemplateExpr):
+        for p in expr.parts:
+            if not isinstance(p, str):
+                _collect_prop_refs(p, out)
+    elif isinstance(expr, IRIndexExpr):
+        _collect_prop_refs(expr.target, out)
+        _collect_prop_refs(expr.index, out)
+    elif isinstance(expr, IRListLiteralExpr):
+        for it in expr.items:
+            _collect_prop_refs(it, out)
+    elif isinstance(expr, IRStructLiteralExpr):
+        for v in expr.fields.values():
+            _collect_prop_refs(v, out)
+
+
+def _is_bool_lit(expr: IRExpr | None, value: bool) -> bool:
+    return isinstance(expr, IRLiteralExpr) and expr.value_type.kind == "bool" and bool(expr.value) is value
+
+
+def _combine_exit_and(a: IRExpr, b: IRExpr) -> IRExpr:
+    if _is_bool_lit(a, True):
+        return b
+    if _is_bool_lit(b, True):
+        return a
+    if _is_bool_lit(a, False) or _is_bool_lit(b, False):
+        return IRLiteralExpr(False, IRType.bool())
+    return IRBinaryExpr("&&", a, b)
+
+
+def _combine_exit_or(a: IRExpr, b: IRExpr) -> IRExpr:
+    if _is_bool_lit(a, False):
+        return b
+    if _is_bool_lit(b, False):
+        return a
+    if _is_bool_lit(a, True) or _is_bool_lit(b, True):
+        return IRLiteralExpr(True, IRType.bool())
+    return IRBinaryExpr("||", a, b)
+
+
+def _negate_bool(expr: IRExpr) -> IRExpr:
+    if _is_bool_lit(expr, True):
+        return IRLiteralExpr(False, IRType.bool())
+    if _is_bool_lit(expr, False):
+        return IRLiteralExpr(True, IRType.bool())
+    if isinstance(expr, IRUnaryExpr) and expr.op == "!":
+        return expr.operand
+    return IRUnaryExpr("!", expr)
+
+
+def _actions_have_callback(actions: list[IRAction]) -> bool:
+    for act in actions:
+        if isinstance(act, IREmitCallbackAction):
+            return True
+        if isinstance(act, IRIfAction) and (
+            _actions_have_callback(act.then_actions) or _actions_have_callback(act.else_actions)
+        ):
+            return True
+    return False
+
+
+def _collect_props_in_actions(
+    actions: list[IRAction], out: set[str], *, seen_cb: bool
+) -> bool:
+    """Collect prop refs appearing in actions AFTER the first callback invocation."""
+    cur_seen = seen_cb
+    for act in actions:
+        if isinstance(act, IREmitCallbackAction):
+            if cur_seen:
+                for a in act.args:
+                    _collect_prop_refs(a, out)
+            cur_seen = True
+        elif isinstance(act, IRIfAction):
+            if cur_seen:
+                _collect_prop_refs(act.condition, out)
+            t_seen = _collect_props_in_actions(act.then_actions, out, seen_cb=cur_seen)
+            e_seen = _collect_props_in_actions(act.else_actions, out, seen_cb=cur_seen)
+            cur_seen = cur_seen or t_seen or e_seen
+    return cur_seen
+
+
+def _substitute_props_in_actions(
+    actions: list[IRAction], snap_map: dict[str, IRExpr], *, seen_cb: bool
+) -> tuple[list[IRAction], bool]:
+    """Replace prop refs with snapshot scratch refs in callbacks after the first one."""
+    out: list[IRAction] = []
+    cur_seen = seen_cb
+    for act in actions:
+        if isinstance(act, IREmitCallbackAction):
+            if cur_seen:
+                new_args = []
+                for a in act.args:
+                    for p_nm, s_ref in snap_map.items():
+                        a = _substitute_prop_ref(a, p_nm, s_ref)
+                    new_args.append(a)
+                out.append(IREmitCallbackAction(act.callback_name, new_args))
+            else:
+                out.append(act)
+            cur_seen = True
+        elif isinstance(act, IRIfAction):
+            cond = act.condition
+            if cur_seen:
+                for p_nm, s_ref in snap_map.items():
+                    cond = _substitute_prop_ref(cond, p_nm, s_ref)
+            t_acts, t_seen = _substitute_props_in_actions(
+                act.then_actions, snap_map, seen_cb=cur_seen
+            )
+            e_acts, e_seen = _substitute_props_in_actions(
+                act.else_actions, snap_map, seen_cb=cur_seen
+            )
+            out.append(IRIfAction(cond, t_acts, e_acts))
+            cur_seen = cur_seen or t_seen or e_seen
+        else:
+            out.append(act)
+    return out, cur_seen
+
+
+def _collect_callback_paths(actions: list[IRAction]) -> list[list[str]]:
+    """Return all reachable ordered callback-name sequences for a handler."""
+    paths: list[list[str]] = [[]]
+    for act in actions:
+        if isinstance(act, IREmitCallbackAction):
+            paths = [p + [act.callback_name] for p in paths]
+        elif isinstance(act, IRIfAction):
+            t_paths = _collect_callback_paths(act.then_actions)
+            e_paths = _collect_callback_paths(act.else_actions)
+            next_paths: list[list[str]] = []
+            for base in paths:
+                for tp in t_paths:
+                    next_paths.append(base + tp)
+                for ep in e_paths:
+                    next_paths.append(base + ep)
+            # Deduplicate preserving order to avoid exponential blowup.
+            seen: set[tuple[str, ...]] = set()
+            deduped: list[list[str]] = []
+            for p in next_paths:
+                key = tuple(p)
+                if key not in seen:
+                    seen.add(key)
+                    deduped.append(p)
+            paths = deduped
+    return paths
+
+
+@dataclass
+class HandlerBatchSummary:
+    """Metadata describing a handler's state writes, snapshot reads, and callback paths."""
+
+    written_states: set[str] = field(default_factory=set)
+    snapshot_read_states: set[str] = field(default_factory=set)
+    multi_callback_paths: list[list[str]] = field(default_factory=list)
+    span: SourceSpan | None = None
+
+
+@dataclass(frozen=True)
+class _ScopedHelper:
+    """Lexical closure binding for a React event-handler helper function."""
+
+    func: JSFuncDecl | JSArrowFunc
+    captured_locals: dict[str, tuple[IRExpr, IRType]]
+    captured_helpers: dict[str, _ScopedHelper]
+    captured_event_params: frozenset[str]
+
+
 def _ir_expr_equal(a: IRExpr, b: IRExpr) -> bool:
     return repr(a) == repr(b)
 
@@ -290,10 +510,18 @@ class HandlerStateEnv:
     pending: dict[str, IRExpr] = field(default_factory=dict)
     side_effects: list[IRAction] = field(default_factory=list)
     call_stack: set[str] = field(default_factory=set)
+    last_summary: HandlerBatchSummary = field(default_factory=HandlerBatchSummary)
 
     def init_snapshot(self) -> None:
         self.snapshot = {s: IRVarRefExpr("state", s) for s in self.state_order}
         self.pending = dict(self.snapshot)
+        self.last_summary = HandlerBatchSummary()
+
+
+def _record_snapshot_reads(expr: IRExpr, state_env: HandlerStateEnv) -> None:
+    refs: set[str] = set()
+    _collect_state_refs(expr, refs)
+    state_env.last_summary.snapshot_read_states.update(refs & set(state_env.state_order))
 
 
 def _eval_updater_body(
@@ -306,8 +534,11 @@ def _eval_updater_body(
 ) -> tuple[IRExpr, IRType] | None:
     """Evaluate a React functional updater `prev => body` against queued `prev_expr`."""
     upd_locals = dict(local_exprs)
-    if updater.params:
-        upd_locals[updater.params[0]] = (prev_expr, prev_type)
+    # Track reads of OTHER state variables (not via the updater's own `prev` parameter).
+    prev_param_name = updater.params[0] if updater.params else None
+    sentinel_ref = IRVarRefExpr("state", "__updater_prev_sentinel__")
+    if prev_param_name:
+        upd_locals[prev_param_name] = (sentinel_ref, prev_type)
     body = updater.body
     if isinstance(body, list):
         # Support simple local declarations followed by `return expr;`.
@@ -316,11 +547,15 @@ def _eval_updater_body(
                 val_e, val_t = _eval_js_with_env(st.init, state_env, upd_locals, js_env)
                 if contains_unsupported(val_e):
                     return None
+                _record_snapshot_reads(val_e, state_env)
                 upd_locals[st.name] = (val_e, val_t)
             elif isinstance(st, JSReturnStmt) and st.value is not None:
                 val_e, val_t = _eval_js_with_env(st.value, state_env, upd_locals, js_env)
                 if contains_unsupported(val_e):
                     return None
+                _record_snapshot_reads(val_e, state_env)
+                if prev_param_name:
+                    val_e = _substitute_state_ref(val_e, "__updater_prev_sentinel__", prev_expr)
                 return val_e, val_t
             else:
                 js_env.diag(
@@ -333,38 +568,117 @@ def _eval_updater_body(
     val_e, val_t = _eval_js_with_env(body, state_env, upd_locals, js_env)
     if contains_unsupported(val_e):
         return None
+    _record_snapshot_reads(val_e, state_env)
+    if prev_param_name:
+        val_e = _substitute_state_ref(val_e, "__updater_prev_sentinel__", prev_expr)
     return val_e, val_t
+
+
+def _merge_pending_maps(
+    state_order: list[str],
+    cond_e: IRExpr,
+    then_pend: dict[str, IRExpr],
+    else_pend: dict[str, IRExpr],
+) -> dict[str, IRExpr]:
+    merged: dict[str, IRExpr] = {}
+    for s_name in state_order:
+        t_val = then_pend[s_name]
+        e_val = else_pend[s_name]
+        if _ir_expr_equal(t_val, e_val):
+            merged[s_name] = t_val
+        else:
+            merged[s_name] = IRTernaryExpr(cond_e, t_val, e_val)
+    return merged
+
+
+def _merge_outer_locals(
+    outer_keys: set[str],
+    base_locals: dict[str, tuple[IRExpr, IRType]],
+    cond_e: IRExpr,
+    then_locals: dict[str, tuple[IRExpr, IRType]],
+    else_locals: dict[str, tuple[IRExpr, IRType]],
+) -> dict[str, tuple[IRExpr, IRType]]:
+    merged = dict(base_locals)
+    for k in outer_keys:
+        t_entry = then_locals.get(k)
+        e_entry = else_locals.get(k)
+        if t_entry is None and e_entry is None:
+            continue
+        if t_entry is None:
+            merged[k] = e_entry  # type: ignore[assignment]
+        elif e_entry is None:
+            merged[k] = t_entry
+        elif _ir_expr_equal(t_entry[0], e_entry[0]):
+            merged[k] = t_entry
+        else:
+            merged[k] = (IRTernaryExpr(cond_e, t_entry[0], e_entry[0]), t_entry[1])
+    return merged
 
 
 def _lower_stmts(
     stmts: list[JSStmt],
     state_env: HandlerStateEnv,
     local_exprs: dict[str, tuple[IRExpr, IRType]],
+    local_helpers: dict[str, _ScopedHelper],
     js_env: JSLoweringEnv,
     pending: dict[str, IRExpr],
     effects: list[IRAction],
-) -> tuple[dict[str, IRExpr], list[IRAction], bool]:
-    """Lower handler statements returning (updated_pending, new_effects, did_return)."""
+) -> tuple[dict[str, IRExpr], list[IRAction], dict[str, tuple[IRExpr, IRType]], IRExpr | None]:
+    """Lower handler statements returning (pending, effects, outer_locals, exit_cond).
+
+    `exit_cond`:
+      - None: never returns on any path
+      - IRLiteralExpr(True, bool): unconditionally returns on all paths
+      - other IRExpr: returns when condition holds (partial early return)
+    """
     cur_pending = dict(pending)
     cur_effects = list(effects)
     cur_locals = dict(local_exprs)
+    cur_helpers = dict(local_helpers)
+    outer_local_keys = set(local_exprs.keys())
+    block_declared: set[str] = set()
+
+    # Hoist block-local function declarations into this block's lexical scope ONLY.
+    for st in stmts:
+        if isinstance(st, JSFuncDecl):
+            block_declared.add(st.name)
+            cur_helpers[st.name] = _ScopedHelper(
+                func=st,
+                captured_locals=dict(cur_locals),
+                captured_helpers=cur_helpers,
+                captured_event_params=frozenset(state_env.event_param_names),
+            )
+            cur_locals.pop(st.name, None)
+
+    def _export_outer_locals() -> dict[str, tuple[IRExpr, IRType]]:
+        return {k: v for k, v in cur_locals.items() if k in outer_local_keys and k not in block_declared}
+
     idx = 0
     while idx < len(stmts):
         st = stmts[idx]
         idx += 1
 
         if isinstance(st, JSReturnStmt):
-            return cur_pending, cur_effects, True
+            return cur_pending, cur_effects, _export_outer_locals(), IRLiteralExpr(True, IRType.bool())
 
         if isinstance(st, JSFuncDecl):
-            state_env.helpers[st.name] = st
+            # Already hoisted into block-local `cur_helpers`.
             continue
 
         if isinstance(st, JSVarDecl):
+            block_declared.add(st.name)
             if st.init is None:
+                cur_locals.pop(st.name, None)
+                cur_helpers.pop(st.name, None)
                 continue
             if isinstance(st.init, JSArrowFunc):
-                state_env.helpers[st.name] = st.init
+                cur_helpers[st.name] = _ScopedHelper(
+                    func=st.init,
+                    captured_locals=dict(cur_locals),
+                    captured_helpers=dict(cur_helpers),
+                    captured_event_params=frozenset(state_env.event_param_names),
+                )
+                cur_locals.pop(st.name, None)
                 continue
             val_e, val_t = _eval_js_with_env(st.init, state_env, cur_locals, js_env)
             if contains_unsupported(val_e):
@@ -377,7 +691,9 @@ def _lower_stmts(
                     IRUnsupportedAction(st.name, "unsupported local initializer", reported=True)
                 )
                 continue
+            _record_snapshot_reads(val_e, state_env)
             cur_locals[st.name] = (val_e, val_t)
+            cur_helpers.pop(st.name, None)
             continue
 
         if isinstance(st, JSIfStmt):
@@ -394,31 +710,140 @@ def _lower_stmts(
                     IRUnsupportedAction("if (...)", "unsupported condition", reported=True)
                 )
                 continue
+            _record_snapshot_reads(cond_e, state_env)
 
-            then_pend, then_eff, then_ret = _lower_stmts(
-                st.consequent, state_env, cur_locals, js_env, cur_pending, []
+            then_pend, then_eff, then_locals, then_exit = _lower_stmts(
+                st.consequent, state_env, cur_locals, cur_helpers, js_env, cur_pending, []
             )
-            if then_ret and not st.alternate and idx < len(stmts):
-                # Treat remaining statements after guarded early return as the `else` branch.
-                rest = stmts[idx:]
-                else_pend, else_eff, _ = _lower_stmts(
-                    rest, state_env, cur_locals, js_env, cur_pending, []
-                )
-                idx = len(stmts)
-            else:
-                else_pend, else_eff, _ = _lower_stmts(
-                    st.alternate, state_env, cur_locals, js_env, cur_pending, []
+            else_pend, else_eff, else_locals, else_exit = _lower_stmts(
+                st.alternate, state_env, cur_locals, cur_helpers, js_env, cur_pending, []
+            )
+            rest = stmts[idx:]
+
+            # Both branches unconditionally return: trailing statements are unreachable.
+            if _is_bool_lit(then_exit, True) and _is_bool_lit(else_exit, True):
+                merged_pend = _merge_pending_maps(state_env.state_order, cond_e, then_pend, else_pend)
+                merged_locals = _merge_outer_locals(outer_local_keys, cur_locals, cond_e, then_locals, else_locals)
+                if then_eff or else_eff:
+                    cur_effects.append(IRIfAction(cond_e, then_eff, else_eff))
+                return (
+                    merged_pend,
+                    cur_effects,
+                    {k: v for k, v in merged_locals.items() if k in outer_local_keys and k not in block_declared},
+                    IRLiteralExpr(True, IRType.bool()),
                 )
 
-            # Merge queued state updates symbolically using IRTernaryExpr — zero premature flush!
-            for s_name in state_env.state_order:
-                t_val = then_pend[s_name]
-                e_val = else_pend[s_name]
-                if not _ir_expr_equal(t_val, e_val):
-                    cur_pending[s_name] = IRTernaryExpr(cond_e, t_val, e_val)
+            # `then` unconditionally returns, `else` always falls through (with or without explicit `else` block!).
+            if _is_bool_lit(then_exit, True) and else_exit is None:
+                else_after_exit: IRExpr | None = None
+                if rest:
+                    # Run trailing statements on the `else` path using OUTER lexical scope!
+                    else_run_locals = dict(cur_locals)
+                    for k in cur_locals:
+                        if k in else_locals:
+                            else_run_locals[k] = else_locals[k]
+                    else_pend, else_eff, else_after_locals, else_after_exit = _lower_stmts(
+                        rest, state_env, else_run_locals, cur_helpers, js_env, else_pend, else_eff
+                    )
+                    else_locals = else_after_locals
+                merged_pend = _merge_pending_maps(state_env.state_order, cond_e, then_pend, else_pend)
+                merged_locals = _merge_outer_locals(set(cur_locals.keys()), cur_locals, cond_e, then_locals, else_locals)
+                if then_eff or else_eff:
+                    cur_effects.append(IRIfAction(cond_e, then_eff, else_eff))
+                final_exit = (
+                    IRLiteralExpr(True, IRType.bool())
+                    if _is_bool_lit(else_after_exit, True)
+                    else (
+                        _combine_exit_or(cond_e, else_after_exit)
+                        if else_after_exit is not None
+                        else cond_e
+                    )
+                )
+                return (
+                    merged_pend,
+                    cur_effects,
+                    {k: v for k, v in merged_locals.items() if k in outer_local_keys and k not in block_declared},
+                    final_exit,
+                )
 
+            # `else` unconditionally returns, `then` always falls through.
+            if _is_bool_lit(else_exit, True) and then_exit is None:
+                then_after_exit: IRExpr | None = None
+                if rest:
+                    then_run_locals = dict(cur_locals)
+                    for k in cur_locals:
+                        if k in then_locals:
+                            then_run_locals[k] = then_locals[k]
+                    then_pend, then_eff, then_after_locals, then_after_exit = _lower_stmts(
+                        rest, state_env, then_run_locals, cur_helpers, js_env, then_pend, then_eff
+                    )
+                    then_locals = then_after_locals
+                merged_pend = _merge_pending_maps(state_env.state_order, cond_e, then_pend, else_pend)
+                merged_locals = _merge_outer_locals(set(cur_locals.keys()), cur_locals, cond_e, then_locals, else_locals)
+                if then_eff or else_eff:
+                    cur_effects.append(IRIfAction(cond_e, then_eff, else_eff))
+                not_cond = _negate_bool(cond_e)
+                final_exit = (
+                    IRLiteralExpr(True, IRType.bool())
+                    if _is_bool_lit(then_after_exit, True)
+                    else (
+                        _combine_exit_or(not_cond, then_after_exit)
+                        if then_after_exit is not None
+                        else not_cond
+                    )
+                )
+                return (
+                    merged_pend,
+                    cur_effects,
+                    {k: v for k, v in merged_locals.items() if k in outer_local_keys and k not in block_declared},
+                    final_exit,
+                )
+
+            # Merge branch results (always preserving identical updates on both branches!).
+            # Use `set(cur_locals.keys())` so mutations to locals declared earlier in THIS
+            # block (like `let delta = 1; if (flag) { delta = 5; }`) merge properly, while
+            # branch-local shadowing decls (`let delta = 99;`) stay excluded by `_export_outer_locals()`.
+            cur_pending = _merge_pending_maps(state_env.state_order, cond_e, then_pend, else_pend)
+            cur_locals = _merge_outer_locals(
+                set(cur_locals.keys()), cur_locals, cond_e, then_locals, else_locals
+            )
             if then_eff or else_eff:
                 cur_effects.append(IRIfAction(cond_e, then_eff, else_eff))
+
+            # Handle partial / nested conditional early returns.
+            if then_exit is not None or else_exit is not None:
+                if then_exit is not None and else_exit is not None:
+                    combined_exit: IRExpr = IRTernaryExpr(cond_e, then_exit, else_exit)
+                elif then_exit is not None:
+                    combined_exit = (
+                        cond_e if _is_bool_lit(then_exit, True) else _combine_exit_and(cond_e, then_exit)
+                    )
+                else:
+                    assert else_exit is not None
+                    not_c = _negate_bool(cond_e)
+                    combined_exit = (
+                        not_c if _is_bool_lit(else_exit, True) else _combine_exit_and(not_c, else_exit)
+                    )
+                if rest:
+                    after_pend, after_eff, after_locals, rest_exit = _lower_stmts(
+                        rest, state_env, cur_locals, cur_helpers, js_env, cur_pending, []
+                    )
+                    cur_pending = _merge_pending_maps(
+                        state_env.state_order, combined_exit, cur_pending, after_pend
+                    )
+                    cur_locals = _merge_outer_locals(
+                        set(cur_locals.keys()), cur_locals, combined_exit, cur_locals, after_locals
+                    )
+                    if after_eff:
+                        cur_effects.append(IRIfAction(_negate_bool(combined_exit), after_eff, []))
+                    final_exit = (
+                        _combine_exit_or(combined_exit, rest_exit)
+                        if rest_exit is not None
+                        else combined_exit
+                    )
+                    return cur_pending, cur_effects, _export_outer_locals(), final_exit
+                return cur_pending, cur_effects, _export_outer_locals(), combined_exit
+
             continue
 
         if isinstance(st, JSExprStmt):
@@ -437,8 +862,49 @@ def _lower_stmts(
 
                 if isinstance(expr.callee, JSIdent):
                     callee_name = expr.callee.name
-                    # React useState setter call.
-                    if callee_name in state_env.setter_to_state:
+                    # Lexical helper shadows outer setters/callbacks/helpers when declared locally.
+                    if callee_name in cur_helpers and callee_name in block_declared:
+                        scoped = cur_helpers[callee_name]
+                        if callee_name in state_env.call_stack:
+                            js_env.diag(
+                                "warning",
+                                f"recursive helper call '{callee_name}()' is not supported",
+                                expr.span,
+                            )
+                            cur_effects.append(
+                                IRUnsupportedAction(
+                                    f"{callee_name}()", "recursive call", reported=True
+                                )
+                            )
+                            continue
+                        helper = scoped.func
+                        h_locals = dict(scoped.captured_locals)
+                        for p_i, p_nm in enumerate(helper.params):
+                            if p_i < len(expr.args):
+                                ae, at = _eval_js_with_env(
+                                    expr.args[p_i], state_env, cur_locals, js_env
+                                )
+                                _record_snapshot_reads(ae, state_env)
+                                h_locals[p_nm] = (ae, at)
+                        h_body = (
+                            helper.body
+                            if isinstance(helper.body, list)
+                            else [JSExprStmt(helper.body, helper.span)]
+                        )
+                        prev_ev = state_env.event_param_names
+                        state_env.event_param_names = set(scoped.captured_event_params) - set(helper.params)
+                        state_env.call_stack.add(callee_name)
+                        try:
+                            cur_pending, cur_effects, _, _ = _lower_stmts(
+                                h_body, state_env, h_locals, scoped.captured_helpers, js_env, cur_pending, cur_effects
+                            )
+                        finally:
+                            state_env.call_stack.discard(callee_name)
+                            state_env.event_param_names = prev_ev
+                        continue
+
+                    # React useState setter call (unless shadowed by local var).
+                    if callee_name in state_env.setter_to_state and callee_name not in cur_locals:
                         target_state = state_env.setter_to_state[callee_name]
                         s_type = state_env.state_types[target_state]
                         if not expr.args:
@@ -460,6 +926,7 @@ def _lower_stmts(
                             )
                             if upd is not None:
                                 cur_pending[target_state] = upd[0]
+                                state_env.last_summary.written_states.add(target_state)
                             else:
                                 cur_effects.append(
                                     IRUnsupportedAction(
@@ -484,11 +951,13 @@ def _lower_stmts(
                                     )
                                 )
                             else:
+                                _record_snapshot_reads(val_e, state_env)
                                 cur_pending[target_state] = val_e
+                                state_env.last_summary.written_states.add(target_state)
                         continue
 
-                    # Component callback prop invocation.
-                    if callee_name in state_env.callback_names:
+                    # Component callback prop invocation (unless shadowed by local var).
+                    if callee_name in state_env.callback_names and callee_name not in cur_locals:
                         lowered_args: list[IRExpr] = []
                         bad = False
                         for a in expr.args:
@@ -496,6 +965,7 @@ def _lower_stmts(
                             if contains_unsupported(ae):
                                 bad = True
                                 break
+                            _record_snapshot_reads(ae, state_env)
                             lowered_args.append(ae)
                         if bad:
                             js_env.diag(
@@ -514,8 +984,9 @@ def _lower_stmts(
                             cur_effects.append(IREmitCallbackAction(callee_name, lowered_args))
                         continue
 
-                    # Nested component-local / module-local helper call.
-                    if callee_name in state_env.helpers:
+                    # Lexical component-local / module-local / enclosing-block helper call.
+                    if callee_name in cur_helpers and callee_name not in cur_locals:
+                        scoped = cur_helpers[callee_name]
                         if callee_name in state_env.call_stack:
                             js_env.diag(
                                 "warning",
@@ -528,26 +999,31 @@ def _lower_stmts(
                                 )
                             )
                             continue
-                        helper = state_env.helpers[callee_name]
-                        h_locals = dict(cur_locals)
+                        helper = scoped.func
+                        h_locals = dict(scoped.captured_locals)
                         for p_i, p_nm in enumerate(helper.params):
                             if p_i < len(expr.args):
                                 ae, at = _eval_js_with_env(
                                     expr.args[p_i], state_env, cur_locals, js_env
                                 )
+                                _record_snapshot_reads(ae, state_env)
                                 h_locals[p_nm] = (ae, at)
                         h_body = (
                             helper.body
                             if isinstance(helper.body, list)
                             else [JSExprStmt(helper.body, helper.span)]
                         )
+                        prev_ev = state_env.event_param_names
+                        state_env.event_param_names = set(scoped.captured_event_params) - set(helper.params)
                         state_env.call_stack.add(callee_name)
                         try:
-                            cur_pending, cur_effects, _ = _lower_stmts(
-                                h_body, state_env, h_locals, js_env, cur_pending, cur_effects
+                            # Helper `return` exits ONLY the helper, never the caller handler.
+                            cur_pending, cur_effects, _, _ = _lower_stmts(
+                                h_body, state_env, h_locals, scoped.captured_helpers, js_env, cur_pending, cur_effects
                             )
                         finally:
                             state_env.call_stack.discard(callee_name)
+                            state_env.event_param_names = prev_ev
                         continue
 
                 # props.onSomething(...) callback invocation.
@@ -567,6 +1043,7 @@ def _lower_stmts(
                         if contains_unsupported(ae):
                             bad = True
                             break
+                        _record_snapshot_reads(ae, state_env)
                         lowered_args.append(ae)
                     if not bad:
                         cur_effects.append(IREmitCallbackAction(cb_nm, lowered_args))
@@ -593,6 +1070,7 @@ def _lower_stmts(
                 if expr.left.name in cur_locals:
                     cur_v, cur_t = cur_locals[expr.left.name]
                     rhs_e, rhs_t = _eval_js_with_env(expr.right, state_env, cur_locals, js_env)
+                    _record_snapshot_reads(rhs_e, state_env)
                     if expr.op == "=":
                         cur_locals[expr.left.name] = (rhs_e, rhs_t)
                     else:
@@ -620,7 +1098,7 @@ def _lower_stmts(
             IRUnsupportedAction(type(st).__name__, "unsupported handler statement", reported=True)
         )
 
-    return cur_pending, cur_effects, False
+    return cur_pending, cur_effects, _export_outer_locals(), None
 
 
 def _flush_pending_states(
@@ -630,15 +1108,45 @@ def _flush_pending_states(
 ) -> list[IRAction]:
     """Emit side effects (observing render-time snapshot) + ordered state updates.
 
-    Uses reverse-dependency topological order when acyclic; allocates private scratch
-    snapshot states only when cyclic cross-state dependencies exist (e.g. setA(b); setB(a);).
+    - Snapshots child `in` props into private scratch states before the first parent
+      callback when referenced by subsequent callbacks or post-callback state writes.
+    - Uses reverse-dependency topological order for acyclic state updates.
+    - Allocates private scratch snapshot states when cyclic cross-state dependencies exist.
     """
-    actions: list[IRAction] = list(effects)
+    final_effects = list(effects)
     dirty = [
         s
         for s in state_env.state_order
         if not _ir_expr_equal(final_pending[s], state_env.snapshot[s])
     ]
+    pending_mut = dict(final_pending)
+    prop_snap_prefix: list[IRAction] = []
+
+    if _actions_have_callback(final_effects):
+        props_needed: set[str] = set()
+        _collect_props_in_actions(final_effects, props_needed, seen_cb=False)
+        for s in dirty:
+            _collect_prop_refs(pending_mut[s], props_needed)
+        snap_map: dict[str, IRExpr] = {}
+        for p_nm in sorted(props_needed):
+            binding = state_env.prop_bindings.get(p_nm)
+            if binding is None:
+                continue
+            p_ir, p_t = binding
+            if p_t.kind == "unknown":
+                continue
+            sc_name = state_env.alloc_scratch(f"snap_prop_{p_nm}", p_t, p_ir)
+            prop_snap_prefix.append(IRSetStateAction(sc_name, p_ir))
+            snap_map[p_nm] = IRVarRefExpr("state", sc_name)
+        if snap_map:
+            final_effects, _ = _substitute_props_in_actions(
+                final_effects, snap_map, seen_cb=False
+            )
+            for s in dirty:
+                for p_nm, s_ref in snap_map.items():
+                    pending_mut[s] = _substitute_prop_ref(pending_mut[s], p_nm, s_ref)
+
+    actions: list[IRAction] = [*prop_snap_prefix, *final_effects]
     if not dirty:
         return actions
 
@@ -646,12 +1154,11 @@ def _flush_pending_states(
     deps: dict[str, set[str]] = {}
     for s in dirty:
         refs: set[str] = set()
-        _collect_state_refs(final_pending[s], refs)
+        _collect_state_refs(pending_mut[s], refs)
         deps[s] = (refs & dirty_set) - {s}
 
     emitted: list[str] = []
     remaining = list(dirty)
-    pending_mut = dict(final_pending)
     scratch_prefix: list[IRAction] = []
 
     while remaining:
@@ -684,13 +1191,25 @@ def _flush_pending_states(
             emitted.append(victim)
             remaining.remove(victim)
 
-    # Save cycle-breaking snapshots BEFORE side effects? Side effects only read state,
-    # and we emit state writes AFTER side effects, so placing scratch saves right before
-    # the state writes guarantees side effects see pre-flush state too.
     actions.extend(scratch_prefix)
     for s in emitted:
         actions.append(IRSetStateAction(s, pending_mut[s]))
     return actions
+
+
+def _build_top_scoped_helpers(
+    raw_helpers: dict[str, JSFuncDecl | JSArrowFunc],
+) -> dict[str, _ScopedHelper]:
+    """Build mutually visible lexical helper closures capturing component scope only."""
+    scoped: dict[str, _ScopedHelper] = {}
+    for name, fn in raw_helpers.items():
+        scoped[name] = _ScopedHelper(
+            func=fn,
+            captured_locals={},
+            captured_helpers=scoped,
+            captured_event_params=frozenset(),
+        )
+    return scoped
 
 
 def lower_react_event_handler(
@@ -704,11 +1223,13 @@ def lower_react_event_handler(
     state_env.init_snapshot()
     state_env.extra_locals = dict(event_param_override or {})
     state_env.event_param_names = set()
+    state_env.last_summary.span = getattr(handler_expr, "span", None)
 
     if isinstance(handler_expr, JSIdent):
         if handler_expr.name in state_env.helpers:
             handler_expr = state_env.helpers[handler_expr.name]
         elif handler_expr.name in state_env.callback_names:
+            state_env.last_summary.multi_callback_paths = []
             return [], [IREmitCallbackAction(handler_expr.name, [])]
         else:
             js_env.diag(
@@ -744,7 +1265,11 @@ def lower_react_event_handler(
         for p in params:
             local_exprs[p] = (IRVarRefExpr("event", p), IRType.unknown())
 
-    final_pending, effects, _ = _lower_stmts(
-        stmts, state_env, local_exprs, js_env, state_env.pending, []
+    top_helpers = _build_top_scoped_helpers(state_env.helpers)
+    final_pending, effects, _, _ = _lower_stmts(
+        stmts, state_env, local_exprs, top_helpers, js_env, state_env.pending, []
     )
+    state_env.last_summary.multi_callback_paths = [
+        p for p in _collect_callback_paths(effects) if len(p) >= 2
+    ]
     return params, _flush_pending_states(state_env, final_pending, effects)

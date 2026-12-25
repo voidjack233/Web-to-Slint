@@ -75,7 +75,7 @@ from .react_ast import (
     ReactPropParam,
     ReactTextNode,
 )
-from .state_model import HandlerStateEnv, lower_react_event_handler
+from .state_model import HandlerBatchSummary, HandlerStateEnv, lower_react_event_handler
 
 _UNITLESS_CSS_PROPS = frozenset(
     {
@@ -550,6 +550,7 @@ class _ComponentLowerer:
         self.diagnostics = diagnostics
         self.seen_diags: set[tuple[str, str | None, int | None, int | None, str]] = set()
         self.comp_callback_info: dict[str, dict[str, tuple[list[IRType], IRType | None]]] = {}
+        self.comp_multi_cb_paths: dict[str, list[tuple[list[str], SourceSpan | None]]] = {}
 
     def diag(
         self,
@@ -1066,12 +1067,19 @@ class _ComponentLowerer:
                 ev = _make_eval(extra_loop)
                 prop_b: dict[str, IRExpr] = {}
                 ev_handlers: dict[str, list | IRCallbackHandler] = {}
+                cb_summaries: dict[str, HandlerBatchSummary] = {}
                 target_cb_info = self.comp_callback_info.get(node.tag, {})
                 for pk, pv in node.props.items():
                     if isinstance(pv, JSArrowFunc) or (
                         pk.startswith("on") and len(pk) > 2 and pk[2].isupper()
                     ):
                         params, actions = lower_react_event_handler(pv, state_env, js_env)  # type: ignore[arg-type]
+                        cb_summaries[pk] = state_env.last_summary
+                        if state_env.last_summary.multi_callback_paths:
+                            for p_seq in state_env.last_summary.multi_callback_paths:
+                                self.comp_multi_cb_paths.setdefault(comp.name, []).append(
+                                    (p_seq, state_env.last_summary.span)
+                                )
                         if params:
                             ev_handlers[pk] = IRCallbackHandler(params=params, actions=actions)
                         else:
@@ -1082,6 +1090,30 @@ class _ComponentLowerer:
                         p_ir, _ = ev(pv)
                         if not contains_unsupported(p_ir):
                             prop_b[pk] = p_ir
+                # Diagnose unsupported cross-component batching when a child handler invokes
+                # multiple parent callbacks in one event and a later (or repeated) callback
+                # reads a render-time snapshot of a parent state mutated by an earlier one.
+                reported_batch: set[str] = set()
+                for cb_path, cb_span in self.comp_multi_cb_paths.get(node.tag, []):
+                    earlier_written: set[str] = set()
+                    for cb_nm in cb_path:
+                        p_sum = cb_summaries.get(cb_nm)
+                        if p_sum is None:
+                            continue
+                        overlap = (p_sum.snapshot_read_states & earlier_written) - reported_batch
+                        for s_nm in sorted(overlap):
+                            reported_batch.add(s_nm)
+                            self.diag(
+                                "warning",
+                                (
+                                    f"multiple parent callback invocations in one event on '<{node.tag}>' "
+                                    f"depend on parent render-time snapshot state '{s_nm}'; "
+                                    "cross-component React batching is not supported "
+                                    "(use functional state updaters or a single batched callback)"
+                                ),
+                                cb_span or node.span,
+                            )
+                        earlier_written.update(p_sum.written_states)
                 slot_children = _lower_children_list(node.children, extra_loop)
                 return [
                     IRComponentInstance(
@@ -1211,6 +1243,11 @@ class _ComponentLowerer:
                         state_env,
                         js_env,
                     )
+                    if state_env.last_summary.multi_callback_paths:
+                        for p_seq in state_env.last_summary.multi_callback_paths:
+                            self.comp_multi_cb_paths.setdefault(comp.name, []).append(
+                                (p_seq, state_env.last_summary.span)
+                            )
                     if acts:
                         events[ev_key] = acts
                     continue
@@ -1221,6 +1258,11 @@ class _ComponentLowerer:
                         state_env,
                         js_env,
                     )
+                    if state_env.last_summary.multi_callback_paths:
+                        for p_seq in state_env.last_summary.multi_callback_paths:
+                            self.comp_multi_cb_paths.setdefault(comp.name, []).append(
+                                (p_seq, state_env.last_summary.span)
+                            )
                     if acts:
                         events[ev_key] = acts
                     continue

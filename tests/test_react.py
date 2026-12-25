@@ -474,5 +474,274 @@ class TestNpmTestingSourceVsBundleEquivalence(unittest.TestCase):
         self.assertIn("root.e = 0;", dist_res.code)
 
 
+class TestStateModelEdgeSemanticsAndFingerprinting(unittest.TestCase):
+    def test_identical_state_updates_across_branches_are_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_files(
+                root,
+                {
+                    "src/App.tsx": """
+import { useState } from 'react';
+export default function App() {
+  const [count, setCount] = useState(0);
+  const [flag, setFlag] = useState(true);
+  return (
+    <div>
+      <button onClick={() => {
+        if (flag) { setCount(c => c + 1); } else { setCount(c => c + 1); }
+      }}>SameUpd</button>
+      <button onClick={() => {
+        if (flag) { setCount(5); } else { setCount(5); }
+      }}>SameVal</button>
+    </div>
+  );
+}
+"""
+                },
+            )
+            res = compile_file(root / "src/App.tsx", enable_react=True)
+            self.assertIn("root.count = root.count + 1;", res.code)
+            self.assertIn("root.count = 5;", res.code)
+
+    def test_early_return_with_explicit_else_and_nested_partial_return(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_files(
+                root,
+                {
+                    "src/App.tsx": """
+import { useState } from 'react';
+export default function App() {
+  const [flag, setFlag] = useState(true);
+  const [inner, setInner] = useState(false);
+  const [a, setA] = useState(0);
+  const [b, setB] = useState(0);
+  return (
+    <div>
+      <button onClick={() => {
+        if (flag) { setA(1); return; } else { setA(2); }
+        setB(3);
+      }}>ThenRet</button>
+      <button onClick={() => {
+        if (flag) { setA(1); } else { setA(2); return; }
+        setB(4);
+      }}>ElseRet</button>
+      <button onClick={() => {
+        if (flag) { setA(1); return; } else { setA(2); return; }
+        setB(99);
+      }}>BothRet</button>
+      <button onClick={() => {
+        if (flag) {
+          if (inner) { setA(10); return; }
+          setA(20);
+        }
+        setB(5);
+      }}>PartialRet</button>
+    </div>
+  );
+}
+"""
+                },
+            )
+            res = compile_file(root / "src/App.tsx", enable_react=True)
+            self.assertIn("root.b = root.flag ? root.b : 3;", res.code)
+            self.assertIn("root.b = root.flag ? 4 : root.b;", res.code)
+            self.assertNotIn("99", res.code)
+            self.assertIn("(root.flag && root.inner) ? root.b : 5", res.code)
+
+    def test_lexical_scope_isolation_for_helpers_and_branch_locals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_files(
+                root,
+                {
+                    "src/App.tsx": """
+import { useState } from 'react';
+export default function App() {
+  const [count, setCount] = useState(0);
+  const [flag, setFlag] = useState(true);
+  const x = 10;
+  function bumpByLexicalX() {
+    setCount(c => c + x);
+  }
+  return (
+    <div>
+      <button onClick={() => {
+        const x = 999;
+        const localOnly = () => { setCount(777); };
+        bumpByLexicalX();
+      }}>Lexical</button>
+      <button onClick={() => {
+        localOnly();
+      }}>NoLeak</button>
+      <button onClick={() => {
+        let delta = 1;
+        if (flag) { delta = 5; }
+        setCount(c => c + delta);
+      }}>OuterMut</button>
+      <button onClick={() => {
+        let delta = 1;
+        if (flag) { let delta = 99; }
+        setCount(c => c + delta);
+      }}>ShadowOnly</button>
+    </div>
+  );
+}
+"""
+                },
+            )
+            res = compile_file(root / "src/App.tsx", enable_react=True)
+            # Component helper sees lexical derived `root.derived-x` (10), NOT caller's `999`.
+            self.assertIn("root.count = root.count + root.derived-x;", res.code)
+            self.assertNotIn("999", res.code)
+            # `localOnly` must NOT leak from Lexical button to NoLeak button.
+            self.assertTrue(
+                any("localOnly" in d.message for d in res.diagnostics),
+                res.diagnostics,
+            )
+            # Outer `let delta` mutation merges across branch; shadowing `let delta = 99` does NOT.
+            self.assertIn("root.count = root.count + (root.flag ? 5 : 1);", res.code)
+            self.assertIn("root.count = root.count + 1;", res.code)
+            self.assertNotIn("99", res.code)
+
+    def test_multiple_callbacks_prop_snapshot_and_batching_diagnostics(self):
+        # 1. Pure functional updaters + prop snapshot across callbacks: 0 warnings.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_files(
+                root,
+                {
+                    "src/Child.tsx": """
+interface ChildProps {
+  total: number;
+  onAdd: (n: number) => void;
+  onRecord: (v: number) => void;
+}
+export function Child({ total, onAdd, onRecord }: ChildProps) {
+  return (
+    <button onClick={() => { onAdd(1); onRecord(total); onAdd(2); }}>Run</button>
+  );
+}
+""",
+                    "src/App.tsx": """
+import { useState } from 'react';
+import { Child } from './Child';
+export default function App() {
+  const [total, setTotal] = useState(10);
+  const [seen, setSeen] = useState(0);
+  return <Child total={total} onAdd={(n) => setTotal(t => t + n)} onRecord={(v) => setSeen(v)} />;
+}
+""",
+                },
+            )
+            res = compile_file(root / "src/App.tsx", enable_react=True)
+            warns = [d for d in res.diagnostics if d.level == "warning"]
+            self.assertEqual(warns, [], warns)
+            self.assertIn("snap-prop-total", res.code)
+
+        # 2. Mutually exclusive branches with snapshot setter: at most 1 callback per path -> 0 warnings.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_files(
+                root,
+                {
+                    "src/Child.tsx": """
+interface ChildProps {
+  flag: boolean;
+  onAdd: (n: number) => void;
+}
+export function Child({ flag, onAdd }: ChildProps) {
+  return (
+    <button onClick={() => { if (flag) { onAdd(1); } else { onAdd(2); } }}>Pick</button>
+  );
+}
+""",
+                    "src/App.tsx": """
+import { useState } from 'react';
+import { Child } from './Child';
+export default function App() {
+  const [total, setTotal] = useState(0);
+  return <Child flag={true} onAdd={(n) => setTotal(total + n)} />;
+}
+""",
+                },
+            )
+            res = compile_file(root / "src/App.tsx", enable_react=True)
+            warns = [d for d in res.diagnostics if d.level == "warning"]
+            self.assertEqual(warns, [], warns)
+
+        # 3. Repeated snapshot-dependent callback in one event: explicit cross-component batching warning.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_files(
+                root,
+                {
+                    "src/Child.tsx": """
+interface ChildProps {
+  onAdd: (n: number) => void;
+}
+export function Child({ onAdd }: ChildProps) {
+  return (
+    <button onClick={() => { onAdd(1); onAdd(2); }}>Double</button>
+  );
+}
+""",
+                    "src/App.tsx": """
+import { useState } from 'react';
+import { Child } from './Child';
+export default function App() {
+  const [total, setTotal] = useState(0);
+  return <Child onAdd={(n) => setTotal(total + n)} />;
+}
+""",
+                },
+            )
+            res = compile_file(root / "src/App.tsx", enable_react=True)
+            self.assertTrue(
+                any("cross-component React batching is not supported" in d.message for d in res.diagnostics),
+                res.diagnostics,
+            )
+
+    def test_bundle_fingerprinting_rejects_false_positives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            js = (
+                # Fake wrapper helper (does NOT allocate {exports:{}} lazy thunk).
+                "var fakeW = (m) => m.exports;"
+                # Fake modulepreload call (NOT a 0-arg IIFE).
+                "run('modulepreload relList createElement');"
+                # Real CJS wrapper helper + minimal runtime.
+                "var w=(a,b)=>()=>(b||(a((b={exports:{}}).exports,b,b.exports),a=null),b.exports);"
+                "var r=w(e=>{var s=Symbol.for('react.transitional.element');e.useState=()=>[];});"
+                "var re=w((e,m)=>{m.exports=r();});"
+                "var rd=w(e=>{e.createRoot=()=>({render:()=>{}});});"
+                "var rde=w((e,m)=>{m.exports=rd();});"
+                "var j=w(e=>{var s=Symbol.for('react.transitional.element');e.jsx=()=>{};e.jsxs=()=>{};});"
+                "var je=w((e,m)=>{m.exports=j();})();"
+                # Decoy plain string containing runtime markers MUST NOT be classified as runtime.
+                "var decoy='react.element .createRoot= .useState=';"
+                # Call with argument MUST NOT be classified as runtime namespace instantiation.
+                "var notNs=re(123);"
+                "var R=re(),D=rde();"
+                "D.createRoot(document.getElementById('root')).render(je.jsx(function(){return je.jsx('div',{children:decoy});},{}));"
+            )
+            _write_files(
+                root,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>',
+                    "app.js": js,
+                },
+            )
+            model = parse_react_bundle_html((root / "index.html").read_text(), root)
+            # Non-IIFE `run(...)` MUST emit unrecognized top-level bundle code warning.
+            self.assertTrue(
+                any("unrecognized top-level bundle code" in d.message for d in model.diagnostics),
+                model.diagnostics,
+            )
+            # `decoy` MUST remain a normal app constant, NOT be stripped as runtime.
+            self.assertIn("decoy", model.module_constants)
+
+
 if __name__ == "__main__":
     unittest.main()
