@@ -228,8 +228,6 @@ class TestLayoutsAndWrapping(unittest.TestCase):
             "            vertical-stretch: 0;\n"
             "            preferred-height: scroll-1.preferred-height;\n"
             "            scroll-1 := WebScrollView {\n"
-            "                horizontal-scrollbar-policy: ScrollBarPolicy.as-needed;\n"
-            "                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;\n"
             "                preferred-height: self.natural-height;\n"
             "                vertical-stretch: 0;\n"
             "                VerticalLayout {",
@@ -376,7 +374,9 @@ class TestCompositeComponents(unittest.TestCase):
         self.assertIn('text: "Note";', code)
         self.assertIn('text: "\\"Hello\\"";', code)
         self.assertIn('text: "line 1\\n  line 2";', code)
-        self.assertIn("wrap: no-wrap;", code)
+        # Default wrap: no-wrap is omitted on <pre> (and never turned into word-wrap).
+        self.assertNotIn("wrap: no-wrap;", code)
+        self.assertNotIn("wrap: word-wrap;", code)
 
 
 class TestDiagnostics(unittest.TestCase):
@@ -1221,8 +1221,8 @@ class TestSizingAndBindingSemantics(unittest.TestCase):
         self.assertEqual(outer_p["scrollbar-thumb-color"], "#2563eb")
         self.assertEqual(outer_p["scrollbar-track-color"], "#e2e8f0")
 
-        # inner inherits scrollbar-color, NOT scrollbar-width
-        self.assertEqual(inner_p["vertical-scrollbar-policy"], "ScrollBarPolicy.as-needed")
+        # inner inherits scrollbar-color, NOT scrollbar-width (omits default as-needed policy)
+        self.assertNotIn("vertical-scrollbar-policy", inner_p)
         self.assertEqual(inner_p["scrollbar-thumb-color"], "#2563eb")
         self.assertEqual(inner_p["scrollbar-track-color"], "#e2e8f0")
 
@@ -1314,10 +1314,8 @@ class TestSizingAndBindingSemantics(unittest.TestCase):
             scroll_props.get("horizontal-scrollbar-policy"),
             "ScrollBarPolicy.always-off",
         )
-        self.assertEqual(
-            scroll_props.get("vertical-scrollbar-policy"),
-            "ScrollBarPolicy.as-needed",
-        )
+        # Default ScrollBarPolicy.as-needed is omitted on WebScrollView.
+        self.assertNotIn("vertical-scrollbar-policy", scroll_props)
         self.assertNotIn("viewport-width", scroll_props)
         for text_node in (n for n in nodes if n.element == "Text"):
             self.assertFalse(any(p.name == "wrap" for p in text_node.properties))
@@ -1571,7 +1569,8 @@ class TestVisualFidelityAndLayoutSemantics(unittest.TestCase):
         b0 = {p.name: p.value for p in bars[0].properties}
         b1 = {p.name: p.value for p in bars[1].properties}
         self.assertEqual(b0["progress"], "0.45")
-        self.assertEqual(b0["fill-color"], "#2563eb")
+        # Default WebProgress fill-color (#2563eb) is omitted; non-default is preserved.
+        self.assertNotIn("fill-color", b0)
         self.assertEqual(b1["progress"], "0.87")
         self.assertEqual(b1["fill-color"], "#d97706")
 
@@ -1642,7 +1641,8 @@ class TestVisualFidelityAndLayoutSemantics(unittest.TestCase):
         # and measures natural content size via content-box to avoid Flickable binding loops.
         self.assertIn("component WebScrollView {", code)
         self.assertIn("out property <length> natural-height: content-box.preferred-height;", code)
-        self.assertIn("width: 100%;\n        height: 100%;", code)
+        self.assertNotIn("wheel-ta := TouchArea {\n        x: 0px;", code)
+        self.assertNotIn("viewport := Rectangle {\n            x: 0px;", code)
         self.assertIn(
             "(root.vertical-scrollbar-policy == ScrollBarPolicy.always-on)", code
         )
@@ -1658,7 +1658,7 @@ class TestVisualFidelityAndLayoutSemantics(unittest.TestCase):
         # 1. Unpainted max-height + overflow-y: auto + overflow-x: hidden
         s0 = {p.name: p.value for p in scrolls[0].properties}
         self.assertEqual(s0["horizontal-scrollbar-policy"], "ScrollBarPolicy.always-off")
-        self.assertEqual(s0["vertical-scrollbar-policy"], "ScrollBarPolicy.as-needed")
+        self.assertNotIn("vertical-scrollbar-policy", s0)
         self.assertEqual(s0["content-width"], "self.visible-width")
         self.assertEqual(s0["max-height"], "224px")
         self.assertEqual(s0["preferred-height"], "min(self.natural-height, 224px)")
@@ -1674,11 +1674,12 @@ class TestVisualFidelityAndLayoutSemantics(unittest.TestCase):
         self.assertEqual(s1["preferred-height"], "min(self.natural-height, 180px)")
         self.assertEqual(s1["vertical-stretch"], "0")
 
-        # 3. flex: 1 + overflow-y: auto keeps vertical-stretch: 1 and does not clamp preferred-height
+        # 3. flex: 1 + overflow-y: auto relies on WebScrollView's default vertical-stretch: 1
+        # and does not clamp preferred-height or emit redundant as-needed policy.
         s2 = {p.name: p.value for p in scrolls[2].properties}
-        self.assertEqual(s2["vertical-stretch"], "1")
+        self.assertNotIn("vertical-stretch", s2)
         self.assertEqual(s2["horizontal-scrollbar-policy"], "ScrollBarPolicy.always-off")
-        self.assertEqual(s2["vertical-scrollbar-policy"], "ScrollBarPolicy.as-needed")
+        self.assertNotIn("vertical-scrollbar-policy", s2)
         self.assertNotIn("preferred-height", s2)
 
         # 4. Horizontal overflow-x: scroll + overflow-y: hidden + max-width
@@ -1770,6 +1771,229 @@ class TestVisualFidelityAndLayoutSemantics(unittest.TestCase):
         pr_props = {p.name: p.value for p in painted_rect.properties}
         self.assertTrue(
             str(pr_props.get("preferred-height", "")).endswith(".preferred-height")
+        )
+
+
+class TestRedundantPropertyElimination(unittest.TestCase):
+    def test_native_element_defaults_and_non_defaults(self) -> None:
+        html = """
+        <style>
+            .row { display: flex; align-items: flex-start; }
+            .plain-text {
+                white-space: nowrap;
+                font-weight: 400;
+                color: #000000;
+                text-align: left;
+            }
+            .centered-text {
+                vertical-align: middle;
+                text-align: center;
+            }
+            .plain-box {
+                background: transparent;
+                border: 0px solid transparent;
+                opacity: 1;
+            }
+        </style>
+        <div class="row">
+            <span class="plain-text">Top</span>
+            <span class="centered-text">Center</span>
+            <div class="plain-box"><span>Inner</span></div>
+        </div>
+        """
+        result = compile_html(html)
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+        plain_text = next(
+            n
+            for n in nodes
+            if n.element == "Text"
+            and any(p.name == "text" and p.value == "Top" for p in n.properties)
+        )
+        pt = {p.name: p.value for p in plain_text.properties}
+        # Native Text omits guaranteed defaults (vertical-alignment: top, wrap: no-wrap).
+        self.assertNotIn("vertical-alignment", pt)
+        self.assertNotIn("wrap", pt)
+        # Native Text preserves font-weight: 400 (default is 0), color (style-computed),
+        # and explicit horizontal-alignment: left (default is start).
+        self.assertEqual(pt.get("font-weight"), "400")
+        self.assertEqual(pt.get("color"), "#000000")
+        self.assertEqual(pt.get("horizontal-alignment"), "left")
+
+        centered = next(
+            n
+            for n in nodes
+            if n.element == "Text"
+            and any(p.name == "text" and p.value == "Center" for p in n.properties)
+        )
+        cp = {p.name: p.value for p in centered.properties}
+        self.assertEqual(cp.get("horizontal-alignment"), "center")
+
+        # Empty-surface Rectangle drops background: transparent, border-width: 0px,
+        # border-color: transparent, opacity: 1.
+        for rect in (n for n in nodes if n.element == "Rectangle"):
+            rp = {p.name: p.value for p in rect.properties}
+            self.assertNotEqual(rp.get("background"), "transparent")
+            self.assertNotIn("border-width", rp)
+            self.assertNotIn("opacity", rp)
+
+    def test_custom_component_defaults_vs_explicit_overrides(self) -> None:
+        html = """
+        <style>
+            .sel-zero { padding: 0; border-width: 1px; border-color: #e2e8f0; }
+            .sel-default { padding: 0 10px; border-width: 1px; border-color: #e2e8f0; }
+            .inp-default { padding: 0 12px; color: #0f172a; background: #ffffff; }
+            .inp-custom { padding: 6px 12px; color: #dc2626; background: #f8fafc; }
+            .btn-default { padding: 0 14px; font-weight: 400; font-size: 14px; background: #2563eb; }
+            .prog-default { background: #f1f5f9; border-width: 0; accent-color: #2563eb; }
+            .prog-custom { background: #f1f5f9; border-width: 0; accent-color: #d97706; }
+            .scroll-capped { overflow-y: auto; max-height: 120px; }
+        </style>
+        <select class="sel-zero"><option>A</option></select>
+        <select class="sel-default"><option>B</option></select>
+        <input class="inp-default" type="text" />
+        <input class="inp-custom" type="text" />
+        <button class="btn-default">Go</button>
+        <progress class="prog-default" value="0.5"></progress>
+        <progress class="prog-custom" value="0.5"></progress>
+        <div class="scroll-capped"><p>Scroll</p></div>
+        """
+        result = compile_html(html)
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+
+        selects = [n for n in nodes if n.element == "WebSelect"]
+        s_zero = {p.name: p.value for p in selects[0].properties}
+        s_def = {p.name: p.value for p in selects[1].properties}
+        # WebSelect defaults pad-left/pad-right to 10px: explicit 0px overrides MUST survive!
+        self.assertNotIn("pad-top", s_zero)
+        self.assertNotIn("pad-bottom", s_zero)
+        self.assertEqual(s_zero.get("pad-left"), "0px")
+        self.assertEqual(s_zero.get("pad-right"), "0px")
+        # Matching 0 10px drops all four pad-* properties.
+        for side in ("pad-top", "pad-right", "pad-bottom", "pad-left"):
+            self.assertNotIn(side, s_def)
+
+        inputs = [n for n in nodes if n.element == "WebTextInput"]
+        i_def = {p.name: p.value for p in inputs[0].properties}
+        i_cus = {p.name: p.value for p in inputs[1].properties}
+        self.assertNotIn("pad-top", i_def)
+        self.assertNotIn("pad-bottom", i_def)
+        self.assertNotIn("text-color", i_def)
+        self.assertNotIn("normal-background", i_def)
+        self.assertEqual(i_def.get("pad-left"), "12px")
+        self.assertEqual(i_cus.get("pad-top"), "6px")
+        self.assertEqual(i_cus.get("text-color"), "#dc2626")
+        self.assertEqual(i_cus.get("normal-background"), "#f8fafc")
+
+        btn = {p.name: p.value for p in next(n for n in nodes if n.element == "WebButton").properties}
+        self.assertNotIn("pad-top", btn)
+        self.assertNotIn("pad-bottom", btn)
+        self.assertNotIn("font-weight", btn)
+        self.assertNotIn("font-size", btn)
+        self.assertEqual(btn.get("pad-left"), "14px")
+
+        progs = [n for n in nodes if n.element == "WebProgress"]
+        p_def = {p.name: p.value for p in progs[0].properties}
+        p_cus = {p.name: p.value for p in progs[1].properties}
+        self.assertNotIn("border-width", p_def)
+        self.assertNotIn("fill-color", p_def)
+        self.assertNotIn("border-width", p_cus)
+        self.assertEqual(p_cus.get("fill-color"), "#d97706")
+
+        scroll = {p.name: p.value for p in next(n for n in nodes if n.element == "WebScrollView").properties}
+        # WebScrollView defaults vertical-stretch to 1: explicit 0 MUST survive!
+        self.assertEqual(scroll.get("vertical-stretch"), "0")
+        self.assertNotIn("vertical-scrollbar-policy", scroll)
+
+    def test_guards_preserve_shadows_responsive_root_and_dividers(self) -> None:
+        html = """
+        <style>
+            .shadow-rect {
+                background: transparent;
+                box-shadow: 0 2px 8px #00000022;
+            }
+            .shadow-btn {
+                background: #2563eb;
+                border-width: 0px;
+                box-shadow: 0 1px 2px #2563eb33;
+            }
+            .divider {
+                border-bottom: 1px solid #e2e8f0;
+                background: #ffffff;
+            }
+            .resp {
+                background: #ffffff;
+            }
+            @media (max-width: 768px) {
+                .resp {
+                    background: transparent;
+                }
+            }
+        </style>
+        <div class="shadow-rect"><span>Sh</span></div>
+        <button class="shadow-btn">Act</button>
+        <div class="divider"><span>Div</span></div>
+        <div class="resp"><span>R</span></div>
+        """
+        result = compile_html(html)
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+
+        # Responsive root layout keeps decoupling bindings.
+        root_body = result.slint_doc.children[0]
+        rb = {p.name: p.value for p in root_body.properties}
+        self.assertEqual(rb.get("x"), "0px")
+        self.assertEqual(rb.get("y"), "0px")
+        self.assertEqual(rb.get("width"), "100%")
+        self.assertEqual(rb.get("height"), "100%")
+
+        # Drop-shadow shape guard keeps background: transparent on Rectangle
+        # and border-width: 0px on WebButton.
+        shadow_rect = next(
+            n
+            for n in nodes
+            if n.element == "Rectangle"
+            and any(p.name == "drop-shadow-blur" and p.value == "8px" for p in n.properties)
+        )
+        self.assertTrue(
+            any(p.name == "background" and p.value == "transparent" for p in shadow_rect.properties)
+        )
+        shadow_btn = next(n for n in nodes if n.element == "WebButton")
+        self.assertTrue(
+            any(p.name == "border-width" and p.value == "0px" for p in shadow_btn.properties)
+        )
+
+        # Side-border divider Rectangle keeps width: 100%; height: 1px; pair.
+        divider = next(
+            n
+            for n in nodes
+            if n.element == "Rectangle"
+            and any(p.name == "height" and p.value == "1px" for p in n.properties)
+            and any(p.name == "background" and p.value == "#e2e8f0" for p in n.properties)
+        )
+        self.assertTrue(
+            any(p.name == "width" and p.value == "100%" for p in divider.properties)
+        )
+
+        # Responsive ternary referencing default value (transparent) is never stripped.
+        self.assertTrue(
+            any(
+                p.name == "background"
+                and p.value == "root.width <= 768px ? transparent : #ffffff"
+                for n in nodes
+                for p in n.properties
+            )
+        )
+
+    def test_std_widgets_are_not_stripped(self) -> None:
+        html = """
+        <button>Plain</button>
+        <input type="text" placeholder="" />
+        <select><option>One</option></select>
+        """
+        result = compile_html(html)
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+        line_edit = next(n for n in nodes if n.element == "LineEdit")
+        self.assertTrue(
+            any(p.name == "placeholder-text" and p.value == "" for p in line_edit.properties)
         )
 
 

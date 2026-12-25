@@ -115,10 +115,6 @@ component WebScrollView {
     }
 
     wheel-ta := TouchArea {
-        x: 0px;
-        y: 0px;
-        width: 100%;
-        height: 100%;
         enabled: root.enabled && (root.can-scroll-v || root.can-scroll-h);
         scroll-event(event) => {
             if (root.can-scroll-v && event.delta-y != 0px) {
@@ -145,10 +141,6 @@ component WebScrollView {
         }
 
         viewport := Rectangle {
-            x: 0px;
-            y: 0px;
-            width: 100%;
-            height: 100%;
             clip: true;
 
             content-box := Rectangle {
@@ -407,7 +399,6 @@ component WebTextInput inherits Rectangle {
                 font-weight: root.font-weight;
                 font-family: root.font-family;
                 vertical-alignment: center;
-                overflow: clip;
             }
             ti := TextInput {
                 width: 100%;
@@ -418,7 +409,6 @@ component WebTextInput inherits Rectangle {
                 font-weight: root.font-weight;
                 font-family: root.font-family;
                 input-type: root.input-type;
-                single-line: true;
                 vertical-alignment: center;
             }
         }
@@ -897,13 +887,10 @@ export component App inherits Window {
                                         min-width: root.width <= 768px ? 180px : 0px;
                                         focus-background: #ffffff;
                                         focus-border-color: #2563eb;
-                                        pad-top: 0px;
                                         pad-right: 12px;
-                                        pad-bottom: 0px;
                                         pad-left: 12px;
                                         font-family: "Inter";
                                         font-size: 13px;
-                                        text-color: #0f172a;
                                     }
                                 }
                                 VerticalLayout {
@@ -916,10 +903,6 @@ export component App inherits Window {
                                         background: #ffffff;
                                         border-width: 1px;
                                         border-color: #e2e8f0;
-                                        pad-top: 0px;
-                                        pad-right: 10px;
-                                        pad-bottom: 0px;
-                                        pad-left: 10px;
                                         font-family: "Inter";
                                         font-size: 13px;
                                         font-weight: 500;
@@ -940,9 +923,7 @@ export component App inherits Window {
                                         drop-shadow-blur: 2px;
                                         drop-shadow-color: #2563eb33;
                                         hover-background: #1d4ed8;
-                                        pad-top: 0px;
                                         pad-right: 14px;
-                                        pad-bottom: 0px;
                                         pad-left: 14px;
                                         font-family: "Inter";
                                         text-color: #ffffff;
@@ -957,10 +938,8 @@ export component App inherits Window {
                 }
                 WebScrollView {
                     horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                    vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
                     horizontal-scrolling-enabled: false;
                     content-width: self.visible-width;
-                    vertical-stretch: 1;
                     VerticalLayout {
                         spacing: 20px;
                         padding-top: 24px;
@@ -1388,7 +1367,6 @@ export component App inherits Window {
                                                     font-family: "Inter";
                                                     font-size: 11.84px;
                                                     color: #64748b;
-                                                    vertical-alignment: top;
                                                 }
                                             }
                                             Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: #f1f5f9; }
@@ -1439,7 +1417,6 @@ export component App inherits Window {
                                                     font-family: "Inter";
                                                     font-size: 11.84px;
                                                     color: #64748b;
-                                                    vertical-alignment: top;
                                                 }
                                             }
                                             Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: #f1f5f9; }
@@ -1490,7 +1467,6 @@ export component App inherits Window {
                                                     font-family: "Inter";
                                                     font-size: 11.84px;
                                                     color: #64748b;
-                                                    vertical-alignment: top;
                                                 }
                                             }
                                             Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: #f1f5f9; }
@@ -1540,7 +1516,6 @@ export component App inherits Window {
                                                 font-family: "Inter";
                                                 font-size: 11.84px;
                                                 color: #64748b;
-                                                vertical-alignment: top;
                                             }
                                         }
                                     }
@@ -1608,7 +1583,6 @@ export component App inherits Window {
                                     }
                                     WebScrollView {
                                         horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
-                                        vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
                                         horizontal-scrolling-enabled: false;
                                         content-width: self.visible-width;
                                         max-height: 224px;
@@ -1642,11 +1616,9 @@ export component App inherits Window {
                                                 }
                                                 WebProgress {
                                                     progress: 0.98;
-                                                    fill-color: #2563eb;
                                                     height: 8px;
                                                     border-radius: 999px;
                                                     background: #f1f5f9;
-                                                    border-width: 0px;
                                                 }
                                             }
                                             VerticalLayout {
@@ -1673,11 +1645,9 @@ export component App inherits Window {
                                                 }
                                                 WebProgress {
                                                     progress: 0.95;
-                                                    fill-color: #2563eb;
                                                     height: 8px;
                                                     border-radius: 999px;
                                                     background: #f1f5f9;
-                                                    border-width: 0px;
                                                 }
                                             }
                                             VerticalLayout {
@@ -1708,7 +1678,6 @@ export component App inherits Window {
                                                     height: 8px;
                                                     border-radius: 999px;
                                                     background: #f1f5f9;
-                                                    border-width: 0px;
                                                 }
                                             }
                                             VerticalLayout {
@@ -1735,11 +1704,9 @@ export component App inherits Window {
                                                 }
                                                 WebProgress {
                                                     progress: 0.92;
-                                                    fill-color: #2563eb;
                                                     height: 8px;
                                                     border-radius: 999px;
                                                     background: #f1f5f9;
-                                                    border-width: 0px;
                                                 }
                                             }
                                             VerticalLayout {
@@ -1766,11 +1733,9 @@ export component App inherits Window {
                                                 }
                                                 WebProgress {
                                                     progress: 0.99;
-                                                    fill-color: #2563eb;
                                                     height: 8px;
                                                     border-radius: 999px;
                                                     background: #f1f5f9;
-                                                    border-width: 0px;
                                                 }
                                             }
                                         }
