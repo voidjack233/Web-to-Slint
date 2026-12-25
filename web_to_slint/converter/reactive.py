@@ -14,6 +14,7 @@ from ..ir import (
     IRRepeatNode,
     IRStateDecl,
     IRType,
+    IRVarRefExpr,
 )
 from .actions import format_action_body, lower_actions
 from .ast import (
@@ -231,12 +232,27 @@ def attach_generic_events(
         return nodes
     target = nodes[0]
     el = target.element
+    # Guard WebButton click handlers when a dynamic `disabled` attribute is present.
+    disabled_guard: str | None = None
+    if el == "WebButton" and "disabled" in node.dynamic_attributes:
+        dis_s, _ = lower_expr(node.dynamic_attributes["disabled"], ctx, top_level=False)
+        disabled_guard = f"!{dis_s}"
     for ev_name, actions in node.events.items():
         ev_low = ev_name.strip().lower()
         if ev_low == "click":
             stmts = lower_actions(actions, ctx)
             if not stmts:
                 continue
+            if disabled_guard is not None:
+                stmts = [
+                    "\n".join(
+                        [
+                            f"if ({disabled_guard}) {{",
+                            *[f"    {s}" for s in stmts],
+                            "}",
+                        ]
+                    )
+                ]
             body = format_action_body(stmts)
             if el in ("Button", "WebButton", "TouchArea"):
                 target.handlers = [
@@ -244,12 +260,26 @@ def attach_generic_events(
                 ]
                 target.handlers.append(SlintHandler(name="clicked", body=body))
             elif el == "Rectangle":
-                ta = SlintNode(
-                    element="TouchArea",
-                    properties=[SlintProperty("mouse-cursor", "pointer", "raw")],
-                    handlers=[SlintHandler(name="clicked", body=body)],
+                existing_ta = next(
+                    (
+                        c
+                        for c in target.children
+                        if isinstance(c, SlintNode) and c.element == "TouchArea"
+                    ),
+                    None,
                 )
-                target.children.append(ta)
+                if node.role == "link" and existing_ta is not None:
+                    existing_ta.handlers = [
+                        h for h in existing_ta.handlers if h.name != "clicked"
+                    ]
+                    existing_ta.handlers.append(SlintHandler(name="clicked", body=body))
+                else:
+                    ta = SlintNode(
+                        element="TouchArea",
+                        properties=[SlintProperty("mouse-cursor", "pointer", "raw")],
+                        handlers=[SlintHandler(name="clicked", body=body)],
+                    )
+                    target.children.append(ta)
             else:
                 wrapper = SlintNode(
                     element="TouchArea",
@@ -296,10 +326,29 @@ def attach_generic_events(
                         )
                     )
             elif el in ("ComboBox", "WebSelect"):
-                stmts = lower_actions(
-                    actions, ctx, event_params={"value": ("val", IRType.string())}
-                )
+                sync_prefix: list[str] = []
+                val_attr = node.dynamic_attributes.get("value")
+                if (
+                    el == "WebSelect"
+                    and isinstance(val_attr, IRVarRefExpr)
+                    and val_attr.scope == "state"
+                    and not val_attr.field_path
+                    and ctx.scope is not None
+                ):
+                    resolved_val = ctx.scope.resolve_member("state", val_attr.name)
+                    if resolved_val is not None:
+                        sync_prefix.append(f"root.{resolved_val[0]} = val;")
+                        ctx.mutated_properties.add(resolved_val[0])
+                stmts = [
+                    *sync_prefix,
+                    *lower_actions(
+                        actions, ctx, event_params={"value": ("val", IRType.string())}
+                    ),
+                ]
                 if stmts:
+                    target.handlers = [
+                        h for h in target.handlers if h.name != "selected(val)"
+                    ]
                     target.handlers.append(
                         SlintHandler(
                             name="selected(val)",

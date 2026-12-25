@@ -1,0 +1,380 @@
+{
+  "category": "operators",
+  "entries": {
+    "unary.!": {
+      "operation": "!",
+      "receiver_type": "any",
+      "args": [{"name": "operand", "type": "any"}],
+      "return_type": "bool",
+      "overloads": [
+        {"args": ["bool"], "return_type": "bool"},
+        {"args": ["string"], "return_type": "bool"},
+        {"args": ["int"], "return_type": "bool"},
+        {"args": ["float"], "return_type": "bool"}
+      ],
+      "strategy": "native_op",
+      "handler": "unary_not",
+      "status": "exact",
+      "limitations": "Coerces supported types using JavaScript truthiness (empty string and 0 are falsy). Unsupported operands propagate IRUnsupportedExpr."
+    },
+    "unary.-": {
+      "operation": "-",
+      "receiver_type": "number",
+      "args": [{"name": "operand", "type": "number"}],
+      "return_type": "number",
+      "overloads": [
+        {"args": ["int"], "return_type": "int"},
+        {"args": ["float"], "return_type": "float"}
+      ],
+      "strategy": "native_op",
+      "handler": "unary_neg",
+      "status": "exact",
+      "limitations": "Slint int is signed 32-bit; values outside [-2147483648, 2147483647] may overflow."
+    },
+    "unary.+": {
+      "operation": "+",
+      "receiver_type": "number",
+      "args": [{"name": "operand", "type": "number"}],
+      "return_type": "number",
+      "overloads": [
+        {"args": ["int"], "return_type": "int"},
+        {"args": ["float"], "return_type": "float"}
+      ],
+      "strategy": "native_op",
+      "handler": "unary_plus",
+      "status": "approximate",
+      "limitations": "Numeric unary plus preserves numeric operands; string-to-number coercion is unsupported."
+    },
+    "unary.typeof": {
+      "operation": "typeof",
+      "receiver_type": "any",
+      "args": [{"name": "operand", "type": "any"}],
+      "return_type": "string",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Runtime typeof reflection is not supported."
+    },
+    "update.++": {
+      "operation": "++",
+      "receiver_type": "number",
+      "args": [],
+      "return_type": "number",
+      "overloads": [
+        {"args": ["int"], "return_type": "int"},
+        {"args": ["float"], "return_type": "float"}
+      ],
+      "strategy": "native_op",
+      "handler": "update_inc",
+      "status": "exact",
+      "limitations": "Supported as a statement on mutable state variables; Slint int is signed 32-bit."
+    },
+    "update.--": {
+      "operation": "--",
+      "receiver_type": "number",
+      "args": [],
+      "return_type": "number",
+      "overloads": [
+        {"args": ["int"], "return_type": "int"},
+        {"args": ["float"], "return_type": "float"}
+      ],
+      "strategy": "native_op",
+      "handler": "update_dec",
+      "status": "exact",
+      "limitations": "Supported as a statement on mutable state variables; Slint int is signed 32-bit."
+    },
+    "binary.+": {
+      "operation": "+",
+      "receiver_type": "any",
+      "args": [{"name": "left", "type": "any"}, {"name": "right", "type": "any"}],
+      "return_type": "any",
+      "overloads": [
+        {"args": ["int", "int"], "return_type": "int"},
+        {"args": ["float", "float"], "return_type": "float"},
+        {"args": ["int", "float"], "return_type": "float"},
+        {"args": ["float", "int"], "return_type": "float"},
+        {"args": ["string", "any"], "return_type": "string"},
+        {"args": ["any", "string"], "return_type": "string"}
+      ],
+      "strategy": "native_op",
+      "handler": "binary_add",
+      "status": "exact",
+      "limitations": "Promotes int+float to float and coerces to string if either operand is string. Slint int is signed 32-bit."
+    },
+    "binary.-": {
+      "operation": "-",
+      "receiver_type": "number",
+      "args": [{"name": "left", "type": "number"}, {"name": "right", "type": "number"}],
+      "return_type": "number",
+      "overloads": [
+        {"args": ["int", "int"], "return_type": "int"},
+        {"args": ["float", "float"], "return_type": "float"},
+        {"args": ["int", "float"], "return_type": "float"},
+        {"args": ["float", "int"], "return_type": "float"}
+      ],
+      "strategy": "native_op",
+      "handler": "binary_arith",
+      "status": "exact",
+      "limitations": "Slint int is signed 32-bit."
+    },
+    "binary.*": {
+      "operation": "*",
+      "receiver_type": "number",
+      "args": [{"name": "left", "type": "number"}, {"name": "right", "type": "number"}],
+      "return_type": "number",
+      "overloads": [
+        {"args": ["int", "int"], "return_type": "int"},
+        {"args": ["float", "float"], "return_type": "float"},
+        {"args": ["int", "float"], "return_type": "float"},
+        {"args": ["float", "int"], "return_type": "float"}
+      ],
+      "strategy": "native_op",
+      "handler": "binary_arith",
+      "status": "exact",
+      "limitations": "Slint int is signed 32-bit; large integer products may overflow."
+    },
+    "binary./": {
+      "operation": "/",
+      "receiver_type": "number",
+      "args": [{"name": "left", "type": "number"}, {"name": "right", "type": "number"}],
+      "return_type": "float",
+      "overloads": [
+        {"args": ["int", "int"], "return_type": "float"},
+        {"args": ["float", "float"], "return_type": "float"},
+        {"args": ["int", "float"], "return_type": "float"},
+        {"args": ["float", "int"], "return_type": "float"}
+      ],
+      "strategy": "native_expression",
+      "handler": "binary_div",
+      "status": "exact",
+      "limitations": "Promotes int/int to floating-point division ((a * 1.0) / b) to match JavaScript semantics. NaN/Infinity edge cases depend on Slint float backend."
+    },
+    "binary.%": {
+      "operation": "%",
+      "receiver_type": "number",
+      "args": [{"name": "left", "type": "number"}, {"name": "right", "type": "number"}],
+      "return_type": "number",
+      "overloads": [
+        {"args": ["int", "int"], "return_type": "int"},
+        {"args": ["float", "float"], "return_type": "float"}
+      ],
+      "strategy": "native_expression",
+      "handler": "binary_mod",
+      "status": "approximate",
+      "limitations": "Lowers to Math.mod(a, b). Negative dividend sign behavior follows Slint Math.mod."
+    },
+    "binary.**": {
+      "operation": "**",
+      "receiver_type": "number",
+      "args": [{"name": "left", "type": "number"}, {"name": "right", "type": "number"}],
+      "return_type": "float",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Exponentiation operator is not yet lowered."
+    },
+    "binary.==": {
+      "operation": "==",
+      "receiver_type": "any",
+      "args": [{"name": "left", "type": "any"}, {"name": "right", "type": "any"}],
+      "return_type": "bool",
+      "overloads": [],
+      "strategy": "native_op",
+      "handler": "binary_cmp",
+      "status": "approximate",
+      "limitations": "Lowers to strict typed Slint ==; JavaScript abstract coercion between mismatched types is unsupported."
+    },
+    "binary.===": {
+      "operation": "===",
+      "receiver_type": "any",
+      "args": [{"name": "left", "type": "any"}, {"name": "right", "type": "any"}],
+      "return_type": "bool",
+      "overloads": [],
+      "strategy": "native_op",
+      "handler": "binary_cmp",
+      "status": "exact",
+      "limitations": "Strict equality maps directly to Slint == for matching primitive types."
+    },
+    "binary.!=": {
+      "operation": "!=",
+      "receiver_type": "any",
+      "args": [{"name": "left", "type": "any"}, {"name": "right", "type": "any"}],
+      "return_type": "bool",
+      "overloads": [],
+      "strategy": "native_op",
+      "handler": "binary_cmp",
+      "status": "approximate",
+      "limitations": "Lowers to strict typed Slint !=; JavaScript abstract coercion is unsupported."
+    },
+    "binary.!==": {
+      "operation": "!==",
+      "receiver_type": "any",
+      "args": [{"name": "left", "type": "any"}, {"name": "right", "type": "any"}],
+      "return_type": "bool",
+      "overloads": [],
+      "strategy": "native_op",
+      "handler": "binary_cmp",
+      "status": "exact",
+      "limitations": "Strict inequality maps directly to Slint != for matching primitive types."
+    },
+    "binary.<": {
+      "operation": "<",
+      "receiver_type": "any",
+      "args": [{"name": "left", "type": "any"}, {"name": "right", "type": "any"}],
+      "return_type": "bool",
+      "overloads": [],
+      "strategy": "native_op",
+      "handler": "binary_cmp",
+      "status": "exact",
+      "limitations": "Operands must share compatible numeric or string types."
+    },
+    "binary.<=": {
+      "operation": "<=",
+      "receiver_type": "any",
+      "args": [{"name": "left", "type": "any"}, {"name": "right", "type": "any"}],
+      "return_type": "bool",
+      "overloads": [],
+      "strategy": "native_op",
+      "handler": "binary_cmp",
+      "status": "exact",
+      "limitations": "Operands must share compatible numeric or string types."
+    },
+    "binary.>": {
+      "operation": ">",
+      "receiver_type": "any",
+      "args": [{"name": "left", "type": "any"}, {"name": "right", "type": "any"}],
+      "return_type": "bool",
+      "overloads": [],
+      "strategy": "native_op",
+      "handler": "binary_cmp",
+      "status": "exact",
+      "limitations": "Operands must share compatible numeric or string types."
+    },
+    "binary.>=": {
+      "operation": ">=",
+      "receiver_type": "any",
+      "args": [{"name": "left", "type": "any"}, {"name": "right", "type": "any"}],
+      "return_type": "bool",
+      "overloads": [],
+      "strategy": "native_op",
+      "handler": "binary_cmp",
+      "status": "exact",
+      "limitations": "Operands must share compatible numeric or string types."
+    },
+    "binary.&&": {
+      "operation": "&&",
+      "receiver_type": "any",
+      "args": [{"name": "left", "type": "any"}, {"name": "right", "type": "any"}],
+      "return_type": "any",
+      "overloads": [
+        {"args": ["bool", "bool"], "return_type": "bool"},
+        {"args": ["string", "string"], "return_type": "string"},
+        {"args": ["int", "int"], "return_type": "int"},
+        {"args": ["float", "float"], "return_type": "float"}
+      ],
+      "strategy": "native_expression",
+      "handler": "logical_and",
+      "status": "exact",
+      "limitations": "Preserves operand-returning JS semantics (a ? b : a) for matching value types and boolean short-circuiting in conditions. Mixed value types outside condition position are unsupported."
+    },
+    "binary.||": {
+      "operation": "||",
+      "receiver_type": "any",
+      "args": [{"name": "left", "type": "any"}, {"name": "right", "type": "any"}],
+      "return_type": "any",
+      "overloads": [
+        {"args": ["bool", "bool"], "return_type": "bool"},
+        {"args": ["string", "string"], "return_type": "string"},
+        {"args": ["int", "int"], "return_type": "int"},
+        {"args": ["float", "float"], "return_type": "float"}
+      ],
+      "strategy": "native_expression",
+      "handler": "logical_or",
+      "status": "exact",
+      "limitations": "Preserves operand-returning JS semantics (a ? a : b) for matching value types and boolean short-circuiting in conditions. Mixed value types outside condition position are unsupported."
+    },
+    "binary.??": {
+      "operation": "??",
+      "receiver_type": "any",
+      "args": [{"name": "left", "type": "any"}, {"name": "right", "type": "any"}],
+      "return_type": "any",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Nullish coalescing is not yet supported for runtime Slint values."
+    },
+    "ternary.?:": {
+      "operation": "?:",
+      "receiver_type": "any",
+      "args": [
+        {"name": "test", "type": "any"},
+        {"name": "consequent", "type": "any"},
+        {"name": "alternate", "type": "any"}
+      ],
+      "return_type": "any",
+      "overloads": [],
+      "strategy": "native_expression",
+      "handler": "ternary",
+      "status": "exact",
+      "limitations": "Test expression is coerced via JavaScript truthiness; branches must share compatible Slint types."
+    },
+    "assign.=": {
+      "operation": "=",
+      "receiver_type": "any",
+      "args": [{"name": "value", "type": "any"}],
+      "return_type": "any",
+      "overloads": [],
+      "strategy": "native_op",
+      "handler": "assign",
+      "status": "exact",
+      "limitations": "Supported for declared mutable state variables and supported DOM properties."
+    },
+    "assign.+=": {
+      "operation": "+=",
+      "receiver_type": "any",
+      "args": [{"name": "value", "type": "any"}],
+      "return_type": "any",
+      "overloads": [],
+      "strategy": "native_op",
+      "handler": "assign_compound",
+      "status": "exact",
+      "limitations": "Supported on declared mutable state variables."
+    },
+    "assign.-=": {
+      "operation": "-=",
+      "receiver_type": "number",
+      "args": [{"name": "value", "type": "number"}],
+      "return_type": "number",
+      "overloads": [],
+      "strategy": "native_op",
+      "handler": "assign_compound",
+      "status": "exact",
+      "limitations": "Supported on declared mutable numeric state variables."
+    },
+    "assign.*=": {
+      "operation": "*=",
+      "receiver_type": "number",
+      "args": [{"name": "value", "type": "number"}],
+      "return_type": "number",
+      "overloads": [],
+      "strategy": "native_op",
+      "handler": "assign_compound",
+      "status": "exact",
+      "limitations": "Supported on declared mutable numeric state variables."
+    },
+    "assign./=": {
+      "operation": "/=",
+      "receiver_type": "number",
+      "args": [{"name": "value", "type": "number"}],
+      "return_type": "float",
+      "overloads": [],
+      "strategy": "native_op",
+      "handler": "assign_compound",
+      "status": "exact",
+      "limitations": "Promotes int target state to float when dividing two integers."
+    }
+  }
+}

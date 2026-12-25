@@ -632,6 +632,339 @@ def _style_ir_subtree(
     )
 
 
+def _build_and_expr(terms: list) -> object:
+    from .ir import IRBinaryExpr
+
+    expr = terms[0]
+    for term in terms[1:]:
+        expr = IRBinaryExpr("&&", expr, term)
+    return expr
+
+
+def resolve_dynamic_classes_on_ir(
+    ir_doc: IRDocument,
+    soup: BeautifulSoup | None = None,
+    base_dir: Path | None = None,
+    registry: Registry | None = None,
+    extra_css_text: str | None = None,
+) -> IRDocument:
+    """Re-resolve IRNode styles and conditional_styles with exact CSS cascade for dynamic_classes."""
+    reg = registry or Registry()
+    rules: list[tuple[str, dict[str, str]]] = []
+    media_rules: list[MediaRule] = []
+    if soup is not None:
+        r, m = load_all_styles_with_media(soup, base_dir, warnings=[])
+        rules.extend(r)
+        media_rules.extend(m)
+    if extra_css_text:
+        r, m = parse_css_with_media(extra_css_text)
+        rules.extend(r)
+        media_rules.extend(m)
+
+    if not rules:
+        return ir_doc
+
+    from .ir import IRUnaryExpr
+
+    root_vars = extract_root_vars(rules)
+    root_font_size = 16.0
+    if "font-size" in root_vars:
+        parsed_fs = parse_px(root_vars["font-size"], 16.0, 16.0)
+        if parsed_fs is not None:
+            root_font_size = parsed_fs
+
+    style_root = build_ir_style_node(ir_doc.root)
+    style_map: dict[int, IRStyleNode] = {}
+    _index_ir_style_tree(style_root, style_map)
+
+    def _clone_with_ancestor_override(
+        target_s: IRStyleNode,
+        ancestor_node: IRNode,
+        added: tuple[str, ...],
+        removed: tuple[str, ...],
+    ) -> IRStyleNode:
+        """Clone ancestor chain of target_s so descendant selectors see ancestor class overrides."""
+        chain: list[IRStyleNode] = []
+        cur: IRStyleNode | None = target_s
+        while cur is not None:
+            chain.append(cur)
+            cur = cur.parent_element if isinstance(cur.parent_element, IRStyleNode) else None
+        chain.reverse()
+        prev_clone: IRStyleNode | None = None
+        for orig in chain:
+            if orig.node is ancestor_node:
+                c = orig.with_class_overrides(added=added, removed=removed)
+            else:
+                c = orig.with_class_overrides(added=(), removed=())
+            c._parent = prev_clone
+            prev_clone = c
+        assert prev_clone is not None
+        return prev_clone
+
+    def _walk(
+        s_node: IRStyleNode,
+        inherited_styles: dict[str, str],
+        inherited_vars: dict[str, str],
+        parent_fs: float,
+        parent_styles: dict[str, str] | None,
+        ancestor_toggles: list[tuple[IRNode, object, list[str]]] | None = None,
+    ) -> None:
+        node = s_node.node
+        spec = reg.get_element(node.tag)
+        defaults = spec.get("defaults", {}) if spec else {}
+        anc_toggles = ancestor_toggles or []
+
+        # Compute base vars/font size with existing styles first.
+        raw_own = compute_raw_styles(s_node, rules)
+        node_vars = dict(inherited_vars)
+        for prop, val in raw_own.items():
+            if prop.startswith("--"):
+                node_vars[prop] = val
+
+        cur_styles, next_inherited, current_fs = _resolve_node_styles(
+            defaults=defaults,
+            raw_own=raw_own,
+            inherited_styles=inherited_styles,
+            custom_vars=node_vars,
+            root_font_size=root_font_size,
+            parent_font_size=parent_fs,
+            diagnostics=[],
+            tag_name=node.tag,
+            parent_styles=parent_styles,
+        )
+
+        if node.dynamic_classes:
+            # Deduplicate toggled classes preserving declaration order.
+            toggled_entries: list[tuple[object, list[str]]] = [
+                (cond, list(cls_list))
+                for cond, cls_list in node.dynamic_classes
+                if cls_list
+            ]
+            all_toggled = {c for _, cl in toggled_entries for c in cl}
+            base_s_node = s_node.with_class_overrides(added=(), removed=all_toggled)
+            base_raw = compute_raw_styles(base_s_node, rules)
+            base_vars = dict(inherited_vars)
+            for prop, val in base_raw.items():
+                if prop.startswith("--"):
+                    base_vars[prop] = val
+            base_styles, base_next_inherited, base_fs = _resolve_node_styles(
+                defaults=defaults,
+                raw_own=base_raw,
+                inherited_styles=inherited_styles,
+                custom_vars=base_vars,
+                root_font_size=root_font_size,
+                parent_font_size=parent_fs,
+                diagnostics=ir_doc.diagnostics,
+                tag_name=node.tag,
+                parent_styles=parent_styles,
+            )
+
+            # Evaluate each single toggle diff first to check for property overlap.
+            per_toggle_diffs: list[dict[str, str]] = []
+            for _, cls_list in toggled_entries:
+                alt_node = base_s_node.with_class_overrides(added=cls_list)
+                alt_raw = compute_raw_styles(alt_node, rules)
+                alt_vars = dict(inherited_vars)
+                for prop, val in alt_raw.items():
+                    if prop.startswith("--"):
+                        alt_vars[prop] = val
+                alt_styles, _, _ = _resolve_node_styles(
+                    defaults=defaults,
+                    raw_own=alt_raw,
+                    inherited_styles=inherited_styles,
+                    custom_vars=alt_vars,
+                    root_font_size=root_font_size,
+                    parent_font_size=parent_fs,
+                    diagnostics=[],
+                    tag_name=node.tag,
+                    parent_styles=parent_styles,
+                )
+                diff = {
+                    k: v
+                    for k, v in alt_styles.items()
+                    if base_styles.get(k) != v
+                }
+                per_toggle_diffs.append(diff)
+
+            # Check whether any property is touched by >1 dynamic class entry.
+            prop_counts: dict[str, int] = {}
+            for d in per_toggle_diffs:
+                for k in d:
+                    prop_counts[k] = prop_counts.get(k, 0) + 1
+            overlapping_props = {k for k, cnt in prop_counts.items() if cnt > 1}
+
+            # Also check if any compound selector references >= 2 toggled classes.
+            has_combo_selector = False
+            if len(toggled_entries) >= 2:
+                for sel, _ in rules:
+                    hits = sum(
+                        1
+                        for _, cls_list in toggled_entries
+                        if any(f".{c}" in sel for c in cls_list)
+                    )
+                    if hits >= 2:
+                        has_combo_selector = True
+                        break
+
+            node.styles = base_styles
+            cur_styles = base_styles
+            next_inherited = base_next_inherited
+            current_fs = base_fs
+
+            # Evaluate each affected property independently using only the subset of toggled
+            # classes that can actually influence that property (keeping `display: none` checks
+            # minimal while preserving exact specificity & cascade for overlapping properties).
+            all_props_touched = sorted({k for d in per_toggle_diffs for k in d})
+            new_cond_styles: list[tuple] = []
+            warned_cap = False
+            from itertools import combinations
+
+            for prop_name in all_props_touched:
+                rel_idxs = [
+                    i
+                    for i, d in enumerate(per_toggle_diffs)
+                    if prop_name in d
+                ]
+                # Also include toggled classes participating in any compound selector affecting prop_name.
+                for sel, decls in rules:
+                    exp_decls = expand_shorthands(decls)
+                    if prop_name not in exp_decls:
+                        continue
+                    hits = [
+                        i
+                        for i, (_, cls_list) in enumerate(toggled_entries)
+                        if any(f".{c}" in sel for c in cls_list)
+                    ]
+                    if len(hits) >= 2:
+                        for h in hits:
+                            if h not in rel_idxs:
+                                rel_idxs.append(h)
+                rel_idxs.sort()
+
+                if len(rel_idxs) == 1:
+                    i0 = rel_idxs[0]
+                    new_cond_styles.append(
+                        (toggled_entries[i0][0], {prop_name: per_toggle_diffs[i0][prop_name]})
+                    )
+                elif len(rel_idxs) <= 3:
+                    n_r = len(rel_idxs)
+                    for size in range(1, n_r + 1):
+                        for combo in combinations(rel_idxs, size):
+                            added = [c for idx in combo for c in toggled_entries[idx][1]]
+                            alt_node = base_s_node.with_class_overrides(added=added)
+                            alt_raw = compute_raw_styles(alt_node, rules)
+                            alt_vars = dict(inherited_vars)
+                            for pk, pv in alt_raw.items():
+                                if pk.startswith("--"):
+                                    alt_vars[pk] = pv
+                            alt_styles, _, _ = _resolve_node_styles(
+                                defaults=defaults,
+                                raw_own=alt_raw,
+                                inherited_styles=inherited_styles,
+                                custom_vars=alt_vars,
+                                root_font_size=root_font_size,
+                                parent_font_size=parent_fs,
+                                diagnostics=[],
+                                tag_name=node.tag,
+                                parent_styles=parent_styles,
+                            )
+                            val = alt_styles.get(prop_name)
+                            if val is not None and val != base_styles.get(prop_name):
+                                terms = [
+                                    toggled_entries[i][0]
+                                    if i in combo
+                                    else IRUnaryExpr("!", toggled_entries[i][0])
+                                    for i in rel_idxs
+                                ]
+                                new_cond_styles.append((_build_and_expr(terms), {prop_name: val}))
+                else:
+                    if not warned_cap:
+                        warned_cap = True
+                        ir_doc.diagnostics.append(
+                            Diagnostic(
+                                level="warning",
+                                message=(
+                                    f"element <{node.tag}> has {len(rel_idxs)} overlapping "
+                                    "dynamic classes; exact CSS cascade matrix capped at 3 classes, "
+                                    "applying independent overrides in declaration order"
+                                ),
+                                tag=node.tag,
+                            )
+                        )
+                    for i0 in rel_idxs:
+                        if prop_name in per_toggle_diffs[i0]:
+                            new_cond_styles.append(
+                                (toggled_entries[i0][0], {prop_name: per_toggle_diffs[i0][prop_name]})
+                            )
+
+            # Preserve any non-class conditional styles (e.g. from style.display toggling).
+            existing_non_class = list(node.conditional_styles)
+            node.conditional_styles = [*new_cond_styles, *existing_non_class]
+
+        # Handle descendant selectors driven by an ancestor's toggled class (e.g., `.nav-link.active .nav-dot`).
+        if anc_toggles and not node.dynamic_classes:
+            desc_conds: list[tuple] = []
+            updated_base = cur_styles
+            for anc_node, anc_cond, anc_cls_list in anc_toggles:
+                off_s = _clone_with_ancestor_override(s_node, anc_node, added=(), removed=tuple(anc_cls_list))
+                on_s = _clone_with_ancestor_override(s_node, anc_node, added=tuple(anc_cls_list), removed=())
+                off_raw = compute_raw_styles(off_s, rules)
+                on_raw = compute_raw_styles(on_s, rules)
+                if off_raw == on_raw:
+                    continue
+                off_vars = dict(inherited_vars)
+                for pk, pv in off_raw.items():
+                    if pk.startswith("--"):
+                        off_vars[pk] = pv
+                on_vars = dict(inherited_vars)
+                for pk, pv in on_raw.items():
+                    if pk.startswith("--"):
+                        on_vars[pk] = pv
+                off_styles, _, _ = _resolve_node_styles(
+                    defaults=defaults,
+                    raw_own=off_raw,
+                    inherited_styles=inherited_styles,
+                    custom_vars=off_vars,
+                    root_font_size=root_font_size,
+                    parent_font_size=parent_fs,
+                    diagnostics=[],
+                    tag_name=node.tag,
+                    parent_styles=parent_styles,
+                )
+                on_styles, _, _ = _resolve_node_styles(
+                    defaults=defaults,
+                    raw_own=on_raw,
+                    inherited_styles=inherited_styles,
+                    custom_vars=on_vars,
+                    root_font_size=root_font_size,
+                    parent_font_size=parent_fs,
+                    diagnostics=[],
+                    tag_name=node.tag,
+                    parent_styles=parent_styles,
+                )
+                diff = {k: v for k, v in on_styles.items() if off_styles.get(k) != v}
+                if diff:
+                    updated_base = off_styles
+                    desc_conds.append((anc_cond, diff))
+            if desc_conds:
+                node.styles = updated_base
+                cur_styles = updated_base
+                node.conditional_styles = [*desc_conds, *list(node.conditional_styles)]
+
+        next_anc = list(anc_toggles)
+        if node.dynamic_classes:
+            for d_cond, d_cls in node.dynamic_classes:
+                if d_cls:
+                    next_anc.append((node, d_cond, list(d_cls)))
+
+        for child_s in s_node.child_elements:
+            if isinstance(child_s, IRStyleNode):
+                _walk(child_s, next_inherited, node_vars, current_fs, cur_styles, next_anc)
+
+    _walk(style_root, {}, dict(root_vars), root_font_size, None)
+    return ir_doc
+
+
 def apply_css_to_ir(
     ir_doc: IRDocument,
     css_text: str,

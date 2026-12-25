@@ -82,12 +82,13 @@ def lower_actions(
                 block.append("}")
                 stmts.append("\n".join(block))
             elif isinstance(action, IRUnsupportedAction):
-                ctx.diagnostics.append(
-                    Diagnostic(
-                        level="warning",
-                        message=f"unsupported action: {action.reason} ({action.source})",
+                if not action.reported:
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="warning",
+                            message=f"unsupported action: {action.reason} ({action.source})",
+                        )
                     )
-                )
                 stmts.append(f"// Unsupported action: {action.reason}")
     finally:
         if scope is not None:

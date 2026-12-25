@@ -1,0 +1,113 @@
+{
+  "category": "math",
+  "entries": {
+    "Math.min": {
+      "operation": "min",
+      "receiver_type": "Math",
+      "args": [{"name": "a", "type": "number"}, {"name": "b", "type": "number"}],
+      "return_type": "number",
+      "overloads": [
+        {"args": ["int", "int"], "return_type": "int"},
+        {"args": ["float", "float"], "return_type": "float"}
+      ],
+      "strategy": "native_expression",
+      "handler": "math_min",
+      "status": "exact",
+      "limitations": "Maps to native Slint min(a, b) for 2 arguments."
+    },
+    "Math.max": {
+      "operation": "max",
+      "receiver_type": "Math",
+      "args": [{"name": "a", "type": "number"}, {"name": "b", "type": "number"}],
+      "return_type": "number",
+      "overloads": [
+        {"args": ["int", "int"], "return_type": "int"},
+        {"args": ["float", "float"], "return_type": "float"}
+      ],
+      "strategy": "native_expression",
+      "handler": "math_max",
+      "status": "exact",
+      "limitations": "Maps to native Slint max(a, b) for 2 arguments."
+    },
+    "Math.abs": {
+      "operation": "abs",
+      "receiver_type": "Math",
+      "args": [{"name": "x", "type": "number"}],
+      "return_type": "number",
+      "overloads": [
+        {"args": ["int"], "return_type": "int"},
+        {"args": ["float"], "return_type": "float"}
+      ],
+      "strategy": "native_expression",
+      "handler": "math_abs",
+      "status": "exact",
+      "limitations": "Maps to native Slint abs(x)."
+    },
+    "Math.floor": {
+      "operation": "floor",
+      "receiver_type": "Math",
+      "args": [{"name": "x", "type": "number"}],
+      "return_type": "int",
+      "overloads": [{"args": ["number"], "return_type": "int"}],
+      "strategy": "native_expression",
+      "handler": "math_floor",
+      "status": "exact",
+      "limitations": "Maps to native Slint Math.floor(x); result is 32-bit int."
+    },
+    "Math.ceil": {
+      "operation": "ceil",
+      "receiver_type": "Math",
+      "args": [{"name": "x", "type": "number"}],
+      "return_type": "int",
+      "overloads": [{"args": ["number"], "return_type": "int"}],
+      "strategy": "native_expression",
+      "handler": "math_ceil",
+      "status": "exact",
+      "limitations": "Maps to native Slint Math.ceil(x); result is 32-bit int."
+    },
+    "Math.round": {
+      "operation": "round",
+      "receiver_type": "Math",
+      "args": [{"name": "x", "type": "number"}],
+      "return_type": "int",
+      "overloads": [{"args": ["number"], "return_type": "int"}],
+      "strategy": "native_expression",
+      "handler": "math_round",
+      "status": "exact",
+      "limitations": "Maps to native Slint Math.round(x); result is 32-bit int."
+    },
+    "Math.random": {
+      "operation": "random",
+      "receiver_type": "Math",
+      "args": [],
+      "return_type": "float",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "No native Math.random builtin in Slint 1.19.1."
+    },
+    "Math.pow": {
+      "operation": "pow",
+      "receiver_type": "Math",
+      "args": [{"name": "base", "type": "number"}, {"name": "exp", "type": "number"}],
+      "return_type": "float",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Math.pow is not yet lowered."
+    },
+    "Math.sqrt": {
+      "operation": "sqrt",
+      "receiver_type": "Math",
+      "args": [{"name": "x", "type": "number"}],
+      "return_type": "float",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Math.sqrt is not yet lowered."
+    }
+  }
+}

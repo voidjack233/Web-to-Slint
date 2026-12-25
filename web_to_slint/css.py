@@ -7,7 +7,13 @@ from typing import Protocol
 
 from bs4 import BeautifulSoup, Tag
 
-from .ir import IRConditionalNode, IRNode, IRRepeatNode
+from .ir import (
+    IRBinaryExpr,
+    IRConditionalNode,
+    IRNode,
+    IRRepeatNode,
+    IRUnaryExpr,
+)
 
 INHERITED_PROPERTIES: frozenset[str] = frozenset(
     {
@@ -1053,9 +1059,9 @@ class Bs4StyleNode:
 
 
 class IRStyleNode:
-    """StyleNode adapter backed by an IRNode (with optional overlaid classes)."""
+    """StyleNode adapter backed by an IRNode (with optional overlaid/removed classes)."""
 
-    __slots__ = ("node", "_parent", "_children", "_extra_classes")
+    __slots__ = ("node", "_parent", "_children", "_extra_classes", "_removed_classes")
 
     def __init__(
         self,
@@ -1063,11 +1069,13 @@ class IRStyleNode:
         parent: IRStyleNode | None = None,
         children: tuple[IRStyleNode, ...] = (),
         extra_classes: tuple[str, ...] = (),
+        removed_classes: frozenset[str] = frozenset(),
     ) -> None:
         self.node = node
         self._parent = parent
         self._children = children
         self._extra_classes = extra_classes
+        self._removed_classes = removed_classes
 
     @property
     def tag_name(self) -> str:
@@ -1082,10 +1090,14 @@ class IRStyleNode:
     def classes(self) -> tuple[str, ...]:
         base = self.node.attributes.get("class", "")
         base_tokens = tuple(base.split()) if base else ()
-        if not self._extra_classes:
+        if not self._extra_classes and not self._removed_classes:
             return base_tokens
-        seen = set(base_tokens)
-        merged = list(base_tokens)
+        merged: list[str] = []
+        seen: set[str] = set()
+        for cls in base_tokens:
+            if cls and cls not in self._removed_classes and cls not in seen:
+                merged.append(cls)
+                seen.add(cls)
         for cls in self._extra_classes:
             if cls and cls not in seen:
                 merged.append(cls)
@@ -1123,6 +1135,22 @@ class IRStyleNode:
             parent=self._parent,
             children=self._children,
             extra_classes=self._extra_classes + tuple(extra),
+            removed_classes=self._removed_classes,
+        )
+
+    def with_class_overrides(
+        self,
+        added: list[str] | tuple[str, ...] = (),
+        removed: set[str] | frozenset[str] | list[str] | tuple[str, ...] = (),
+    ) -> IRStyleNode:
+        rem = frozenset(removed) | self._removed_classes
+        kept_extra = tuple(c for c in self._extra_classes if c not in rem)
+        return IRStyleNode(
+            self.node,
+            parent=self._parent,
+            children=self._children,
+            extra_classes=kept_extra + tuple(added),
+            removed_classes=rem,
         )
 
 

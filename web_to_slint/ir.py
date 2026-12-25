@@ -18,6 +18,9 @@ class Diagnostic:
     level: Literal["warning", "info"]
     message: str
     tag: str | None = None
+    source: str | None = None
+    line: int | None = None
+    column: int | None = None
 
 
 IRTypeKind = Literal[
@@ -186,6 +189,7 @@ class IRUnsupportedExpr:
     source: str
     reason: str
     fallback_type: IRType = field(default_factory=IRType.unknown)
+    reported: bool = False
 
 
 IRExpr = (
@@ -232,6 +236,7 @@ class IRIfAction:
 class IRUnsupportedAction:
     source: str
     reason: str
+    reported: bool = False
 
 
 IRAction = IRSetStateAction | IREmitCallbackAction | IRIfAction | IRUnsupportedAction

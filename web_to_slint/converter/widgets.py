@@ -70,11 +70,17 @@ def filter_widget_paint_props(
     return kept
 
 
-def has_widget_styling( node: IRNode) -> bool:
+def has_widget_styling(node: IRNode) -> bool:
     if any(k in _WIDGET_STYLE_TRIGGER_PROPS for k in node.styles):
         return True
     if any(k in node.state_styles for k in ("hover", "focus", "progress-bar", "progress-value")):
         return True
+    for _, cond_styles in node.conditional_styles:
+        if any(k in _WIDGET_STYLE_TRIGGER_PROPS for k in cond_styles):
+            return True
+    for _, resp_styles in node.responsive_styles:
+        if any(k in _WIDGET_STYLE_TRIGGER_PROPS for k in resp_styles):
+            return True
     return False
 
 
@@ -355,9 +361,14 @@ def convert_simple_element(
     if "import" in spec:
         ctx.imports.add(spec["import"])
 
-    has_surface = any(p.name in RECTANGLE_ONLY_PROPS for p in paint_props)
+    _dyn_surface_keys = frozenset(
+        {"background", "background-color", "border-color", "border-width", "border-radius"}
+    )
+    has_surface = any(p.name in RECTANGLE_ONLY_PROPS for p in paint_props) or (
+        role == "text" and any(k.strip().lower() in _dyn_surface_keys for k in node.dynamic_styles)
+    )
 
-    if role == "text" and node.children:
+    if role == "text" and node.children and node.dynamic_text is None:
         inner_children = converter._convert_children(node, ctx)
         padding_props = [
             p
@@ -644,14 +655,19 @@ def convert_link(
     base_color = node.styles.get("color", "#0f172a")
     ta_id = ctx.next_id("link-ta") if (hover_bg or hover_color) else None
 
-    has_surface = any(p.name in RECTANGLE_ONLY_PROPS for p in paint_props) or bool(
-        hover_bg
+    _dyn_surface_keys = frozenset(
+        {"background", "background-color", "border-color", "border-width", "border-radius"}
+    )
+    has_surface = (
+        any(p.name in RECTANGLE_ONLY_PROPS for p in paint_props)
+        or bool(hover_bg)
+        or any(k.strip().lower() in _dyn_surface_keys for k in node.dynamic_styles)
     )
 
     # Build interior content: either nested flex/container children or a text leaf.
     if node.children:
         content_nodes = converter._convert_container(
-            node, ctx, skip_paint=True, responsive=resp
+            node, ctx, skip_paint=True, responsive=resp, attach_events=False
         )
         if ta_id and hover_color:
             apply_hover_color(content_nodes, ta_id, hover_color, base_color)
@@ -761,12 +777,17 @@ def convert_decorated(
     node: IRNode,
     spec: dict,
     responsive: list[tuple[str, dict[str, str]]] | None = None,
+    ctx: _ConvertContext | None = None,
 ) -> list[SlintNode]:
-    text_val = _apply_text_transform(node.text, node.styles.get("text-transform"))
+    if node.dynamic_text is not None and ctx is not None:
+        text_prop = SlintProperty("text", lower_expr_as_string(node.dynamic_text, ctx), "raw")
+    else:
+        text_val = _apply_text_transform(node.text, node.styles.get("text-transform"))
+        text_prop = SlintProperty("text", text_val, "string")
     text_node = SlintNode(
         element="Text",
         properties=[
-            SlintProperty("text", text_val, "string"),
+            text_prop,
             *collect_css_props(converter.registry, node.styles, "text", responsive=responsive),
         ],
     )

@@ -1,0 +1,1141 @@
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+from bs4 import BeautifulSoup
+
+from ..css import (
+    IRStyleNode,
+    _specificity,
+    build_ir_style_node,
+    parse_px,
+)
+from ..ir import (
+    IRConstDecl,
+    IRDocument,
+    IRExpr,
+    IRLiteralExpr,
+    IRNode,
+    IRSetStateAction,
+    IRStateDecl,
+    IRType,
+    IRUnaryExpr,
+    IRVarRefExpr,
+)
+from ..parser import resolve_dynamic_classes_on_ir
+from ..registry import Registry
+from .action_lowerer import lower_js_stmts
+from .expression_lowerer import (
+    JSLoweringEnv,
+    contains_unsupported,
+    is_static_truthy,
+    lower_js_expr,
+    try_eval_static,
+)
+from .module_graph import LoadedModule, ModuleGraph, build_module_graph
+from .script_ast import (
+    JSArrayLiteral,
+    JSArrowFunc,
+    JSAssignExpr,
+    JSCallExpr,
+    JSExportDecl,
+    JSExpr,
+    JSExprStmt,
+    JSForOfStmt,
+    JSFuncDecl,
+    JSIdent,
+    JSIfStmt,
+    JSImportDecl,
+    JSLiteral,
+    JSMemberExpr,
+    JSObjectLiteral,
+    JSStmt,
+    JSTernaryExpr,
+    JSVarDecl,
+    SourceSpan,
+)
+from .type_infer import infer_expr_type
+
+_UNSUPPORTED_SELECTOR_RE = re.compile(r"\[[^\]]+\]|[:]{2}|[+~]|:(?:not|has|is|where)\(")
+_SUPPORTED_EVENTS = frozenset({"click", "input", "change"})
+
+
+def _index_dom_nodes(
+    style_node: IRStyleNode,
+    out: list[IRStyleNode],
+    by_id: dict[int, IRStyleNode],
+) -> None:
+    out.append(style_node)
+    by_id[id(style_node.node)] = style_node
+    for child in style_node.child_elements:
+        if isinstance(child, IRStyleNode):
+            _index_dom_nodes(child, out, by_id)
+
+
+def _is_strict_descendant(candidate: IRStyleNode, ancestor: IRNode) -> bool:
+    cur = candidate.parent_element
+    while cur is not None:
+        if isinstance(cur, IRStyleNode) and cur.node is ancestor:
+            return True
+        cur = cur.parent_element
+    return False
+
+
+def _node_label(node: IRNode, ordinals: dict[int, int] | None = None) -> str:
+    if "id" in node.attributes and node.attributes["id"]:
+        return f"id_{node.attributes['id']}"
+    if ordinals is not None and id(node) in ordinals:
+        return f"{node.tag}_{ordinals[id(node)]}"
+    return f"{node.tag}_1"
+
+
+def _sanitize_state_key(raw: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", raw.strip()).strip("_")
+    return cleaned or "v"
+
+
+def _find_select_initial_value(node: IRNode) -> str:
+    first_opt: str | None = None
+
+    def _walk(cur: IRNode) -> str | None:
+        nonlocal first_opt
+        for child in cur.children:
+            if not isinstance(child, IRNode):
+                continue
+            if child.tag == "option":
+                txt = child.text
+                if first_opt is None:
+                    first_opt = txt
+                if "selected" in child.attributes:
+                    return txt
+            else:
+                found = _walk(child)
+                if found is not None:
+                    return found
+        return None
+
+    selected = _walk(node)
+    return selected if selected is not None else (first_opt or "")
+
+
+class _DOMStateBinder:
+    """Lazily allocates typed IRStateDecls for DOM properties read or mutated by JS."""
+
+    def __init__(
+        self,
+        ir_doc: IRDocument,
+        env: JSLoweringEnv,
+        tag_ordinals: dict[int, int] | None = None,
+    ) -> None:
+        self.ir_doc = ir_doc
+        self.env = env
+        self._tag_ordinals = tag_ordinals or {}
+        self._text_states: dict[int, str] = {}
+        self._value_states: dict[int, str] = {}
+        self._select_index_states: dict[int, str] = {}
+        self._checked_states: dict[int, str] = {}
+        self._disabled_states: dict[int, str] = {}
+        self._class_states: dict[tuple[int, str], str] = {}
+        self._style_states: dict[tuple[int, str], tuple[str, IRType]] = {}
+        self._display_states: dict[int, str] = {}
+        self._classname_assignments: dict[int, tuple[IRNode, list[tuple[set[str], IRSetStateAction]]]] = {}
+        self._classname_marker_counter = 0
+        self._used_names: set[str] = {s.name for s in ir_doc.state} | {
+            c.name for c in ir_doc.constants
+        }
+        self._scratch_idx = 0
+
+    def _alloc(self, base: str, vtype: IRType, initial: IRExpr) -> str:
+        name = base
+        suffix = 2
+        while (
+            name in self._used_names
+            or name in self.env.state_vars
+            or name in self.env.const_vars
+        ):
+            name = f"{base}_{suffix}"
+            suffix += 1
+        self._used_names.add(name)
+        self.ir_doc.state.append(
+            IRStateDecl(
+                name=name,
+                value_type=vtype,
+                initial_value=initial,
+                visibility="in-out",
+            )
+        )
+        self.env.state_vars[name] = vtype
+        return name
+
+    def alloc_scratch(self, hint: str, vtype: IRType, _expr: IRExpr) -> str:
+        self._scratch_idx += 1
+        default_val: IRExpr
+        if vtype.kind == "int":
+            default_val = IRLiteralExpr(0, IRType.int())
+        elif vtype.kind == "float":
+            default_val = IRLiteralExpr(0.0, IRType.float())
+        elif vtype.kind == "bool":
+            default_val = IRLiteralExpr(False, IRType.bool())
+        else:
+            default_val = IRLiteralExpr("", IRType.string())
+        name = f"_tmp_{_sanitize_state_key(hint)}_{self._scratch_idx}"
+        while name in self._used_names or name in self.env.state_vars:
+            self._scratch_idx += 1
+            name = f"_tmp_{_sanitize_state_key(hint)}_{self._scratch_idx}"
+        self._used_names.add(name)
+        self.ir_doc.state.append(
+            IRStateDecl(
+                name=name,
+                value_type=vtype,
+                initial_value=default_val,
+                visibility="private",
+            )
+        )
+        self.env.state_vars[name] = vtype
+        return name
+
+    def ensure_text_state(self, node: IRNode) -> str:
+        nid = id(node)
+        if nid in self._text_states:
+            return self._text_states[nid]
+        base = f"{_sanitize_state_key(_node_label(node, self._tag_ordinals))}_text"
+        init_txt = node.text
+        st = self._alloc(base, IRType.string(), IRLiteralExpr(init_txt, IRType.string()))
+        node.dynamic_text = IRVarRefExpr("state", st)
+        self._text_states[nid] = st
+        return st
+
+    def ensure_value_state(self, node: IRNode) -> str:
+        nid = id(node)
+        if nid in self._value_states:
+            return self._value_states[nid]
+        base = f"{_sanitize_state_key(_node_label(node, self._tag_ordinals))}_value"
+        init_val = (
+            _find_select_initial_value(node)
+            if node.tag == "select"
+            else node.attributes.get("value", "")
+        )
+        st = self._alloc(base, IRType.string(), IRLiteralExpr(init_val, IRType.string()))
+        node.dynamic_attributes["value"] = IRVarRefExpr("state", st)
+        self._value_states[nid] = st
+        return st
+
+    def ensure_select_index_state(self, node: IRNode) -> str:
+        nid = id(node)
+        if nid in self._select_index_states:
+            return self._select_index_states[nid]
+        base = f"{_sanitize_state_key(_node_label(node, self._tag_ordinals))}_selected_idx"
+        st = self._alloc(base, IRType.int(), IRLiteralExpr(0, IRType.int()))
+        node.dynamic_attributes["selected_index"] = IRVarRefExpr("state", st)
+        self._select_index_states[nid] = st
+        return st
+
+    def ensure_checked_state(self, node: IRNode) -> str:
+        nid = id(node)
+        if nid in self._checked_states:
+            return self._checked_states[nid]
+        base = f"{_sanitize_state_key(_node_label(node, self._tag_ordinals))}_checked"
+        init_chk = "checked" in node.attributes
+        st = self._alloc(base, IRType.bool(), IRLiteralExpr(init_chk, IRType.bool()))
+        node.dynamic_attributes["checked"] = IRVarRefExpr("state", st)
+        self._checked_states[nid] = st
+        return st
+
+    def ensure_disabled_state(self, node: IRNode) -> str:
+        nid = id(node)
+        if nid in self._disabled_states:
+            return self._disabled_states[nid]
+        base = f"{_sanitize_state_key(_node_label(node, self._tag_ordinals))}_disabled"
+        init_dis = "disabled" in node.attributes
+        st = self._alloc(base, IRType.bool(), IRLiteralExpr(init_dis, IRType.bool()))
+        node.dynamic_attributes["disabled"] = IRVarRefExpr("state", st)
+        self._disabled_states[nid] = st
+        return st
+
+    def ensure_class_state(self, node: IRNode, cls_name: str) -> str:
+        key = (id(node), cls_name)
+        if key in self._class_states:
+            return self._class_states[key]
+        existing_classes = set(node.attributes.get("class", "").split())
+        init_on = cls_name in existing_classes
+        base = f"{_sanitize_state_key(_node_label(node, self._tag_ordinals))}_cls_{_sanitize_state_key(cls_name)}"
+        st = self._alloc(base, IRType.bool(), IRLiteralExpr(init_on, IRType.bool()))
+        node.dynamic_classes.append((IRVarRefExpr("state", st), [cls_name]))
+        self._class_states[key] = st
+        return st
+
+    def record_classname_assignment(
+        self, node: IRNode, target_classes: set[str], marker: IRSetStateAction
+    ) -> None:
+        nid = id(node)
+        entry = self._classname_assignments.setdefault(nid, (node, []))
+        entry[1].append((target_classes, marker))
+
+    def finalize_classname_assignments(self, all_nodes: list[IRStyleNode]) -> None:
+        from ..ir import IRIfAction
+
+        replacements: dict[int, list[IRSetStateAction]] = {}
+        for nid, (node, assigns) in self._classname_assignments.items():
+            initial = set(node.attributes.get("class", "").split())
+            all_sets = [initial, *(t_set for t_set, _ in assigns)]
+            union_all: set[str] = set().union(*all_sets)
+            inter_all: set[str] = set(all_sets[0]).intersection(*all_sets[1:])
+            changing = union_all - inter_all
+            for (c_nid, c_name) in list(self._class_states):
+                if c_nid == nid:
+                    changing.add(c_name)
+            flag_map = {
+                cls_name: self.ensure_class_state(node, cls_name)
+                for cls_name in sorted(changing)
+            }
+            for target_classes, marker in assigns:
+                replacements[id(marker)] = [
+                    IRSetStateAction(
+                        flag_map[cls_name],
+                        IRLiteralExpr(cls_name in target_classes, IRType.bool()),
+                    )
+                    for cls_name in sorted(flag_map)
+                ]
+
+        if not replacements:
+            return
+
+        def _expand_actions(act_list: list[Any]) -> list[Any]:
+            out: list[Any] = []
+            for act in act_list:
+                rep = replacements.get(id(act))
+                if rep is not None:
+                    out.extend(rep)
+                elif isinstance(act, IRIfAction):
+                    act.then_actions = _expand_actions(act.then_actions)
+                    act.else_actions = _expand_actions(act.else_actions)
+                    out.append(act)
+                else:
+                    out.append(act)
+            return out
+
+        self.ir_doc.init_actions = _expand_actions(self.ir_doc.init_actions)
+        for s_node in all_nodes:
+            if s_node.node.events:
+                for ev_name in list(s_node.node.events):
+                    s_node.node.events[ev_name] = _expand_actions(
+                        s_node.node.events[ev_name]
+                    )
+
+    def ensure_display_state(self, node: IRNode) -> str:
+        nid = id(node)
+        if nid in self._display_states:
+            return self._display_states[nid]
+        init_hidden = node.styles.get("display", "").strip().lower() == "none"
+        base = f"{_sanitize_state_key(_node_label(node, self._tag_ordinals))}_hidden"
+        st = self._alloc(base, IRType.bool(), IRLiteralExpr(init_hidden, IRType.bool()))
+        ref = IRVarRefExpr("state", st)
+        if init_hidden:
+            node.conditional_styles.append((IRUnaryExpr("!", ref), {"display": "block"}))
+        else:
+            node.conditional_styles.append((ref, {"display": "none"}))
+        self._display_states[nid] = st
+        return st
+
+    def ensure_style_state(
+        self, node: IRNode, css_prop: str
+    ) -> tuple[str, IRType] | None:
+        key = (id(node), css_prop)
+        if key in self._style_states:
+            return self._style_states[key]
+
+        base = f"{_sanitize_state_key(_node_label(node, self._tag_ordinals))}_style_{_sanitize_state_key(css_prop)}"
+        if css_prop in ("color", "background", "background-color", "border-color"):
+            raw = (
+                node.styles.get(css_prop)
+                or node.styles.get("background")
+                or ("#000000" if css_prop == "color" else "transparent")
+            )
+            st = self._alloc(base, IRType.color(), IRLiteralExpr(raw, IRType.color()))
+            node.dynamic_styles[css_prop] = IRVarRefExpr("state", st)
+            res = (st, IRType.color())
+        elif css_prop in (
+            "width",
+            "height",
+            "min-width",
+            "max-width",
+            "min-height",
+            "max-height",
+            "font-size",
+            "border-width",
+            "border-radius",
+        ):
+            raw = node.styles.get(css_prop, "0px")
+            px = parse_px(raw)
+            fmt = (
+                f"{int(px)}px"
+                if (px is not None and float(px).is_integer())
+                else (f"{px:g}px" if px is not None else "0px")
+            )
+            st = self._alloc(base, IRType.length(), IRLiteralExpr(fmt, IRType.length()))
+            node.dynamic_styles[css_prop] = IRVarRefExpr("state", st)
+            res = (st, IRType.length())
+        elif css_prop == "opacity":
+            raw = node.styles.get("opacity", "1")
+            try:
+                num = float(raw)
+            except ValueError:
+                num = 1.0
+            st = self._alloc(base, IRType.float(), IRLiteralExpr(num, IRType.float()))
+            node.dynamic_styles["opacity"] = IRVarRefExpr("state", st)
+            res = (st, IRType.float())
+        elif css_prop == "visibility":
+            init_vis = (
+                node.styles.get("visibility", "visible").strip().lower() != "hidden"
+            )
+            st = self._alloc(base, IRType.bool(), IRLiteralExpr(init_vis, IRType.bool()))
+            node.dynamic_styles["visible"] = IRVarRefExpr("state", st)
+            res = (st, IRType.bool())
+        else:
+            return None
+
+        self._style_states[key] = res
+        return res
+
+
+def _match_dom_call(
+    expr: JSExpr,
+    all_style_nodes: list[IRStyleNode],
+    env: JSLoweringEnv,
+    node_to_style: dict[int, IRStyleNode] | None = None,
+) -> tuple[str, IRNode | list[IRNode]] | None:
+    """Resolve document or element-scoped getElementById/querySelector/querySelectorAll."""
+    # Support ternary DOM query: `table ? table.querySelector("tbody") : null`
+    if isinstance(expr, JSTernaryExpr):
+        t_ok, t_val = try_eval_static(expr.test, env)
+        if t_ok:
+            branch = expr.consequent if is_static_truthy(t_val) else expr.alternate
+            if isinstance(branch, JSLiteral) and branch.kind in ("null", "undefined"):
+                return ("failed", [])
+            if isinstance(branch, JSArrayLiteral) and not branch.elements:
+                return ("list", [])
+            return _match_dom_call(branch, all_style_nodes, env, node_to_style)
+
+    if not (
+        isinstance(expr, JSCallExpr)
+        and isinstance(expr.callee, JSMemberExpr)
+        and not expr.callee.computed
+    ):
+        return None
+
+    method = expr.callee.prop
+    if method not in ("getElementById", "querySelector", "querySelectorAll"):
+        return None
+
+    recv = expr.callee.obj
+    scope_node: IRNode | None = None
+    is_document = isinstance(recv, JSIdent) and recv.name == "document"
+    if not is_document:
+        if method == "getElementById":
+            return None
+        if isinstance(recv, JSIdent) and recv.name in env.dom_refs:
+            scope_node = env.dom_refs[recv.name]
+        else:
+            nested = _match_dom_call(recv, all_style_nodes, env, node_to_style)
+            if nested is not None and nested[0] == "node" and isinstance(nested[1], IRNode):
+                scope_node = nested[1]
+            else:
+                return None
+
+    if len(expr.args) != 1 or not (
+        isinstance(expr.args[0], JSLiteral) and expr.args[0].kind == "string"
+    ):
+        env.diag(
+            "warning",
+            f"{'document' if is_document else 'element'}.{method}() requires a static string selector literal",
+            expr.span,
+        )
+        return ("failed", [])
+
+    sel = str(expr.args[0].value).strip()
+    if method == "getElementById":
+        matches = [s.node for s in all_style_nodes if s.element_id == sel]
+        if not matches:
+            env.diag(
+                "warning",
+                f"document.getElementById('{sel}') matched no element",
+                expr.span,
+            )
+            return ("failed", [])
+        if len(matches) > 1:
+            env.diag(
+                "warning",
+                f"duplicate id '{sel}' matched {len(matches)} elements; using first match",
+                expr.span,
+            )
+        return ("node", matches[0])
+
+    # querySelector / querySelectorAll
+    if _UNSUPPORTED_SELECTOR_RE.search(sel):
+        env.diag(
+            "warning",
+            f"unsupported selector syntax '{sel}' in {method}()",
+            expr.span,
+        )
+        return ("failed", [])
+
+    candidates = (
+        [s for s in all_style_nodes if _is_strict_descendant(s, scope_node)]
+        if scope_node is not None
+        else all_style_nodes
+    )
+    matches = []
+    sel_parts = [part.strip() for part in sel.split(",") if part.strip()]
+    for s_node in candidates:
+        if any(_specificity(s_node, part) is not None for part in sel_parts):
+            matches.append(s_node.node)
+
+    if not matches:
+        env.diag(
+            "warning",
+            f"{'document' if is_document else '<' + scope_node.tag + '>'}.{method}('{sel}') matched no element",  # type: ignore[union-attr]
+            expr.span,
+        )
+        return ("failed", [])
+    if method == "querySelector":
+        if len(matches) > 1:
+            env.diag(
+                "info",
+                f"{'document' if is_document else '<' + scope_node.tag + '>'}.querySelector('{sel}') matched {len(matches)} elements; using first match",  # type: ignore[union-attr]
+                expr.span,
+            )
+        return ("node", matches[0])
+    return ("list", matches)
+
+
+def _attach_listener(
+    dom_node: IRNode,
+    event_name: str,
+    handler_expr: JSExpr,
+    env: JSLoweringEnv,
+    span: SourceSpan,
+) -> None:
+    if event_name not in _SUPPORTED_EVENTS:
+        env.diag(
+            "warning",
+            f"unsupported event listener '{event_name}' on <{dom_node.tag}>",
+            span,
+            tag=dom_node.tag,
+        )
+        return
+
+    # Auto-wire two-way value/checked binding on editable inputs so `e.target.value` and
+    # `inputEl.value` stay synchronized with Slint controls.
+    if event_name in ("input", "change"):
+        tag = dom_node.tag.lower()
+        if tag in ("input", "textarea", "select"):
+            itype = (dom_node.attributes.get("type") or "text").lower()
+            if itype == "checkbox" and env.ensure_dom_checked_state is not None:
+                env.ensure_dom_checked_state(dom_node)
+            elif env.ensure_dom_value_state is not None:
+                env.ensure_dom_value_state(dom_node)
+
+    fn: JSFuncDecl | JSArrowFunc | None = None
+    if isinstance(handler_expr, JSArrowFunc):
+        fn = handler_expr
+    elif isinstance(handler_expr, JSIdent) and handler_expr.name in env.functions:
+        fn = env.functions[handler_expr.name]
+    else:
+        env.diag(
+            "warning",
+            f"event listener for '{event_name}' must be a function or arrow function",
+            span,
+            tag=dom_node.tag,
+        )
+        return
+
+    ev_param = fn.params[0] if fn.params else None
+    fn_stmts = fn.body if isinstance(fn.body, list) else [JSExprStmt(fn.body, fn.span)]
+
+    prev_param = env.active_event_param
+    prev_target = env.active_event_target_node
+    env.active_event_param = ev_param
+    env.active_event_target_node = dom_node
+    try:
+        actions = lower_js_stmts(fn_stmts, env)
+    finally:
+        env.active_event_param = prev_param
+        env.active_event_target_node = prev_target
+
+    if actions:
+        dom_node.events.setdefault(event_name, []).extend(actions)
+
+
+def _process_top_level_stmt(
+    stmt: JSStmt,
+    current_mod: LoadedModule,
+    graph: ModuleGraph,
+    base_dir: Path | None,
+    all_style_nodes: list[IRStyleNode],
+    node_to_style: dict[int, IRStyleNode],
+    ir_doc: IRDocument,
+    binder: _DOMStateBinder,
+    env: JSLoweringEnv,
+) -> None:
+    if isinstance(stmt, JSImportDecl):
+        from .module_graph import resolve_import_path
+
+        dep_key = resolve_import_path(current_mod, stmt.source, base_dir)
+        if dep_key is None or dep_key not in graph.modules:
+            return
+        dep_mod = graph.modules[dep_key]
+        for dep_stmt in dep_mod.program.body:
+            inner_decl = (
+                dep_stmt.declaration
+                if isinstance(dep_stmt, JSExportDecl)
+                else dep_stmt
+            )
+            if isinstance(inner_decl, JSFuncDecl):
+                env.functions.setdefault(inner_decl.name, inner_decl)
+            elif (
+                isinstance(inner_decl, JSVarDecl)
+                and inner_decl.kind == "const"
+                and inner_decl.init is not None
+            ):
+                if (
+                    inner_decl.name not in env.const_vars
+                    and inner_decl.name not in env.state_vars
+                    and inner_decl.name not in env.static_values
+                ):
+                    _process_var_decl(
+                        inner_decl, all_style_nodes, node_to_style, ir_doc, binder, env
+                    )
+        if stmt.default_local is not None and dep_mod.default_export is not None:
+            dexp = dep_mod.default_export
+            if isinstance(dexp, JSFuncDecl):
+                env.functions[stmt.default_local] = dexp
+            elif isinstance(dexp, JSVarDecl) and dexp.init is not None:
+                _process_var_decl(
+                    JSVarDecl(dexp.kind, stmt.default_local, dexp.init, stmt.span),
+                    all_style_nodes,
+                    node_to_style,
+                    ir_doc,
+                    binder,
+                    env,
+                )
+        for orig, local in stmt.specifiers:
+            if orig in dep_mod.exported_funcs:
+                env.functions[local] = dep_mod.exported_funcs[orig]
+            elif orig in dep_mod.exported_vars:
+                vdecl = dep_mod.exported_vars[orig]
+                _process_var_decl(
+                    JSVarDecl(vdecl.kind, local, vdecl.init, stmt.span),
+                    all_style_nodes,
+                    node_to_style,
+                    ir_doc,
+                    binder,
+                    env,
+                )
+            else:
+                env.diag(
+                    "warning",
+                    f"module '{stmt.source}' does not export '{orig}'",
+                    stmt.span,
+                )
+        return
+
+    if isinstance(stmt, JSExportDecl):
+        if stmt.declaration is not None and not isinstance(stmt.declaration, (JSExpr,)):
+            _process_top_level_stmt(
+                stmt.declaration,
+                current_mod,
+                graph,
+                base_dir,
+                all_style_nodes,
+                node_to_style,
+                ir_doc,
+                binder,
+                env,
+            )
+        return
+
+    if isinstance(stmt, JSFuncDecl):
+        env.functions[stmt.name] = stmt
+        return
+
+    if isinstance(stmt, JSVarDecl):
+        _process_var_decl(stmt, all_style_nodes, node_to_style, ir_doc, binder, env)
+        return
+
+    if isinstance(stmt, JSIfStmt):
+        # Top-level DOM presence guard (e.g. `if (rangeSelect) { ... }`) or static test.
+        st_ok, st_val = try_eval_static(stmt.test, env)
+        if st_ok:
+            branch = stmt.consequent if is_static_truthy(st_val) else stmt.alternate
+            for inner in branch:
+                _process_top_level_stmt(
+                    inner,
+                    current_mod,
+                    graph,
+                    base_dir,
+                    all_style_nodes,
+                    node_to_style,
+                    ir_doc,
+                    binder,
+                    env,
+                )
+            return
+        ir_doc.init_actions.extend(lower_js_stmts([stmt], env))
+        return
+
+    if isinstance(stmt, JSExprStmt):
+        expr = stmt.expr
+        # document.addEventListener("DOMContentLoaded", fn) / el.addEventListener(...)
+        if (
+            isinstance(expr, JSCallExpr)
+            and isinstance(expr.callee, JSMemberExpr)
+            and not expr.callee.computed
+            and expr.callee.prop == "addEventListener"
+            and len(expr.args) >= 2
+            and isinstance(expr.args[0], JSLiteral)
+            and expr.args[0].kind == "string"
+        ):
+            ev_name = str(expr.args[0].value)
+            obj = expr.callee.obj
+            if (
+                isinstance(obj, JSIdent)
+                and obj.name in ("document", "window")
+                and ev_name == "DOMContentLoaded"
+            ):
+                cb = expr.args[1]
+                if isinstance(cb, JSArrowFunc):
+                    cb_stmts = (
+                        cb.body
+                        if isinstance(cb.body, list)
+                        else [JSExprStmt(cb.body, cb.span)]
+                    )
+                elif isinstance(cb, JSIdent) and cb.name in env.functions:
+                    fn_obj = env.functions[cb.name]
+                    cb_stmts = fn_obj.body if isinstance(fn_obj.body, list) else []
+                else:
+                    cb_stmts = []
+                for inner in cb_stmts:
+                    _process_top_level_stmt(
+                        inner,
+                        current_mod,
+                        graph,
+                        base_dir,
+                        all_style_nodes,
+                        node_to_style,
+                        ir_doc,
+                        binder,
+                        env,
+                    )
+                env.diag(
+                    "info",
+                    "unwrapped DOMContentLoaded listener into initialization actions",
+                    expr.span,
+                )
+                return
+
+            inline_dom = _match_dom_call(obj, all_style_nodes, env, node_to_style)
+            if inline_dom is not None:
+                if inline_dom[0] == "node" and isinstance(inline_dom[1], IRNode):
+                    _attach_listener(inline_dom[1], ev_name, expr.args[1], env, expr.span)
+                return
+
+            if isinstance(obj, JSIdent) and obj.name in env.dom_refs:
+                _attach_listener(
+                    env.dom_refs[obj.name], ev_name, expr.args[1], env, expr.span
+                )
+                return
+
+            env.diag(
+                "warning",
+                f"unresolved event listener target for '{ev_name}'",
+                expr.span,
+            )
+            return
+
+        # nodes.forEach((el, idx) => { ... })
+        if (
+            isinstance(expr, JSCallExpr)
+            and isinstance(expr.callee, JSMemberExpr)
+            and not expr.callee.computed
+            and expr.callee.prop == "forEach"
+            and len(expr.args) >= 1
+            and isinstance(expr.args[0], JSArrowFunc)
+        ):
+            target_nodes: list[IRNode] | None = None
+            if (
+                isinstance(expr.callee.obj, JSIdent)
+                and expr.callee.obj.name in env.dom_list_refs
+            ):
+                target_nodes = env.dom_list_refs[expr.callee.obj.name]
+            else:
+                inline_list = _match_dom_call(
+                    expr.callee.obj, all_style_nodes, env, node_to_style
+                )
+                if inline_list is not None and inline_list[0] == "list":
+                    target_nodes = inline_list[1]  # type: ignore[assignment]
+            if target_nodes is not None:
+                cb = expr.args[0]
+                item_var = cb.params[0] if len(cb.params) >= 1 else None
+                idx_var = cb.params[1] if len(cb.params) >= 2 else None
+                cb_stmts = (
+                    cb.body
+                    if isinstance(cb.body, list)
+                    else [JSExprStmt(cb.body, cb.span)]
+                )
+                if item_var:
+                    prev_ref = env.dom_refs.get(item_var)
+                    prev_idx_s = env.static_values.get(idx_var) if idx_var else None
+                    prev_idx_l = env.local_exprs.get(idx_var) if idx_var else None
+                    for i, dom_node in enumerate(target_nodes):
+                        env.dom_refs[item_var] = dom_node
+                        if idx_var:
+                            env.static_values[idx_var] = i
+                            env.local_exprs[idx_var] = (
+                                IRLiteralExpr(i, IRType.int()),
+                                IRType.int(),
+                            )
+                        for inner in cb_stmts:
+                            _process_top_level_stmt(
+                                inner,
+                                current_mod,
+                                graph,
+                                base_dir,
+                                all_style_nodes,
+                                node_to_style,
+                                ir_doc,
+                                binder,
+                                env,
+                            )
+                    if prev_ref is not None:
+                        env.dom_refs[item_var] = prev_ref
+                    else:
+                        env.dom_refs.pop(item_var, None)
+                    if idx_var:
+                        if prev_idx_s is not None:
+                            env.static_values[idx_var] = prev_idx_s
+                        else:
+                            env.static_values.pop(idx_var, None)
+                        if prev_idx_l is not None:
+                            env.local_exprs[idx_var] = prev_idx_l
+                        else:
+                            env.local_exprs.pop(idx_var, None)
+                return
+
+        ir_doc.init_actions.extend(lower_js_stmts([stmt], env))
+        return
+
+    if isinstance(stmt, JSForOfStmt):
+        if isinstance(stmt.iterable, JSIdent) and stmt.iterable.name in env.dom_list_refs:
+            target_nodes = env.dom_list_refs[stmt.iterable.name]
+            clean_var = re.sub(r"^(?:const|let|var)\s+", "", stmt.var_name).strip()
+            prev_ref = env.dom_refs.get(clean_var)
+            for dom_node in target_nodes:
+                env.dom_refs[clean_var] = dom_node
+                for inner in stmt.body:
+                    _process_top_level_stmt(
+                        inner,
+                        current_mod,
+                        graph,
+                        base_dir,
+                        all_style_nodes,
+                        node_to_style,
+                        ir_doc,
+                        binder,
+                        env,
+                    )
+            if prev_ref is not None:
+                env.dom_refs[clean_var] = prev_ref
+            else:
+                env.dom_refs.pop(clean_var, None)
+            return
+        env.diag(
+            "warning",
+            "for..of is only supported over static querySelectorAll() results",
+            stmt.span,
+        )
+        return
+
+    ir_doc.init_actions.extend(lower_js_stmts([stmt], env))
+
+
+def _process_var_decl(
+    stmt: JSVarDecl,
+    all_style_nodes: list[IRStyleNode],
+    node_to_style: dict[int, IRStyleNode],
+    ir_doc: IRDocument,
+    binder: _DOMStateBinder,
+    env: JSLoweringEnv,
+) -> None:
+    if stmt.init is None:
+        env.diag(
+            "warning",
+            f"uninitialized variable '{stmt.name}' has no inferred Slint type",
+            stmt.span,
+        )
+        return
+
+    # Static DOM queries (including ternary guards and element-scoped queries)
+    dom_match = _match_dom_call(stmt.init, all_style_nodes, env, node_to_style)
+    if dom_match is not None:
+        kind, payload = dom_match
+        if kind == "node" and isinstance(payload, IRNode):
+            env.dom_refs[stmt.name] = payload
+            if stmt.name in env.mutated_text_idents:
+                env.mutated_text_nodes.add(id(payload))
+        elif kind == "list" and isinstance(payload, list):
+            env.dom_list_refs[stmt.name] = payload
+        else:
+            env.static_values[stmt.name] = None
+        return
+
+    # DOM element / collection aliases
+    if isinstance(stmt.init, JSIdent) and stmt.init.name in env.dom_refs:
+        env.dom_refs[stmt.name] = env.dom_refs[stmt.init.name]
+        if stmt.name in env.mutated_text_idents:
+            env.mutated_text_nodes.add(id(env.dom_refs[stmt.name]))
+        return
+    if isinstance(stmt.init, JSIdent) and stmt.init.name in env.dom_list_refs:
+        env.dom_list_refs[stmt.name] = env.dom_list_refs[stmt.init.name]
+        return
+
+    # Arrow function assigned to variable: const inc = () => { ... }
+    if isinstance(stmt.init, JSArrowFunc):
+        env.functions[stmt.name] = stmt.init
+        return
+
+    # Static object / array literal dictionaries (e.g., const NAV_META = {...}; const RANGE_DATA = {...};)
+    if isinstance(stmt.init, (JSObjectLiteral, JSArrayLiteral)):
+        if stmt.kind != "const":
+            env.diag(
+                "warning",
+                f"mutable object/array variable '{stmt.name}' is not supported",
+                stmt.span,
+            )
+            env.unsupported_locals.add(stmt.name)
+            return
+        st_ok, st_val = try_eval_static(stmt.init, env)
+        if st_ok:
+            env.static_values[stmt.name] = st_val
+            return
+        env.diag(
+            "warning",
+            f"object/array literal '{stmt.name}' contains non-static values and cannot be lowered",
+            stmt.span,
+        )
+        env.unsupported_locals.add(stmt.name)
+        return
+
+    # Normal scalar variable -> IRConstDecl (for const) or IRStateDecl (for let/var)
+    inferred_t = infer_expr_type(stmt.init, env.var_types())
+    if inferred_t.kind == "unknown":
+        st_ok, st_val = try_eval_static(stmt.init, env)
+        if st_ok and st_val is not None:
+            env.static_values[stmt.name] = st_val
+            if isinstance(st_val, bool):
+                inferred_t = IRType.bool()
+            elif isinstance(st_val, int):
+                inferred_t = IRType.int()
+            elif isinstance(st_val, float):
+                inferred_t = IRType.float()
+            elif isinstance(st_val, str):
+                inferred_t = IRType.string()
+            else:
+                return
+        else:
+            env.diag(
+                "warning",
+                f"could not infer Slint type for variable '{stmt.name}'",
+                stmt.span,
+            )
+            env.unsupported_locals.add(stmt.name)
+            return
+
+    if isinstance(stmt.init, JSLiteral):
+        init_ir, _ = lower_js_expr(stmt.init, env)
+        if stmt.kind == "const":
+            ir_doc.constants.append(
+                IRConstDecl(name=stmt.name, value_type=inferred_t, value=init_ir)
+            )
+            env.const_vars[stmt.name] = inferred_t
+        else:
+            ir_doc.state.append(
+                IRStateDecl(
+                    name=stmt.name,
+                    value_type=inferred_t,
+                    initial_value=init_ir,
+                    visibility="in-out",
+                )
+            )
+            env.state_vars[stmt.name] = inferred_t
+        return
+
+    val_ir, val_t = lower_js_expr(stmt.init, env)
+    if contains_unsupported(val_ir):
+        env.unsupported_locals.add(stmt.name)
+        return
+    if val_t.kind != "unknown":
+        inferred_t = val_t
+
+    if stmt.kind == "const":
+        ir_doc.constants.append(
+            IRConstDecl(name=stmt.name, value_type=inferred_t, value=val_ir)
+        )
+        env.const_vars[stmt.name] = inferred_t
+    else:
+        default_init: IRExpr
+        if inferred_t.kind == "int":
+            default_init = IRLiteralExpr(0, IRType.int())
+        elif inferred_t.kind == "float":
+            default_init = IRLiteralExpr(0.0, IRType.float())
+        elif inferred_t.kind == "bool":
+            default_init = IRLiteralExpr(False, IRType.bool())
+        else:
+            default_init = IRLiteralExpr("", IRType.string())
+        ir_doc.state.append(
+            IRStateDecl(
+                name=stmt.name,
+                value_type=inferred_t,
+                initial_value=default_init,
+                visibility="in-out",
+            )
+        )
+        env.state_vars[stmt.name] = inferred_t
+        ir_doc.init_actions.append(IRSetStateAction(stmt.name, val_ir))
+
+
+def _prescan_text_mutations(graph: ModuleGraph) -> set[str]:
+    """Collect identifier names whose `.textContent` is mutated anywhere in loaded scripts."""
+    written_idents: set[str] = set()
+
+    def _scan_stmts(stmts: list[JSStmt]) -> None:
+        for s in stmts:
+            if isinstance(s, JSExprStmt):
+                e = s.expr
+                if (
+                    isinstance(e, JSAssignExpr)
+                    and isinstance(e.left, JSMemberExpr)
+                    and not e.left.computed
+                    and e.left.prop == "textContent"
+                    and isinstance(e.left.obj, JSIdent)
+                ):
+                    written_idents.add(e.left.obj.name)
+                elif isinstance(e, JSCallExpr):
+                    for arg in e.args:
+                        if isinstance(arg, JSArrowFunc) and isinstance(arg.body, list):
+                            _scan_stmts(arg.body)
+            elif isinstance(s, JSIfStmt):
+                _scan_stmts(s.consequent)
+                _scan_stmts(s.alternate)
+            elif isinstance(s, JSFuncDecl):
+                _scan_stmts(s.body)
+            elif isinstance(s, JSExportDecl) and isinstance(s.declaration, JSFuncDecl):
+                _scan_stmts(s.declaration.body)
+            elif isinstance(s, JSForOfStmt):
+                _scan_stmts(s.body)
+            elif isinstance(s, JSVarDecl) and isinstance(s.init, JSArrowFunc):
+                if isinstance(s.init.body, list):
+                    _scan_stmts(s.init.body)
+
+    for mod in graph.modules.values():
+        _scan_stmts(mod.program.body)
+    return written_idents
+
+
+def lower_javascript_into_ir(
+    ir_doc: IRDocument,
+    html: str,
+    *,
+    base_dir: Path | None = None,
+    registry: Registry | None = None,
+) -> IRDocument:
+    """Parse and lower vanilla JavaScript in HTML/local ES modules into reactive IR."""
+    graph = build_module_graph(html, base_dir=base_dir)
+    ir_doc.diagnostics.extend(graph.diagnostics)
+    if not graph.entry_scripts:
+        return ir_doc
+
+    style_root = build_ir_style_node(ir_doc.root)
+    all_style_nodes: list[IRStyleNode] = []
+    node_to_style: dict[int, IRStyleNode] = {}
+    _index_dom_nodes(style_root, all_style_nodes, node_to_style)
+    tag_counts: dict[str, int] = {}
+    tag_ordinals: dict[int, int] = {}
+    for s_node in all_style_nodes:
+        t = s_node.node.tag
+        tag_counts[t] = tag_counts.get(t, 0) + 1
+        tag_ordinals[id(s_node.node)] = tag_counts[t]
+
+    env = JSLoweringEnv(diagnostics=ir_doc.diagnostics)
+    # Seed seen_diagnostics with any diagnostics already present from module loading.
+    for d in ir_doc.diagnostics:
+        env.seen_diagnostics.add((d.level, d.source, d.line, d.column, d.message))
+    env.mutated_text_idents = _prescan_text_mutations(graph)
+
+    binder = _DOMStateBinder(ir_doc, env, tag_ordinals=tag_ordinals)
+    env.ensure_dom_text_state = binder.ensure_text_state
+    env.ensure_dom_value_state = binder.ensure_value_state
+    env.ensure_dom_checked_state = binder.ensure_checked_state
+    env.ensure_dom_disabled_state = binder.ensure_disabled_state
+    env.ensure_dom_class_state = binder.ensure_class_state
+    env.ensure_dom_style_state = binder.ensure_style_state
+    env.ensure_dom_display_state = binder.ensure_display_state
+    env.ensure_select_index_state = binder.ensure_select_index_state
+    env.record_classname_assignment = binder.record_classname_assignment
+    env.alloc_scratch_state = binder.alloc_scratch
+
+    def _resolve_inline(expr: JSExpr) -> IRNode | None:
+        m = _match_dom_call(expr, all_style_nodes, env, node_to_style)
+        if m is not None and m[0] == "node" and isinstance(m[1], IRNode):
+            return m[1]
+        return None
+
+    def _resolve_inline_list(expr: JSExpr) -> list[IRNode] | None:
+        m = _match_dom_call(expr, all_style_nodes, env, node_to_style)
+        if m is not None and m[0] == "list" and isinstance(m[1], list):
+            return m[1]
+        return None
+
+    env.resolve_inline_dom = _resolve_inline
+    env.resolve_inline_dom_list = _resolve_inline_list
+
+    for st in ir_doc.state:
+        env.state_vars[st.name] = st.value_type
+    for c in ir_doc.constants:
+        env.const_vars[c.name] = c.value_type
+
+    for entry_mod in graph.entry_scripts:
+        for stmt in entry_mod.program.body:
+            if isinstance(stmt, JSFuncDecl):
+                env.functions[stmt.name] = stmt
+            elif isinstance(stmt, JSExportDecl) and isinstance(
+                stmt.declaration, JSFuncDecl
+            ):
+                env.functions[stmt.declaration.name] = stmt.declaration
+        for stmt in entry_mod.program.body:
+            if isinstance(stmt, JSFuncDecl):
+                continue
+            _process_top_level_stmt(
+                stmt,
+                entry_mod,
+                graph,
+                base_dir,
+                all_style_nodes,
+                node_to_style,
+                ir_doc,
+                binder,
+                env,
+            )
+
+    # Finalize deferred className assignments once all class changes on each node are known.
+    binder.finalize_classname_assignments(all_style_nodes)
+
+    # Re-resolve CSS cascade & specificity for any nodes with JS-driven classList/className changes.
+    has_dynamic_classes = any(s.node.dynamic_classes for s in all_style_nodes)
+    if has_dynamic_classes:
+        soup = BeautifulSoup(html, "html.parser")
+        resolve_dynamic_classes_on_ir(
+            ir_doc, soup=soup, base_dir=base_dir, registry=registry
+        )
+    return ir_doc

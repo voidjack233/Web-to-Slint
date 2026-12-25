@@ -1,0 +1,264 @@
+{
+  "category": "dom",
+  "entries": {
+    "document.getElementById": {
+      "operation": "getElementById",
+      "receiver_type": "document",
+      "args": [{"name": "id", "type": "string"}],
+      "return_type": "element",
+      "overloads": [{"args": ["string"], "return_type": "element"}],
+      "strategy": "dom_query",
+      "handler": "dom_get_by_id",
+      "status": "exact",
+      "limitations": "Requires a static string literal id present in the source HTML."
+    },
+    "document.querySelector": {
+      "operation": "querySelector",
+      "receiver_type": "document",
+      "args": [{"name": "selector", "type": "string"}],
+      "return_type": "element",
+      "overloads": [{"args": ["string"], "return_type": "element"}],
+      "strategy": "dom_query",
+      "handler": "dom_query_selector",
+      "status": "approximate",
+      "limitations": "Requires a static selector literal using tag/class/id/compound/descendant syntax. Attribute, pseudo, and sibling combinators are unsupported."
+    },
+    "document.querySelectorAll": {
+      "operation": "querySelectorAll",
+      "receiver_type": "document",
+      "args": [{"name": "selector", "type": "string"}],
+      "return_type": "nodelist",
+      "overloads": [{"args": ["string"], "return_type": "nodelist"}],
+      "strategy": "dom_query",
+      "handler": "dom_query_selector_all",
+      "status": "approximate",
+      "limitations": "Returns a static snapshot of matching elements at compile time."
+    },
+    "Element.prototype.querySelector": {
+      "operation": "querySelector",
+      "receiver_type": "element",
+      "args": [{"name": "selector", "type": "string"}],
+      "return_type": "element",
+      "overloads": [{"args": ["string"], "return_type": "element"}],
+      "strategy": "dom_query",
+      "handler": "dom_query_selector",
+      "status": "approximate",
+      "limitations": "Matches strict descendants of the statically resolved element."
+    },
+    "Element.prototype.querySelectorAll": {
+      "operation": "querySelectorAll",
+      "receiver_type": "element",
+      "args": [{"name": "selector", "type": "string"}],
+      "return_type": "nodelist",
+      "overloads": [{"args": ["string"], "return_type": "nodelist"}],
+      "strategy": "dom_query",
+      "handler": "dom_query_selector_all",
+      "status": "approximate",
+      "limitations": "Matches strict descendants of the statically resolved element."
+    },
+    "Element.prototype.getAttribute": {
+      "operation": "getAttribute",
+      "receiver_type": "element",
+      "args": [{"name": "name", "type": "string"}],
+      "return_type": "string",
+      "overloads": [{"args": ["string"], "return_type": "string"}],
+      "strategy": "compile_time",
+      "handler": "dom_get_attribute",
+      "status": "exact",
+      "limitations": "Resolves static HTML attributes from the IR node; returns null when absent."
+    },
+    "Element.prototype.textContent": {
+      "operation": "textContent",
+      "receiver_type": "element",
+      "args": [],
+      "return_type": "string",
+      "overloads": [],
+      "strategy": "dom_state",
+      "handler": "dom_text_content",
+      "status": "exact",
+      "limitations": "Unmutated/container reads fold to static HTML text; mutated elements allocate reactive string state."
+    },
+    "Element.prototype.value": {
+      "operation": "value",
+      "receiver_type": "element",
+      "args": [],
+      "return_type": "string",
+      "overloads": [],
+      "strategy": "dom_state",
+      "handler": "dom_value",
+      "status": "exact",
+      "limitations": "Supported on <input>, <textarea>, and <select> elements (including WebSelect/ComboBox)."
+    },
+    "Element.prototype.checked": {
+      "operation": "checked",
+      "receiver_type": "element",
+      "args": [],
+      "return_type": "bool",
+      "overloads": [],
+      "strategy": "dom_state",
+      "handler": "dom_checked",
+      "status": "exact",
+      "limitations": "Supported on checkbox inputs via two-way CheckBox binding."
+    },
+    "Element.prototype.disabled": {
+      "operation": "disabled",
+      "receiver_type": "element",
+      "args": [],
+      "return_type": "bool",
+      "overloads": [],
+      "strategy": "dom_state",
+      "handler": "dom_disabled",
+      "status": "approximate",
+      "limitations": "Native std-widgets bind enabled: !disabled. Custom WebButton dims opacity and guards clicked handler without modifying static helper interface."
+    },
+    "Element.prototype.className": {
+      "operation": "className",
+      "receiver_type": "element",
+      "args": [],
+      "return_type": "string",
+      "overloads": [],
+      "strategy": "dom_state",
+      "handler": "dom_class_name",
+      "status": "approximate",
+      "limitations": "Assignments must resolve to static class strings (including template literals over static dictionary entries) and re-resolve through CSS cascade."
+    },
+    "Element.prototype.classList.add": {
+      "operation": "classList.add",
+      "receiver_type": "element",
+      "args": [{"name": "className", "type": "string"}],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "dom_state",
+      "handler": "dom_classlist_add",
+      "status": "exact",
+      "limitations": "Requires static string class names; CSS cascade resolved for up to 3 overlapping classes per property."
+    },
+    "Element.prototype.classList.remove": {
+      "operation": "classList.remove",
+      "receiver_type": "element",
+      "args": [{"name": "className", "type": "string"}],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "dom_state",
+      "handler": "dom_classlist_remove",
+      "status": "exact",
+      "limitations": "Requires static string class names; CSS cascade resolved for up to 3 overlapping classes per property."
+    },
+    "Element.prototype.classList.toggle": {
+      "operation": "classList.toggle",
+      "receiver_type": "element",
+      "args": [
+        {"name": "className", "type": "string"},
+        {"name": "force", "type": "bool"}
+      ],
+      "return_type": "bool",
+      "overloads": [
+        {"args": ["string"], "return_type": "bool"},
+        {"args": ["string", "bool"], "return_type": "bool"}
+      ],
+      "strategy": "dom_state",
+      "handler": "dom_classlist_toggle",
+      "status": "exact",
+      "limitations": "Requires a static string class name; optional force argument is coerced via JavaScript truthiness."
+    },
+    "Element.prototype.classList.contains": {
+      "operation": "classList.contains",
+      "receiver_type": "element",
+      "args": [{"name": "className", "type": "string"}],
+      "return_type": "bool",
+      "overloads": [{"args": ["string"], "return_type": "bool"}],
+      "strategy": "dom_state",
+      "handler": "dom_classlist_contains",
+      "status": "exact",
+      "limitations": "Requires a static string class name."
+    },
+    "Element.prototype.style": {
+      "operation": "style",
+      "receiver_type": "element",
+      "args": [],
+      "return_type": "style",
+      "overloads": [],
+      "strategy": "dom_state",
+      "handler": "dom_style",
+      "status": "approximate",
+      "limitations": "Supports color, background, backgroundColor, borderColor, borderWidth, borderRadius, opacity, width, height, min/max dimensions, fontSize, display, and visibility."
+    },
+    "document.createElement": {
+      "operation": "createElement",
+      "receiver_type": "document",
+      "args": [{"name": "tagName", "type": "string"}],
+      "return_type": "element",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Dynamic runtime DOM node creation is not supported without a virtual DOM or data-model repeater rewrite."
+    },
+    "Element.prototype.innerHTML": {
+      "operation": "innerHTML",
+      "receiver_type": "element",
+      "args": [],
+      "return_type": "string",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Runtime HTML parsing/injection is not supported in native Slint."
+    },
+    "Element.prototype.prepend": {
+      "operation": "prepend",
+      "receiver_type": "element",
+      "args": [{"name": "node", "type": "element"}],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Imperative DOM tree mutation is not supported in native Slint."
+    },
+    "Element.prototype.appendChild": {
+      "operation": "appendChild",
+      "receiver_type": "element",
+      "args": [{"name": "node", "type": "element"}],
+      "return_type": "element",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Imperative DOM node reordering/insertion is not supported in native Slint."
+    },
+    "Element.prototype.remove": {
+      "operation": "remove",
+      "receiver_type": "element",
+      "args": [],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Imperative DOM node removal is not supported in native Slint."
+    },
+    "Element.prototype.title": {
+      "operation": "title",
+      "receiver_type": "element",
+      "args": [],
+      "return_type": "string",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Native Slint elements do not expose a universal tooltip title attribute."
+    },
+    "Element.prototype.setAttribute": {
+      "operation": "setAttribute",
+      "receiver_type": "element",
+      "args": [{"name": "name", "type": "string"}, {"name": "value", "type": "string"}],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Arbitrary runtime HTML attribute mutation is not supported."
+    }
+  }
+}

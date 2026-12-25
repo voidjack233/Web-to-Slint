@@ -5,7 +5,7 @@ from typing import Literal
 
 from ..ir import Diagnostic
 
-PropertyKind = Literal["raw", "string", "image", "string_list"]
+PropertyKind = Literal["raw", "string", "image", "string_list", "two_way"]
 
 _HOISTED_PROPS = frozenset(
     {

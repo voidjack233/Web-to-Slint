@@ -240,3 +240,56 @@ Emitted inline when used so generated `.slint` files stay self-contained:
 - **Composite**: `a` (`open-link` callback), `ul`/`ol`/`li`, `select`/`option`/`optgroup`, `fieldset`/`legend`, `table`/`thead`/`tbody`/`tfoot`/`tr`/`th`/`td` — **Supported**
 - **Widgets & Media**: `button`, `textarea`, `progress`, `meter`, `img`, `hr`, `br`, `input` (`text`, `email`, `url`, `tel`, `search`, `password`, `checkbox`, `radio`, `range`, `number`, `button`, `submit`, `reset`, `image`, `date`, `time`, `datetime-local`, `month`, `week`, `color`, `file`, `hidden`) — **Supported / Approximated** (see `inputs.json` for `info` notes)
 - **Unsupported**: `svg`, `canvas`, `audio`, `video`, `iframe`, `fencedframe`, `embed`, `object`, `math`, `area` — **Unsupported** (`warning` diagnostic + comment)
+
+---
+
+## Vanilla JavaScript (Opt-In, Phase 2)
+
+JavaScript translation is **disabled by default** so existing static HTML/CSS compilation remains unchanged. Enable it explicitly with:
+
+- Python API: `compile_html(..., enable_js=True)`, `compile_file(..., enable_js=True)`, `translate(..., enable_js=True)`
+- CLI: `python3 -m web_to_slint.cli input.html output.slint --enable-js`
+
+### Optional Parser Dependencies
+
+Only `web_to_slint/javascript/script_ast.py` imports Tree-sitter (lazily):
+
+- `tree-sitter>=0.23,<0.26` (validated on `0.25.2`)
+- `tree-sitter-javascript>=0.23,<0.26` (validated on `0.25.0`)
+
+Declared under `[project.optional-dependencies].javascript` in `pyproject.toml`. Static HTML/CSS compilation does not import or require Tree-sitter. Input JavaScript is **never executed** at compile time, and remote scripts / `node_modules` are never fetched.
+
+### Declarative JavaScript Mapping Registry (Phase 2.1)
+
+JavaScript translation rules live under `web_to_slint/mappings/javascript/` and are loaded by `web_to_slint/javascript/registry.py` via `importlib.resources` (included in `pyproject.toml` package data):
+
+- `operators.json` — unary, update, arithmetic, comparison, operand-returning logical, ternary, and assignment operators
+- `dom.json` — `document` & element-scoped queries, `getAttribute`, `textContent`, `value`, `checked`, `disabled`, `className`, `classList`, `style.*`, and explicit unsupported DOM APIs
+- `events.json` — `click`, `input`, `change`, `DOMContentLoaded`, `Event.preventDefault`, `Event.target.{value,checked}`
+- `strings.json` — `.length` (`.character-count`), `trim`, `toLowerCase`, `toUpperCase`, `includes`, `startsWith`, `endsWith`, `replaceAll`, `String()`
+- `arrays.json` — `forEach((item, index) => ...)`, static indexing, `.length`, and explicit unsupported array pipelines (`Array.from`, `sort`, `push`, `map`, `filter`, `reduce`)
+- `objects.json` — static object member access, static & dynamic-key static dictionary dispatch, and explicit unsupported reflection/mutation APIs
+- `math.json` — `Math.min`, `max`, `abs`, `floor`, `ceil`, `round`
+- `browser.json` — `console.*` (non-blocking info), `history.replaceState`/`pushState` (non-blocking skipped warning), `window.location.*`, `setTimeout`/`setInterval` (async continuation guard), `Date`, `fetch`
+
+Each entry declares `operation`, `receiver_type`, `args`, `return_type`, `overloads`, `strategy`, `handler`, `status` (`exact` | `approximate` | `unsupported`), and `limitations`.
+
+### JavaScript Feature Matrix
+
+| Category | Feature | Status | Notes |
+|---|---|---|---|
+| **Variables & Types** | `let` / `var` / `const` literals, static `const` objects/arrays, & inference (`int`, `float`, `string`, `bool`) | Supported | `const` scalars → `private property`; `let`/`var` scalars → `in-out property`; `const` object/array literals support compile-time lookups & finite dictionary dispatch; mutable `let`/`var` object/array literals emit explicit `warning` diagnostics |
+| **Operators & Expressions** | `+`, `-`, `*`, `/`, `%`, `==`/`===`, `!=`/`!==`, `<`, `<=`, `>`, `>=`, `&&`, `\|\|`, `!`, unary `-`, ternary `?:`, `++`, `--`, `+=`, `-=`, `*=`, `/=` | Supported / Approximated | Type-aware JS truthiness (`""` and `0` falsy) in conditions; `&&`/`\|\|` preserve operand-returning & short-circuit semantics for matching value types; `int / int` promotes to float division `((a * 1.0) / b)`; `%` lowers to `Math.mod(a, b)`; Slint `int` is signed 32-bit; unsupported operands propagate `IRUnsupportedExpr` and never emit invalid `if ("" ...)` conditions |
+| **Strings & Helpers** | Template literals `` `${x}` ``, `.length`, `toLowerCase()`, `toUpperCase()`, `includes()`, `startsWith()`, `endsWith()`, `replaceAll()`, `trim()`, `String(x)`, `Math.min/max/abs/floor/ceil/round` | Supported / Approximated | `.length` lowers to `.character-count`; `includes(q)` uses `(q == "" \|\| s.replace-all(q, "") != s)` on dynamic strings; static `trim()` folds exactly at compile time while dynamic `trim()` is **approximated** (collapses whitespace-only strings to `""` and preserves surrounding whitespace on non-empty text, emitting an `info` diagnostic) because Slint 1.19.1 has no native trim builtin |
+| **Objects & Dictionaries** | Static `const` object/array literals, member access, static indexing, dynamic-key dictionary lookup (`DATA[key]`) | Supported | Static keys fold at compile time; dynamic string keys over static dictionaries lower to finite `if / else if` dispatch chains |
+| **Functions** | Simple `function` declarations, arrow functions, nested helper calls, early-return guards (`if (!x) return;`), single-expression return inlining | Supported | Preserves lexical scope & caller-evaluated static arguments/DOM refs; recursive calls emit a `warning` diagnostic |
+| **Control Flow** | `if` / `else`, sequential statements, block-local `const` snapshots | Supported | Local `const` values depending on mutable state (including `IRCallExpr`/`IRTemplateExpr`/`IRIndexExpr`) are snapshotted into private scratch properties to preserve sequential JS evaluation order |
+| **Modules & Scripts** | Inline `<script>`, local external `<script src="...">`, local relative ES module `import` / `export` | Supported | Missing files, bare specifiers, remote URLs, and circular imports emit `warning` diagnostics |
+| **DOM Queries** | `document.getElementById`, document & element-scoped `querySelector`/`querySelectorAll`, ternary DOM guards, DOM aliases, static `getAttribute()`, `.forEach((el, idx) => ...)`, `for..of` | Supported / Approximated | Static string selectors resolved against the IR tree (strict descendants for element-scoped queries); `forEach` works at top level and inside actions/helpers with compile-time index parameter; duplicate IDs and unmatched selectors warn |
+| **Events** | `addEventListener("click" \| "input" \| "change", fn)`, `event.preventDefault()` | Supported | `e.target.value` / `e.target.checked` map cleanly to Slint event parameters; `<a>` click listeners replace the existing `TouchArea` handler directly instead of stacking a duplicate overlay |
+| **DOM Reads & Mutations** | `el.textContent`, `input.value`, `select.value`, `checkbox.checked`, `el.disabled` | Supported / Approximated | Unmutated/container `textContent` reads fold statically; editable `value`/`checked` use two-way `<=>` bindings; `WebSelect` syncs `value` in `selected(val)` without altering `helpers/select.slint`; native widgets bind `enabled: !disabled`; custom `WebButton` dims `opacity` and guards `clicked` without altering `helpers/button.slint` |
+| **Dynamic Classes** | `el.classList.add`, `remove`, `toggle(cls[, force])`, `contains(cls)`, static `el.className = ...` | Supported / Approximated | Exact CSS specificity & cascade matrix for up to 3 overlapping toggled classes (including descendant selectors such as `.nav-link.active .nav-dot`); `className` assignments resolve changing classes at compile time once all assignments on a node are collected |
+| **Dynamic Styles** | `el.style.display`, `visibility`, `color`, `background`/`backgroundColor`, `borderColor`, `borderWidth`, `borderRadius`, `opacity`, `width`, `height`, `min/maxWidth`, `min/maxHeight`, `fontSize` | Supported / Approximated | `style.display = cond ? "" : "none"` simplifies directly to conditional `if` visibility (`Row` inside `GridLayout` for `<tr>`); `style.visibility` maps to `visible` |
+| **Lifecycle & Diagnostics** | `DOMContentLoaded` unwrap, deduplicated `source:line:col` diagnostics, async timer partial-mutation guard | Supported / Approximated | Repeated warnings from the same source span (e.g. inside `forEach`) are emitted once; handlers whose synchronous mutations depend on an unsupported `setTimeout()` callback to restore state are skipped cleanly to prevent stuck UI |
+| **PulseUI Benchmark Status** | Sidebar nav, date range selector, live search filtering work natively | Partial | `+ New Report` (destructured params, `createElement`/`innerHTML`/`prepend`, `Date`, `setTimeout`), sortable account table (`let sortState`, `Array.from`/`sort`/`appendChild`, regex `replace`, `style.cursor`, `.title`), `history.replaceState`, and `window.location.hash` remain explicitly unsupported with clean deduplicated diagnostics |
+| **Unsupported** | `async`/`await`, `fetch`, `Promise`, `innerHTML`, `createElement`/`prepend`/`appendChild`/`remove`, `setTimeout`/`setInterval`, `Date`, `history.*`, `window.location`, `localStorage`, `eval`, `try`/`catch`, `switch`, `while`, `for(;;)`, `for..in`, `class`, destructuring, spread, regex, `new`, mutable objects/arrays, `Array.from`/`sort`/`map`/`filter`/`reduce`, React/JSX/TSX/TypeScript/Tailwind | Unsupported | Explicit deduplicated `warning` diagnostic with `source`, `line`, and `column` |

@@ -11,6 +11,7 @@ from ..ast import (
     _set_or_replace_prop,
 )
 from ..context import ConverterProtocol, _ConvertContext
+from ..expressions import lower_expr_as_string
 from ..styles import (
     _apply_text_transform,
     _extract_primary_font,
@@ -105,7 +106,7 @@ def convert_table_cell(
         else "start"
     )
 
-    if node.children:
+    if node.children and node.dynamic_text is None:
         raw_body = converter._convert_children(node, ctx)
         inner_body: list[SlintNode | SlintComment] = []
         # Keep inline badges/pills inside table cells shrink-to-fit and vertically centered.
@@ -131,15 +132,22 @@ def convert_table_cell(
                     )
                 inner_body.append(child_node)
     else:
-        raw_text = _apply_text_transform(
-            node.text, node.styles.get("text-transform")
-        )
-        text_props: list[SlintProperty] = [SlintProperty("text", raw_text, "string")]
-        if (
-            node.styles.get("white-space", "").strip().lower() not in ("nowrap", "pre")
-            and " " in raw_text
-        ):
-            text_props.append(SlintProperty("wrap", "word-wrap", "raw"))
+        if node.dynamic_text is not None:
+            text_props: list[SlintProperty] = [
+                SlintProperty("text", lower_expr_as_string(node.dynamic_text, ctx), "raw")
+            ]
+            if node.styles.get("white-space", "").strip().lower() not in ("nowrap", "pre"):
+                text_props.append(SlintProperty("wrap", "word-wrap", "raw"))
+        else:
+            raw_text = _apply_text_transform(
+                node.text, node.styles.get("text-transform")
+            )
+            text_props = [SlintProperty("text", raw_text, "string")]
+            if (
+                node.styles.get("white-space", "").strip().lower() not in ("nowrap", "pre")
+                and " " in raw_text
+            ):
+                text_props.append(SlintProperty("wrap", "word-wrap", "raw"))
         if "font-family" in node.styles:
             primary_font = _extract_primary_font(node.styles["font-family"])
             if primary_font:

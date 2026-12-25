@@ -55,6 +55,11 @@ def main():
         action="store_true",
         help="Disable both default and CSS <body> window min/max constraints",
     )
+    parser.add_argument(
+        "--enable-js",
+        action="store_true",
+        help="Opt in to translating vanilla JavaScript (<script> and local ES modules) into reactive IR",
+    )
     args = parser.parse_args()
 
     html_path: Path = args.input
@@ -71,7 +76,12 @@ def main():
             use_defaults=not args.no_default_window_constraints,
         )
 
-    translate(html_path, output_path, window_constraints=wc)
+    translate(
+        html_path,
+        output_path,
+        window_constraints=wc,
+        enable_js=args.enable_js,
+    )
     print(f"Translated {html_path.name} -> {output_path}")
 
 

@@ -1,0 +1,123 @@
+{
+  "category": "browser",
+  "entries": {
+    "console.log": {
+      "operation": "log",
+      "receiver_type": "console",
+      "args": [{"name": "message", "type": "any"}],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "noop",
+      "handler": "browser_console",
+      "status": "approximate",
+      "non_blocking": true,
+      "limitations": "Ignored in native Slint output with an informational diagnostic."
+    },
+    "console.warn": {
+      "operation": "warn",
+      "receiver_type": "console",
+      "args": [{"name": "message", "type": "any"}],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "noop",
+      "handler": "browser_console",
+      "status": "approximate",
+      "non_blocking": true,
+      "limitations": "Ignored in native Slint output with an informational diagnostic."
+    },
+    "console.error": {
+      "operation": "error",
+      "receiver_type": "console",
+      "args": [{"name": "message", "type": "any"}],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "noop",
+      "handler": "browser_console",
+      "status": "approximate",
+      "non_blocking": true,
+      "limitations": "Ignored in native Slint output with an informational diagnostic."
+    },
+    "history.replaceState": {
+      "operation": "replaceState",
+      "receiver_type": "history",
+      "args": [],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "browser_history",
+      "status": "unsupported",
+      "non_blocking": true,
+      "limitations": "Browser URL history API does not exist in native Slint; skipped with warning without blocking surrounding UI state updates."
+    },
+    "history.pushState": {
+      "operation": "pushState",
+      "receiver_type": "history",
+      "args": [],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "browser_history",
+      "status": "unsupported",
+      "non_blocking": true,
+      "limitations": "Browser URL history API does not exist in native Slint; skipped with warning without blocking surrounding UI state updates."
+    },
+    "window.location": {
+      "operation": "location",
+      "receiver_type": "window",
+      "args": [],
+      "return_type": "object",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Browser URL/location state is unavailable in standalone native Slint."
+    },
+    "setTimeout": {
+      "operation": "setTimeout",
+      "receiver_type": "global",
+      "args": [{"name": "callback", "type": "function"}, {"name": "delay", "type": "int"}],
+      "return_type": "int",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "async_continuation": true,
+      "limitations": "Async JavaScript timers are not lowered to Slint Timer components; handlers whose transient mutations depend on timer recovery are skipped to prevent stuck UI state."
+    },
+    "setInterval": {
+      "operation": "setInterval",
+      "receiver_type": "global",
+      "args": [{"name": "callback", "type": "function"}, {"name": "delay", "type": "int"}],
+      "return_type": "int",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "async_continuation": true,
+      "limitations": "Async JavaScript interval timers are not supported."
+    },
+    "Date": {
+      "operation": "Date",
+      "receiver_type": "global",
+      "args": [],
+      "return_type": "object",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "System clock/date formatting APIs are not available in pure standalone Slint."
+    },
+    "fetch": {
+      "operation": "fetch",
+      "receiver_type": "global",
+      "args": [{"name": "url", "type": "string"}],
+      "return_type": "promise",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "async_continuation": true,
+      "limitations": "Network requests and Promises are not supported in standalone Slint output."
+    }
+  }
+}

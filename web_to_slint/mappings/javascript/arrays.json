@@ -1,0 +1,119 @@
+{
+  "category": "arrays",
+  "entries": {
+    "Array.prototype.forEach": {
+      "operation": "forEach",
+      "receiver_type": "array",
+      "args": [{"name": "callback", "type": "function"}],
+      "return_type": "void",
+      "overloads": [
+        {"args": ["function"], "return_type": "void"}
+      ],
+      "strategy": "static_unroll",
+      "handler": "collection_foreach",
+      "status": "exact",
+      "limitations": "Unrolls statically known arrays and querySelectorAll() NodeLists with optional (item, index) parameters."
+    },
+    "NodeList.prototype.forEach": {
+      "operation": "forEach",
+      "receiver_type": "nodelist",
+      "args": [{"name": "callback", "type": "function"}],
+      "return_type": "void",
+      "overloads": [
+        {"args": ["function"], "return_type": "void"}
+      ],
+      "strategy": "static_unroll",
+      "handler": "collection_foreach",
+      "status": "exact",
+      "limitations": "Unrolls static DOM query results with optional (element, index) parameters."
+    },
+    "Array.prototype.length": {
+      "operation": "length",
+      "receiver_type": "array",
+      "args": [],
+      "return_type": "int",
+      "overloads": [],
+      "strategy": "native_expression",
+      "handler": "array_length",
+      "status": "exact",
+      "limitations": "Static arrays fold to int literal; runtime Slint lists use .length."
+    },
+    "Array.prototype.index": {
+      "operation": "[]",
+      "receiver_type": "array",
+      "args": [{"name": "index", "type": "int"}],
+      "return_type": "any",
+      "overloads": [],
+      "strategy": "compile_time",
+      "handler": "array_index",
+      "status": "exact",
+      "limitations": "Static arrays resolve compile-time integer indices; out-of-bounds returns undefined (null)."
+    },
+    "Array.from": {
+      "operation": "from",
+      "receiver_type": "global",
+      "args": [{"name": "iterable", "type": "any"}],
+      "return_type": "array",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Dynamic array materialization and sorting pipelines are not supported."
+    },
+    "Array.prototype.sort": {
+      "operation": "sort",
+      "receiver_type": "array",
+      "args": [{"name": "compareFn", "type": "function"}],
+      "return_type": "array",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "In-place runtime array sorting is not supported in native Slint expressions."
+    },
+    "Array.prototype.push": {
+      "operation": "push",
+      "receiver_type": "array",
+      "args": [{"name": "item", "type": "any"}],
+      "return_type": "int",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Arbitrary mutable array resizing is not yet supported."
+    },
+    "Array.prototype.map": {
+      "operation": "map",
+      "receiver_type": "array",
+      "args": [{"name": "callback", "type": "function"}],
+      "return_type": "array",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Higher-order runtime array transformation is not yet supported."
+    },
+    "Array.prototype.filter": {
+      "operation": "filter",
+      "receiver_type": "array",
+      "args": [{"name": "callback", "type": "function"}],
+      "return_type": "array",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Higher-order runtime array filtering is not yet supported."
+    },
+    "Array.prototype.reduce": {
+      "operation": "reduce",
+      "receiver_type": "array",
+      "args": [{"name": "callback", "type": "function"}],
+      "return_type": "any",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Higher-order runtime array reduction is not yet supported."
+    }
+  }
+}

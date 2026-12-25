@@ -1,0 +1,62 @@
+{
+  "category": "objects",
+  "entries": {
+    "Object.prototype.member": {
+      "operation": ".",
+      "receiver_type": "object",
+      "args": [{"name": "property", "type": "string"}],
+      "return_type": "any",
+      "overloads": [],
+      "strategy": "compile_time",
+      "handler": "object_member",
+      "status": "exact",
+      "limitations": "Supported on statically known object literals and typed struct entries."
+    },
+    "Object.prototype.index": {
+      "operation": "[]",
+      "receiver_type": "object",
+      "args": [{"name": "key", "type": "string"}],
+      "return_type": "any",
+      "overloads": [
+        {"args": ["string"], "return_type": "any"}
+      ],
+      "strategy": "dict_dispatch",
+      "handler": "object_dict_index",
+      "status": "exact",
+      "limitations": "Static string keys resolve at compile time. Dynamic string keys on static dictionaries lower to finite if/else-if dispatch over known keys."
+    },
+    "Object.keys": {
+      "operation": "keys",
+      "receiver_type": "global",
+      "args": [{"name": "obj", "type": "object"}],
+      "return_type": "array",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Runtime object reflection is not supported."
+    },
+    "Object.values": {
+      "operation": "values",
+      "receiver_type": "global",
+      "args": [{"name": "obj", "type": "object"}],
+      "return_type": "array",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Runtime object reflection is not supported."
+    },
+    "Object.assign": {
+      "operation": "assign",
+      "receiver_type": "global",
+      "args": [{"name": "target", "type": "object"}],
+      "return_type": "object",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Dynamic object merging/mutation is not supported."
+    }
+  }
+}

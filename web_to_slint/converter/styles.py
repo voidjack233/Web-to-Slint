@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 
 from ..css import media_condition_to_slint, parse_px
-from ..ir import Diagnostic, IRNode
+from ..ir import Diagnostic, IRNode, IRVarRefExpr
 from ..registry import Registry, parse_attr_mapping
 from .ast import (
     RECTANGLE_ONLY_PROPS,
@@ -585,6 +585,20 @@ def convert_positioned_overlay(
     return rendered
 
 
+def _find_inner_text_node(node: SlintNode) -> SlintNode | None:
+    if node.element == "Text":
+        return node
+    for child in node.children:
+        if isinstance(child, SlintNode):
+            if child.element == "Text":
+                return child
+            if child.element in ("HorizontalLayout", "VerticalLayout"):
+                found = _find_inner_text_node(child)
+                if found is not None:
+                    return found
+    return None
+
+
 def apply_dynamic_styles(
     node: IRNode, target: SlintNode, ctx: _ConvertContext
 ) -> None:
@@ -607,6 +621,7 @@ def apply_dynamic_styles(
         "border-radius": "border-radius",
         "visible": "visible",
     }
+    text_only_props = frozenset({"color", "font-size"})
     for css_prop, expr in node.dynamic_styles.items():
         slint_prop = prop_map.get(css_prop.strip().lower())
         if slint_prop is None:
@@ -620,18 +635,22 @@ def apply_dynamic_styles(
             continue
         val_s, _ = lower_expr(expr, ctx)
         dest = target
-        if slint_prop in RECTANGLE_ONLY_PROPS and target.element != "Rectangle":
+        if slint_prop in text_only_props and target.element != "Text":
+            inner_text = _find_inner_text_node(target)
+            if inner_text is not None:
+                dest = inner_text
+        if slint_prop in RECTANGLE_ONLY_PROPS and dest.element != "Rectangle":
             if (
-                target.element in _STD_WIDGET_ELEMENTS
-                or target.element == "Text"
-                or target.element == "Image"
+                dest.element in _STD_WIDGET_ELEMENTS
+                or dest.element == "Text"
+                or dest.element == "Image"
             ):
                 ctx.diagnostics.append(
                     Diagnostic(
                         level="warning",
                         message=(
                             f"dynamic surface style '{css_prop}' cannot be placed directly "
-                            f"on {target.element} (<{node.tag}>)"
+                            f"on {dest.element} (<{node.tag}>)"
                         ),
                         tag=node.tag,
                     )
@@ -650,14 +669,40 @@ def apply_dynamic_attributes(
         low = attr.strip().lower()
         if low == "value":
             if el in ("LineEdit", "WebTextInput", "TextEdit"):
-                val_s = lower_expr_as_string(expr, ctx)
-                _set_or_replace_prop(target, SlintProperty("text", val_s, "raw"))
+                if (
+                    isinstance(expr, IRVarRefExpr)
+                    and expr.scope == "state"
+                    and not expr.field_path
+                ):
+                    val_s, _ = lower_expr(expr, ctx)
+                    _set_or_replace_prop(target, SlintProperty("text", val_s, "two_way"))
+                else:
+                    val_s = lower_expr_as_string(expr, ctx)
+                    _set_or_replace_prop(target, SlintProperty("text", val_s, "raw"))
             elif el in ("ProgressIndicator", "WebProgress"):
                 val_s, _ = lower_expr(expr, ctx)
                 _set_or_replace_prop(target, SlintProperty("progress", val_s, "raw"))
             elif el in ("Slider", "SpinBox"):
                 val_s, _ = lower_expr(expr, ctx)
                 _set_or_replace_prop(target, SlintProperty("value", val_s, "raw"))
+            elif el == "ComboBox":
+                if (
+                    isinstance(expr, IRVarRefExpr)
+                    and expr.scope == "state"
+                    and not expr.field_path
+                ):
+                    val_s, _ = lower_expr(expr, ctx)
+                    _set_or_replace_prop(
+                        target, SlintProperty("current-value", val_s, "two_way")
+                    )
+                else:
+                    val_s = lower_expr_as_string(expr, ctx)
+                    _set_or_replace_prop(
+                        target, SlintProperty("current-value", val_s, "raw")
+                    )
+            elif el == "WebSelect":
+                # Value sync is handled via selected(val) callback without modifying WebSelect helper.
+                continue
             else:
                 ctx.diagnostics.append(
                     Diagnostic(
@@ -666,17 +711,45 @@ def apply_dynamic_attributes(
                         tag=node.tag,
                     )
                 )
+        elif low == "selected_index" and el in ("WebSelect", "ComboBox"):
+            if (
+                isinstance(expr, IRVarRefExpr)
+                and expr.scope == "state"
+                and not expr.field_path
+            ):
+                val_s, _ = lower_expr(expr, ctx)
+                _set_or_replace_prop(
+                    target, SlintProperty("current-index", val_s, "two_way")
+                )
+            else:
+                val_s, _ = lower_expr(expr, ctx)
+                _set_or_replace_prop(
+                    target, SlintProperty("current-index", val_s, "raw")
+                )
         elif low == "placeholder" and el in ("LineEdit", "WebTextInput"):
             val_s = lower_expr_as_string(expr, ctx)
             _set_or_replace_prop(
                 target, SlintProperty("placeholder-text", val_s, "raw")
             )
-        elif low == "disabled" and el in _STD_WIDGET_ELEMENTS:
+        elif low == "disabled" and (el in _STD_WIDGET_ELEMENTS or el == "TouchArea"):
             val_s, _ = lower_expr(expr, ctx, top_level=False)
             _set_or_replace_prop(target, SlintProperty("enabled", f"!{val_s}", "raw"))
+        elif low == "disabled" and el == "WebButton":
+            val_s, _ = lower_expr(expr, ctx, top_level=False)
+            _set_or_replace_prop(
+                target, SlintProperty("opacity", f"{val_s} ? 0.5 : 1", "raw")
+            )
         elif low == "checked" and el == "CheckBox":
-            val_s, _ = lower_expr(expr, ctx)
-            _set_or_replace_prop(target, SlintProperty("checked", val_s, "raw"))
+            if (
+                isinstance(expr, IRVarRefExpr)
+                and expr.scope == "state"
+                and not expr.field_path
+            ):
+                val_s, _ = lower_expr(expr, ctx)
+                _set_or_replace_prop(target, SlintProperty("checked", val_s, "two_way"))
+            else:
+                val_s, _ = lower_expr(expr, ctx)
+                _set_or_replace_prop(target, SlintProperty("checked", val_s, "raw"))
         elif low == "src" and el == "Image":
             val_s, _ = lower_expr(expr, ctx)
             _set_or_replace_prop(target, SlintProperty("source", val_s, "raw"))

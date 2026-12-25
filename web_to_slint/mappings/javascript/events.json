@@ -1,0 +1,104 @@
+{
+  "category": "events",
+  "entries": {
+    "EventTarget.prototype.addEventListener.click": {
+      "operation": "click",
+      "receiver_type": "element",
+      "args": [{"name": "listener", "type": "function"}],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "event_binding",
+      "handler": "event_click",
+      "status": "exact",
+      "limitations": "Binds to TouchArea.clicked, Button.clicked, or WebButton.clicked."
+    },
+    "EventTarget.prototype.addEventListener.input": {
+      "operation": "input",
+      "receiver_type": "element",
+      "args": [{"name": "listener", "type": "function"}],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "event_binding",
+      "handler": "event_input",
+      "status": "exact",
+      "limitations": "Binds to LineEdit/TextEdit edited(text) or WebTextInput changed text."
+    },
+    "EventTarget.prototype.addEventListener.change": {
+      "operation": "change",
+      "receiver_type": "element",
+      "args": [{"name": "listener", "type": "function"}],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "event_binding",
+      "handler": "event_change",
+      "status": "exact",
+      "limitations": "Binds to CheckBox.toggled, ComboBox/WebSelect.selected(val), or text input change handlers."
+    },
+    "document.addEventListener.DOMContentLoaded": {
+      "operation": "DOMContentLoaded",
+      "receiver_type": "document",
+      "args": [{"name": "listener", "type": "function"}],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "event_binding",
+      "handler": "event_dom_ready",
+      "status": "exact",
+      "limitations": "Unwrapped directly into top-level initialization actions."
+    },
+    "Event.prototype.preventDefault": {
+      "operation": "preventDefault",
+      "receiver_type": "event",
+      "args": [],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "noop",
+      "handler": "event_prevent_default",
+      "status": "exact",
+      "limitations": "Recognized no-op because native Slint callbacks have no browser default navigation/submission action."
+    },
+    "Event.prototype.target.value": {
+      "operation": "target.value",
+      "receiver_type": "event",
+      "args": [],
+      "return_type": "string",
+      "overloads": [],
+      "strategy": "event_binding",
+      "handler": "event_target_value",
+      "status": "exact",
+      "limitations": "Maps to callback text/val parameter for input/change events."
+    },
+    "Event.prototype.target.checked": {
+      "operation": "target.checked",
+      "receiver_type": "event",
+      "args": [],
+      "return_type": "bool",
+      "overloads": [],
+      "strategy": "event_binding",
+      "handler": "event_target_checked",
+      "status": "exact",
+      "limitations": "Maps to self.checked on CheckBox toggled events."
+    },
+    "EventTarget.prototype.addEventListener.keydown": {
+      "operation": "keydown",
+      "receiver_type": "element",
+      "args": [{"name": "listener", "type": "function"}],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Arbitrary keyboard event listeners are not yet lowered."
+    },
+    "EventTarget.prototype.addEventListener.submit": {
+      "operation": "submit",
+      "receiver_type": "element",
+      "args": [{"name": "listener", "type": "function"}],
+      "return_type": "void",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Form submit events are not yet lowered."
+    }
+  }
+}

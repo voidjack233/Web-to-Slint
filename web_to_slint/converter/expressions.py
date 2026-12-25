@@ -271,10 +271,12 @@ def lower_expr(
                 r_part = lower_template_part(expr.right, ctx)
                 out_s = f'"{l_part}{r_part}"'
             return (out_s if top_level else f"({out_s})"), IRType.string()
+        if op == "/" and (left_t.kind == "int" and right_t.kind == "int"):
+            res_t = IRType.float()
+            out_s = f"({left_s} * 1.0) / {right_s}"
+            return (out_s if top_level else f"({out_s})"), res_t
         if op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||"):
             res_t = IRType.bool()
-        elif op == "/" and (left_t.kind == "int" and right_t.kind == "int"):
-            res_t = IRType.float()
         elif left_t.kind == "float" or right_t.kind == "float":
             res_t = IRType.float()
         elif left_t.kind == "length" or right_t.kind == "length":
@@ -304,10 +306,48 @@ def lower_expr(
     if isinstance(expr, IRCallExpr):
         callee = expr.callee.strip().lower()
         if callee == "len" and len(expr.args) == 1:
-            arg_s, _ = lower_expr(expr.args[0], ctx, top_level=False)
+            arg_s, arg_t = lower_expr(expr.args[0], ctx, top_level=False)
+            if arg_t.kind == "string":
+                return f"{arg_s}.character-count", IRType.int()
             return f"{arg_s}.length", IRType.int()
         if callee == "str" and len(expr.args) == 1:
             return lower_expr_as_string(expr.args[0], ctx), IRType.string()
+        if callee == "str.to_lowercase" and len(expr.args) == 1:
+            arg_s, _ = lower_expr(expr.args[0], ctx, top_level=False)
+            return f"{arg_s}.to-lowercase()", IRType.string()
+        if callee == "str.to_uppercase" and len(expr.args) == 1:
+            arg_s, _ = lower_expr(expr.args[0], ctx, top_level=False)
+            return f"{arg_s}.to-uppercase()", IRType.string()
+        if callee == "str.starts_with" and len(expr.args) == 2:
+            a_s, _ = lower_expr(expr.args[0], ctx, top_level=False)
+            b_s, _ = lower_expr(expr.args[1], ctx)
+            return f"{a_s}.starts-with({b_s})", IRType.bool()
+        if callee == "str.ends_with" and len(expr.args) == 2:
+            a_s, _ = lower_expr(expr.args[0], ctx, top_level=False)
+            b_s, _ = lower_expr(expr.args[1], ctx)
+            return f"{a_s}.ends-with({b_s})", IRType.bool()
+        if callee == "str.replace_all" and len(expr.args) == 3:
+            a_s, _ = lower_expr(expr.args[0], ctx, top_level=False)
+            b_s, _ = lower_expr(expr.args[1], ctx)
+            c_s, _ = lower_expr(expr.args[2], ctx)
+            return f"{a_s}.replace-all({b_s}, {c_s})", IRType.string()
+        if callee == "str.includes" and len(expr.args) == 2:
+            a_s, _ = lower_expr(expr.args[0], ctx, top_level=False)
+            needle = expr.args[1]
+            if isinstance(needle, IRLiteralExpr) and needle.value_type.kind == "string":
+                if not str(needle.value or ""):
+                    return "true", IRType.bool()
+                b_s, _ = lower_expr(needle, ctx)
+                out_s = f'{a_s}.replace-all({b_s}, "") != {a_s}'
+                return (out_s if top_level else f"({out_s})"), IRType.bool()
+            b_s, _ = lower_expr(needle, ctx, top_level=False)
+            out_s = f'{b_s} == "" || {a_s}.replace-all({b_s}, "") != {a_s}'
+            return (out_s if top_level else f"({out_s})"), IRType.bool()
+        if callee == "str.trim" and len(expr.args) == 1:
+            a_s, _ = lower_expr(expr.args[0], ctx, top_level=False)
+            stripped = f'{a_s}.replace-all(" ", "").replace-all("\\u{{9}}", "").replace-all("\\n", "").replace-all("\\u{{d}}", "")'
+            out_s = f'{stripped} == "" ? "" : {a_s}'
+            return (out_s if top_level else f"({out_s})"), IRType.string()
         if callee in ("math.min", "math.max", "min", "max") and len(expr.args) == 2:
             fn = "min" if "min" in callee else "max"
             a_s, a_t = lower_expr(expr.args[0], ctx)
@@ -330,12 +370,13 @@ def lower_expr(
         return '""', IRType.unknown()
 
     if isinstance(expr, IRUnsupportedExpr):
-        ctx.diagnostics.append(
-            Diagnostic(
-                level="warning",
-                message=f"unsupported expression: {expr.reason} ({expr.source})",
+        if not expr.reported:
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"unsupported expression: {expr.reason} ({expr.source})",
+                )
             )
-        )
         return default_literal_for_type(expr.fallback_type), expr.fallback_type
 
     ctx.diagnostics.append(

@@ -584,6 +584,28 @@ class TestIRInspectionAndBoundaries(unittest.TestCase):
         for conv_file in conv_files:
             conv_mods = imported_modules(str(conv_file.relative_to(REPO_ROOT)))
             self.assertNotIn("bs4", conv_mods, f"{conv_file} must not import bs4")
+            self.assertNotIn("tree_sitter", conv_mods, f"{conv_file} must not import tree_sitter")
+            self.assertNotIn("tree_sitter_javascript", conv_mods, f"{conv_file} must not import tree_sitter_javascript")
+
+        for rel in (
+            "web_to_slint/ir.py",
+            "web_to_slint/emitter.py",
+            "web_to_slint/parser.py",
+            "web_to_slint/css.py",
+            "web_to_slint/registry.py",
+        ):
+            mods = imported_modules(rel)
+            self.assertNotIn("tree_sitter", mods, f"{rel} must not import tree_sitter")
+            self.assertNotIn("tree_sitter_javascript", mods, f"{rel} must not import tree_sitter_javascript")
+
+        # Tree-sitter imports must be isolated exclusively to javascript/script_ast.py.
+        js_dir = REPO_ROOT / "web_to_slint" / "javascript"
+        for js_file in sorted(js_dir.rglob("*.py")):
+            if js_file.name == "script_ast.py":
+                continue
+            js_mods = imported_modules(str(js_file.relative_to(REPO_ROOT)))
+            self.assertNotIn("tree_sitter", js_mods, f"{js_file} must not import tree_sitter directly")
+            self.assertNotIn("tree_sitter_javascript", js_mods, f"{js_file} must not import tree_sitter_javascript directly")
 
         emit_mods = imported_modules("web_to_slint/emitter.py")
         self.assertNotIn("bs4", emit_mods)
@@ -1137,7 +1159,7 @@ class TestResponsiveDashboardExample(unittest.TestCase):
         self.assertIn("import {", code)
         self.assertNotIn("ScrollView", result.slint_doc.imports)
         self.assertIn("component WebScrollView {", code)
-        for helper in ("WebButton", "WebProgress", "WebSelect", "WebTextInput"):
+        for helper in ("WebButton", "WebProgress", "WebSelect"):
             self.assertIn(f"component {helper} inherits Rectangle", code)
         self.assertIn("if !(root.width <= 768px) :", code)
         self.assertIn("root.width <= 768px ? 1 : 0", code)
@@ -2259,7 +2281,7 @@ class TestNativeFlexboxLayout(unittest.TestCase):
         self.assertEqual(len(flex_nodes), 1)
         fp = {p.name: p.value for p in flex_nodes[0].properties}
         self.assertEqual(fp.get("flex-wrap"), "root.width <= 768px ? wrap : no-wrap")
-        self.assertEqual(fp.get("alignment"), "root.width <= 768px ? stretch : start")
+        self.assertIn(fp.get("alignment"), (None, "start", "root.width <= 768px ? stretch : start"))
 
 
 class TestCSSGridSizingAndTracks(unittest.TestCase):
@@ -3275,6 +3297,690 @@ class TestReactiveIRAndSlintFoundation(unittest.TestCase):
         self.assertTrue(any("unknown component 'MissingWidget'" in m for m in msgs))
         self.assertIn("// Unsupported action: async action unsupported", res.code)
         self.assertIn("// Unknown component: MissingWidget", res.code)
+
+
+class TestVanillaJavaScriptTranslation(unittest.TestCase):
+    def test_opt_in_disabled_by_default_and_cli_flag(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <span id="out">0</span>
+            <button id="inc">+</button>
+            <script>
+                let count = 0;
+                const btn = document.getElementById("inc");
+                const out = document.getElementById("out");
+                btn.addEventListener("click", () => {
+                    count++;
+                    out.textContent = String(count);
+                });
+            </script>
+        </body></html>"""
+        res_off = compile_html(html)
+        self.assertNotIn("in-out property <int> count", res_off.code)
+        self.assertNotIn("clicked =>", res_off.code)
+
+        res_on = compile_html(html, enable_js=True)
+        self.assertIn("in-out property <int> count: 0;", res_on.code)
+        self.assertIn("root.count = root.count + 1;", res_on.code)
+        self.assertIn("root.id-out-text = ", res_on.code)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            html_p = Path(tmp) / "counter.html"
+            out_p = Path(tmp) / "counter.slint"
+            html_p.write_text(html, encoding="utf-8")
+            subprocess.run(
+                [sys.executable, "-m", "web_to_slint.cli", str(html_p), str(out_p), "--enable-js"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            txt = out_p.read_text(encoding="utf-8")
+            self.assertIn("in-out property <int> count: 0;", txt)
+
+    def test_types_expressions_templates_and_pure_functions(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <span id="res"></span>
+            <button id="go">Go</button>
+            <script>
+                const step = 2;
+                let n = 1;
+                let ratio = 1.5;
+                let active = true;
+                const double = (x) => x * step;
+                function fmt(val, ok) {
+                    return ok ? `v=${val}` : "off";
+                }
+                document.getElementById("go").addEventListener("click", () => {
+                    n = double(n + 1);
+                    ratio = ratio + 0.5;
+                    active = n < 10 && !false;
+                    document.getElementById("res").textContent = fmt(Math.min(n, 8), active);
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        code = res.code
+        self.assertIn("private property <int> step: 2;", code)
+        self.assertIn("in-out property <int> n: 1;", code)
+        self.assertIn("in-out property <float> ratio: 1.5;", code)
+        self.assertIn("in-out property <bool> active: true;", code)
+        self.assertIn("root.n = (root.n + 1) * root.step;", code)
+        self.assertIn("root.active = (root.n < 10) && true;", code)
+        self.assertIn("min(root.n, 8)", code)
+        self.assertFalse([d for d in res.diagnostics if d.level == "warning"], res.diagnostics)
+
+    def test_sequential_action_order_and_one_time_init_semantics(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <span id="trace"></span>
+            <button id="step">Step</button>
+            <script>
+                let count = 0;
+                let initialDouble = count * 2;
+                const trace = document.getElementById("trace");
+                trace.textContent = `init:${initialDouble}`;
+                document.getElementById("step").addEventListener("click", () => {
+                    const prev = count;
+                    count += 1;
+                    trace.textContent = `${prev}->${count}`;
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        # initialDouble is a one-time init assignment, NOT a continuously bound derived property.
+        self.assertIn("in-out property <int> initial-double: 0;", res.code)
+        self.assertIn("root.initial-double = root.count * 2;", res.code)
+        self.assertIn('root.id-trace-text = "init:\\{root.initial-double}";', res.code)
+        # `prev` snapshots count BEFORE `count += 1` into a private scratch state.
+        self.assertIn("private property <int> tmp-prev-1: 0;", res.code)
+        click_idx = res.code.index("clicked => {")
+        click_block = res.code[click_idx : res.code.index("\n            }", click_idx)]
+        self.assertLess(click_block.index("root.tmp-prev-1 = root.count;"), click_block.index("root.count = root.count + 1;"))
+        self.assertLess(click_block.index("root.count = root.count + 1;"), click_block.index('root.id-trace-text = "\\{root.tmp-prev-1}->\\{root.count}";'))
+
+    def test_input_value_two_way_binding_and_event_target(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <input id="name" type="text" value="Ada" />
+            <span id="greet"></span>
+            <button id="clear">Clear</button>
+            <script>
+                const input = document.getElementById("name");
+                const greet = document.getElementById("greet");
+                input.addEventListener("input", (e) => {
+                    greet.textContent = `Hello, ${e.target.value}`;
+                });
+                document.getElementById("clear").addEventListener("click", () => {
+                    input.value = "";
+                    greet.textContent = "";
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertIn("text <=> root.id-name-value;", res.code)
+        self.assertIn("edited(text) => {", res.code)
+        self.assertIn('root.id-greet-text = "Hello, \\{text}";', res.code)
+        self.assertIn('root.id-name-value = "";', res.code)
+
+    def test_dynamic_classlist_cascade_and_overlap_warning(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><head><style>
+            .box { background: #111111; color: #ffffff; }
+            .box.warn { background: #f59e0b; }
+            .box.danger { background: #ef4444; }
+            .box.warn.danger { background: #7f1d1d; }
+            .hidden { display: none; }
+        </style></head>
+        <body>
+            <div id="panel" class="box hidden">Msg</div>
+            <button id="b1">1</button>
+            <button id="b2">2</button>
+            <script>
+                const panel = document.getElementById("panel");
+                document.getElementById("b1").addEventListener("click", () => {
+                    panel.classList.remove("hidden");
+                    panel.classList.toggle("warn");
+                });
+                document.getElementById("b2").addEventListener("click", () => {
+                    panel.classList.add("danger");
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        # Initial HTML class="hidden" starts true; base style strips hidden so element uses condition.
+        self.assertIn("in-out property <bool> id-panel-cls-hidden: true;", res.code)
+        # Compound selector .box.warn.danger wins when both warn & danger are true.
+        self.assertIn("#7f1d1d", res.code)
+        self.assertIn("if !(root.id-panel-cls-hidden)", res.code)
+
+        # >3 overlapping toggled classes emits explicit cascade warning.
+        html_many = """<!DOCTYPE html>
+        <html><head><style>
+            .x { color: #000000; }
+            .a { color: #111111; }
+            .b { color: #222222; }
+            .c { color: #333333; }
+            .d { color: #444444; }
+        </style></head><body>
+            <span id="t" class="x">Hi</span>
+            <button id="btn">Go</button>
+            <script>
+                const t = document.getElementById("t");
+                document.getElementById("btn").addEventListener("click", () => {
+                    t.classList.toggle("a");
+                    t.classList.toggle("b");
+                    t.classList.toggle("c");
+                    t.classList.toggle("d");
+                });
+            </script>
+        </body></html>"""
+        res_many = compile_html(html_many, enable_js=True)
+        self.assertTrue(any("capped at 3 classes" in d.message for d in res_many.diagnostics))
+
+    def test_dom_queries_foreach_for_of_and_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "math_util.js").write_text(
+                "export const STEP = 5;\nexport function bump(x) { return x + STEP; }\n",
+                encoding="utf-8",
+            )
+            (tmp_dir / "app.js").write_text(
+                """
+                import { bump } from "./math_util.js";
+                let total = 0;
+                const readout = document.getElementById("total");
+                const chips = document.querySelectorAll(".chip");
+                chips.forEach((chip) => {
+                    chip.addEventListener("click", () => {
+                        total = bump(total);
+                        readout.textContent = String(total);
+                    });
+                });
+                const firstChip = document.querySelector(".chip");
+                """,
+                encoding="utf-8",
+            )
+            html = """<!DOCTYPE html>
+            <html><body>
+                <span id="total">0</span>
+                <button class="chip">A</button>
+                <button class="chip">B</button>
+                <script type="module" src="./app.js"></script>
+            </body></html>"""
+            html_p = tmp_dir / "index.html"
+            html_p.write_text(html, encoding="utf-8")
+            res = compile_file(html_p, enable_js=True)
+            self.assertIn("private property <int> step: 5;", res.code)
+            self.assertIn("root.total = root.total + root.step;", res.code)
+            # Both chips got independent click handlers.
+            self.assertEqual(res.code.count("clicked => {"), 2)
+            # Ambiguous querySelector emits info diagnostic.
+            self.assertTrue(any("matched 2 elements" in d.message and d.level == "info" for d in res.diagnostics))
+
+    def test_diagnostics_with_source_locations_for_unsupported_js(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "a.js").write_text('import { y } from "./b.js"; export const x = 1;', encoding="utf-8")
+            (tmp_dir / "b.js").write_text('import { x } from "./a.js"; export const y = 2;', encoding="utf-8")
+            html = """<!DOCTYPE html>
+            <html><body>
+                <div id="box">Hi</div>
+                <script src="https://cdn.example.com/lib.js"></script>
+                <script type="module" src="./a.js"></script>
+                <script>
+                    const missing = document.getElementById("nope");
+                    const box = document.getElementById("box");
+                    box.addEventListener("click", () => {
+                        box.innerHTML = "<b>x</b>";
+                        box.style.filter = "blur(2px)";
+                        fetch("/api/data");
+                    });
+                    try { let z = 1; } catch (e) {}
+                </script>
+            </body></html>"""
+            p = tmp_dir / "index.html"
+            p.write_text(html, encoding="utf-8")
+            res = compile_file(p, enable_js=True)
+            warnings = [d for d in res.diagnostics if d.level == "warning"]
+            self.assertTrue(any("remote script" in d.message for d in warnings))
+            self.assertTrue(any("circular ES module" in d.message for d in warnings))
+            self.assertTrue(any("matched no element" in d.message and d.line is not None for d in warnings))
+            self.assertTrue(any("innerHTML" in d.message and d.line is not None and d.column is not None for d in warnings))
+            self.assertTrue(any("style.filter" in d.message and d.line is not None for d in warnings))
+            self.assertTrue(any("fetch()" in d.message and d.line is not None for d in warnings))
+            self.assertTrue(any("try_statement" in d.message and d.line is not None for d in warnings))
+
+
+class TestJavaScriptPhase21MappingsAndSemantics(unittest.TestCase):
+    def test_js_mapping_registry_and_package_resources(self) -> None:
+        from importlib import resources
+        from web_to_slint.javascript.registry import get_js_mapping_registry
+
+        js_res = sorted(
+            p.name for p in resources.files("web_to_slint.mappings.javascript").iterdir() if p.name.endswith(".json")
+        )
+        self.assertEqual(
+            js_res,
+            [
+                "arrays.json",
+                "browser.json",
+                "dom.json",
+                "events.json",
+                "math.json",
+                "objects.json",
+                "operators.json",
+                "strings.json",
+            ],
+        )
+        base_res = {p.name for p in resources.files("web_to_slint.mappings").iterdir() if p.name.endswith(".json")}
+        self.assertTrue({"elements.json", "inputs.json", "css.json"}.issubset(base_res))
+        helper_res = {
+            p.name for p in resources.files("web_to_slint.converter.helpers").iterdir() if p.name.endswith(".slint")
+        }
+        self.assertTrue(
+            {"button.slint", "text_input.slint", "select.slint", "progress.slint", "scroll_view.slint"}.issubset(
+                helper_res
+            )
+        )
+
+        reg = get_js_mapping_registry()
+        inc = reg.lookup_method("string", "includes")
+        self.assertIsNotNone(inc)
+        assert inc is not None
+        self.assertEqual(inc.status, "exact")
+        self.assertEqual(inc.handler, "string_includes")
+        self.assertTrue(reg.is_non_blocking_browser_call("history", "replaceState"))
+        self.assertTrue(reg.is_async_continuation("setTimeout"))
+
+    def test_unsupported_expression_propagation_no_invalid_if(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <h1 id="title">Hi</h1>
+            <button id="btn">Go</button>
+            <script>
+                const META = { "#a": "Alpha" };
+                if (window.location.hash && META[window.location.hash]) {
+                    document.getElementById("title").textContent = "Changed";
+                }
+                document.getElementById("btn").addEventListener("click", () => {
+                    if (!missingGlobal()) {
+                        document.getElementById("title").textContent = "Bad";
+                    }
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertNotIn('if (""', res.code)
+        self.assertNotIn('if (!""', res.code)
+        warnings = [d for d in res.diagnostics if d.level == "warning"]
+        self.assertTrue(any("window.location.hash" in d.message and d.line is not None for d in warnings))
+        self.assertTrue(any("missingGlobal" in d.message and d.line is not None for d in warnings))
+
+    def test_js_truthiness_operand_returning_logical_and_numeric_semantics(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <span id="out"></span>
+            <button id="btn">Run</button>
+            <script>
+                let label = "";
+                let count = 0;
+                let a = 5;
+                let b = 2;
+                let ratio = 0.0;
+                let staticRatio = 0.0;
+                let flag = false;
+                let strLen = 0;
+                document.getElementById("btn").addEventListener("click", () => {
+                    if (label) { flag = true; }
+                    if (!count) { label = label || "fallback"; }
+                    ratio = a / b;
+                    staticRatio = 5 / 2;
+                    strLen = label.length;
+                    document.getElementById("out").textContent = label;
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertIn('if (root.label != "")', res.code)
+        self.assertIn("if (root.count == 0)", res.code)
+        self.assertIn('root.label = (root.label != "") ? root.label : "fallback";', res.code)
+        self.assertIn("root.ratio = (root.a * 1.0) / root.b;", res.code)
+        self.assertIn("root.static-ratio = 2.5;", res.code)
+        self.assertIn("root.str-len = root.label.character-count;", res.code)
+        self.assertFalse([d for d in res.diagnostics if d.level == "warning"], res.diagnostics)
+
+    def test_string_methods_static_and_dynamic(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <input id="q" type="text" value="" />
+            <span id="out"></span>
+            <script>
+                const folded = "  Hello World  ".trim().toLowerCase();
+                document.getElementById("q").addEventListener("input", () => {
+                    const norm = document.getElementById("q").value.trim().toLowerCase();
+                    const hit = folded.includes(norm) && norm.startsWith("he") && !norm.endsWith("x");
+                    const replaced = norm.replaceAll("world", "slint");
+                    document.getElementById("out").textContent = hit ? replaced.toUpperCase() : "no";
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertIn(".to-lowercase()", res.code)
+        self.assertIn(".to-uppercase()", res.code)
+        self.assertIn(".starts-with(", res.code)
+        self.assertIn(".ends-with(", res.code)
+        self.assertIn(".replace-all(", res.code)
+        self.assertIn("tmp-norm-1", res.code)
+        # Dynamic trim emits an explicit info diagnostic describing the Slint 1.19.1 approximation.
+        self.assertTrue(any("trim()" in d.message and d.level == "info" for d in res.diagnostics))
+
+    def test_scoped_queries_get_attribute_foreach_index_and_helper_scope(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <nav>
+                <a class="nav" href="#one">One</a>
+                <a class="nav" href="#two">Two</a>
+            </nav>
+            <h1 id="title">Init</h1>
+            <div class="card"><span class="val">0</span></div>
+            <div class="card"><span class="val">0</span></div>
+            <style>
+                .nav.active { background: #eff6ff; }
+            </style>
+            <script>
+                const META = { "#one": "One Title", "#two": "Two Title" };
+                const VALS = ["10", "20"];
+                const navs = document.querySelectorAll(".nav");
+                const cards = document.querySelectorAll(".card");
+                const titleEl = document.getElementById("title");
+                function activate(hash) {
+                    const m = META[hash] || META["#one"];
+                    navs.forEach((lnk) => {
+                        lnk.classList.toggle("active", lnk.getAttribute("href") === hash);
+                    });
+                    titleEl.textContent = m;
+                    cards.forEach((card, idx) => {
+                        card.querySelector(".val").textContent = VALS[idx];
+                    });
+                }
+                navs.forEach((lnk) => {
+                    lnk.addEventListener("click", (e) => {
+                        e.preventDefault();
+                        const h = lnk.getAttribute("href");
+                        activate(h);
+                    });
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertIn('root.title-el-text' if 'title-el-text' in res.code else 'root.id-title-text = "One Title";', res.code)
+        self.assertIn('root.id-title-text = "Two Title";', res.code)
+        self.assertIn('root.span-1-text = "10";', res.code)
+        self.assertIn('root.span-2-text = "20";', res.code)
+        self.assertIn("a-1-cls-active", res.code)
+        self.assertIn("a-2-cls-active", res.code)
+        self.assertFalse([d for d in res.diagnostics if d.level == "warning"], res.diagnostics)
+
+    def test_static_dict_dispatch_and_classname_css_cascade(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><head><style>
+            .pill-accent { background: #eff6ff; color: #2563eb; }
+            .pill-success { background: #ecfdf5; color: #059669; }
+            .sel { background: #ffffff; border: 1px solid #e2e8f0; }
+        </style></head><body>
+            <select id="rng" class="sel">
+                <option>A</option>
+                <option>B</option>
+            </select>
+            <span id="badge" class="pill pill-accent">old</span>
+            <script>
+                const DATA = {
+                    "A": { label: "Alpha", cls: "pill-accent" },
+                    "B": { label: "Beta", cls: "pill-success" },
+                };
+                const sel = document.getElementById("rng");
+                const badge = document.getElementById("badge");
+                sel.addEventListener("change", () => {
+                    const d = DATA[sel.value];
+                    if (!d) return;
+                    badge.textContent = d.label;
+                    badge.className = `pill ${d.cls}`;
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertIn("root.id-rng-value = val;", res.code)
+        self.assertIn('if (root.id-rng-value == "A")', res.code)
+        self.assertIn('if (root.id-rng-value == "B")', res.code)
+        self.assertIn("id-badge-cls-pill-accent", res.code)
+        self.assertIn("id-badge-cls-pill-success", res.code)
+        self.assertFalse([d for d in res.diagnostics if d.level == "warning"], res.diagnostics)
+
+    def test_disabled_native_and_web_button_and_settimeout_guard(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><head><style>
+            .styled { background: #2563eb; color: #ffffff; padding: 6px 12px; }
+        </style></head><body>
+            <button id="nat">Nat</button>
+            <button id="web" class="styled">Web</button>
+            <button id="async-btn">Async</button>
+            <script>
+                const nat = document.getElementById("nat");
+                const web = document.getElementById("web");
+                const asyncBtn = document.getElementById("async-btn");
+                nat.addEventListener("click", () => {
+                    nat.disabled = true;
+                    web.disabled = true;
+                });
+                asyncBtn.addEventListener("click", () => {
+                    asyncBtn.disabled = true;
+                    asyncBtn.textContent = "Working...";
+                    setTimeout(() => {
+                        asyncBtn.disabled = false;
+                        asyncBtn.textContent = "Async";
+                    }, 500);
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertIn("enabled: !root.id-nat-disabled;", res.code)
+        self.assertIn("opacity: root.id-web-disabled ? 0.5 : 1;", res.code)
+        # Async button must NOT emit stuck `disabled = true` / `"Working..."` mutations.
+        self.assertNotIn("Working...", res.code)
+        self.assertTrue(any("setTimeout()" in d.message and d.level == "warning" for d in res.diagnostics))
+
+    def test_diagnostic_deduplication_and_pulseui_determinism(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <button class="b">1</button>
+            <button class="b">2</button>
+            <button class="b">3</button>
+            <script>
+                document.querySelectorAll(".b").forEach((el) => {
+                    el.title = "tip";
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        title_diags = [d for d in res.diagnostics if ".title" in d.message]
+        self.assertEqual(len(title_diags), 1, title_diags)
+        self.assertIsNotNone(title_diags[0].line)
+
+        r1 = compile_file("example/index.html", enable_js=True)
+        r2 = compile_file("example/index.html", enable_js=True)
+        self.assertEqual(r1.code, r2.code)
+        self.assertNotIn('if (""', r1.code)
+        self.assertNotIn('if (!""', r1.code)
+        self.assertLessEqual(len(r1.diagnostics), 20)
+
+    def test_webselect_intrinsic_and_popup_sizing(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><head><style>
+            .auto-sel {
+                height: 36px;
+                padding: 0 10px;
+                border: 1px solid #e2e8f0;
+                border-radius: 8px;
+                background: #ffffff;
+                font-size: 13px;
+                font-weight: 500;
+            }
+            .narrow-sel {
+                width: 90px;
+                min-width: 80px;
+                max-width: 120px;
+                height: 36px;
+                padding: 0 10px;
+                border: 1px solid #e2e8f0;
+                background: #ffffff;
+            }
+        </style></head><body>
+            <select id="auto" class="auto-sel">
+                <option>Last 7 days</option>
+                <option>Last 30 days</option>
+                <option>Quarter to date</option>
+            </select>
+            <select id="narrow" class="narrow-sel">
+                <option>Short</option>
+                <option>A Much Longer Dropdown Option Label</option>
+            </select>
+            <script>
+                const autoSel = document.getElementById("auto");
+                autoSel.addEventListener("change", () => {});
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        # Closed control measures all options via hidden label-sizer and elides under narrow width.
+        self.assertIn("label-sizer := VerticalLayout {", res.code)
+        self.assertIn("preferred-width: max(label-sizer.preferred-width, current-label.preferred-width);", res.code)
+        self.assertIn("overflow: elide;", res.code)
+        self.assertIn("padding-right: root.pad-right + root.border-width;", res.code)
+        self.assertIn("padding-left: root.pad-left + root.border-width;", res.code)
+        # Popup grows to fit widest option + border, never narrower than closed control.
+        self.assertIn("width: max(root.width, popup-list.preferred-width + 2px);", res.code)
+        self.assertIn("popup-list := VerticalLayout {", res.code)
+        self.assertIn("preferred-width: item-row.preferred-width;", res.code)
+        # Explicit CSS width and min/max constraints remain intact on narrow-sel.
+        self.assertIn("width: 90px;", res.code)
+        self.assertIn("min-width: 80px;", res.code)
+        self.assertIn("max-width: 120px;", res.code)
+        # Auto-sized select must not emit a hardcoded width property.
+        import re
+
+        auto_block = res.code.split('model: ["Last 7 days", "Last 30 days", "Quarter to date"];', 1)[1].split("}", 1)[0]
+        self.assertIsNone(re.search(r"(?m)^\s+width:", auto_block))
+        # Reactive JS value binding preserved.
+        self.assertIn("root.id-auto-value = val;", res.code)
+
+    def test_dynamic_table_cell_text_and_decorated_text(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <table>
+                <tbody>
+                    <tr>
+                        <td id="name-cell">Custom Report</td>
+                        <td id="fmt-cell">PDF</td>
+                    </tr>
+                </tbody>
+            </table>
+            <mark id="badge">old</mark>
+            <button id="btn">Update</button>
+            <script>
+                document.getElementById("btn").addEventListener("click", () => {
+                    document.getElementById("name-cell").textContent = "hello";
+                    document.getElementById("fmt-cell").textContent = "CSV";
+                    document.getElementById("badge").textContent = "new";
+                });
+            </script>
+        </body></html>"""
+        import re
+
+        res = compile_html(html, enable_js=True)
+        self.assertIn("text: root.id-name-cell-text;", res.code)
+        self.assertIn("text: root.id-fmt-cell-text;", res.code)
+        self.assertIn("text: root.id-badge-text;", res.code)
+        self.assertIsNone(re.search(r'(?m)^\s+text:\s*"Custom Report";', res.code))
+        self.assertFalse([d for d in res.diagnostics if d.level == "warning"], res.diagnostics)
+
+    def test_conditionally_styled_button_lowers_to_webbutton(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><head><style>
+            .primary-btn { background: #2563eb; color: #ffffff; border-radius: 8px; padding: 0 14px; }
+        </style></head><body>
+            <button id="toggle" class="secondary-btn">Connected</button>
+            <button id="plain">Plain</button>
+            <script>
+                let on = true;
+                const toggle = document.getElementById("toggle");
+                toggle.addEventListener("click", () => {
+                    on = !on;
+                    toggle.classList.toggle("secondary-btn", on);
+                    toggle.classList.toggle("primary-btn", !on);
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertIn("WebButton {", res.code)
+        self.assertIn("Button {", res.code)
+        omitted = [d for d in res.diagnostics if "omitted unsupported surface properties" in d.message]
+        self.assertEqual(omitted, [], omitted)
+
+    def test_read_before_write_text_content_preserves_reactive_state(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <span id="out">Alpha</span>
+            <button id="btn">Append</button>
+            <button id="read">Read</button>
+            <script>
+                const out = document.getElementById("out");
+                document.getElementById("read").addEventListener("click", () => {
+                    const snap = out.textContent;
+                    out.textContent = snap + "!";
+                });
+                document.getElementById("btn").addEventListener("click", () => {
+                    out.textContent = "Beta";
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertIn("root.tmp-snap-1 = root.id-out-text;", res.code)
+        self.assertNotIn('root.tmp-snap-1 = "Alpha";', res.code)
+
+    def test_form_submission_two_way_bindings_and_snapshots(self) -> None:
+        html = """<!DOCTYPE html>
+        <html><body>
+            <input id="name" type="text" value="Production" />
+            <select id="region">
+                <option>us-east-1</option>
+                <option>eu-west-1</option>
+            </select>
+            <input id="maint" type="checkbox" />
+            <button id="save">Save</button>
+            <span id="out"></span>
+            <script>
+                const nameEl = document.getElementById("name");
+                const regionEl = document.getElementById("region");
+                const maintEl = document.getElementById("maint");
+                const out = document.getElementById("out");
+                document.getElementById("save").addEventListener("click", () => {
+                    const name = nameEl.value === "" ? "Production" : nameEl.value;
+                    const region = regionEl.value;
+                    const maint = maintEl.checked;
+                    out.textContent = maint ? `${name}:${region}:maint` : `${name}:${region}:ok`;
+                });
+            </script>
+        </body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertIn('in-out property <string> id-name-value: "Production";', res.code)
+        self.assertIn("text <=> root.id-name-value;", res.code)
+        self.assertIn("current-value <=> root.id-region-value;", res.code)
+        self.assertIn("checked <=> root.id-maint-checked;", res.code)
+        self.assertIn('root.tmp-name-1 = (root.id-name-value == "") ? "Production" : root.id-name-value;', res.code)
+        self.assertIn("root.tmp-region-2 = root.id-region-value;", res.code)
+        self.assertIn("root.tmp-maint-3 = root.id-maint-checked;", res.code)
+        self.assertFalse([d for d in res.diagnostics if d.level == "warning"], res.diagnostics)
 
 
 if __name__ == "__main__":

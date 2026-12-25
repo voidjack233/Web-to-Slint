@@ -12,6 +12,7 @@ from ..ir import (
     IRRepeatNode,
     IRSlotNode,
     IRType,
+    IRVarRefExpr,
 )
 from ..registry import Registry
 from .actions import format_action_body, lower_actions
@@ -148,6 +149,7 @@ class SlintConverter:
         ctx: _ConvertContext,
         skip_paint: bool = False,
         responsive: list[tuple[str, dict[str, str]]] | None = None,
+        attach_events: bool = True,
     ) -> list[SlintNode | SlintComment]:
         styles = node.styles
         resp = responsive if responsive is not None else translate_responsive(node, ctx)
@@ -469,11 +471,16 @@ class SlintConverter:
                 ctx,
             )
 
-        if only_stretch_paint and not side_dividers and not overlay_nodes:
+        needs_dyn_surface = any(
+            k.strip().lower()
+            in ("background", "background-color", "border-color", "border-width", "border-radius")
+            for k in node.dynamic_styles
+        )
+        if only_stretch_paint and not side_dividers and not overlay_nodes and not needs_dyn_surface:
             for p in paint_props:
                 _set_or_replace_prop(layout_node, p)
             result_container: list[SlintNode | SlintComment] = [layout_node]
-        elif paint_props or side_dividers or overlay_nodes:
+        elif paint_props or side_dividers or overlay_nodes or needs_dyn_surface:
             result_container = [
                 SlintNode(
                     element="Rectangle",
@@ -486,7 +493,7 @@ class SlintConverter:
 
         if node.dynamic_styles and isinstance(result_container[0], SlintNode):
             apply_dynamic_styles(node, result_container[0], ctx)
-        if node.events and isinstance(result_container[0], SlintNode):
+        if node.events and attach_events and isinstance(result_container[0], SlintNode):
             result_container = attach_generic_events(node, result_container, ctx)
         return result_container
 
@@ -555,7 +562,7 @@ class SlintConverter:
                 responsive=resp,
             )
         elif role == "decorated":
-            out = convert_decorated(self, node, spec, responsive=resp)
+            out = convert_decorated(self, node, spec, responsive=resp, ctx=ctx)
         elif role == "link":
             out = convert_link(self, node, ctx, responsive=resp)
         elif role == "list":
@@ -603,6 +610,27 @@ class SlintConverter:
             # If wrapped in Rectangle for surface/rich button, prefer inner widget only if no direct attrs.
             if node.dynamic_attributes:
                 apply_dynamic_attributes(node, target_for_attrs, ctx)
+            if (
+                target_for_attrs.element == "WebSelect"
+                and "value" in node.dynamic_attributes
+                and not any(ev.strip().lower() == "change" for ev in node.events)
+            ):
+                val_attr = node.dynamic_attributes["value"]
+                if (
+                    isinstance(val_attr, IRVarRefExpr)
+                    and val_attr.scope == "state"
+                    and not val_attr.field_path
+                    and ctx.scope is not None
+                ):
+                    resolved_val = ctx.scope.resolve_member("state", val_attr.name)
+                    if resolved_val is not None:
+                        target_for_attrs.handlers.append(
+                            SlintHandler(
+                                name="selected(val)",
+                                body=f"root.{resolved_val[0]} = val;",
+                            )
+                        )
+                        ctx.mutated_properties.add(resolved_val[0])
             if node.dynamic_styles:
                 apply_dynamic_styles(node, target_for_attrs, ctx)
             if node.events and not (

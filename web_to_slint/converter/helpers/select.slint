@@ -14,17 +14,36 @@ component WebSelect inherits Rectangle {
     HorizontalLayout {
         spacing: 8px;
         padding-top: root.pad-top;
-        padding-right: root.pad-right;
+        padding-right: root.pad-right + root.border-width;
         padding-bottom: root.pad-bottom;
-        padding-left: root.pad-left;
-        Text {
+        padding-left: root.pad-left + root.border-width;
+        Rectangle {
             horizontal-stretch: 1;
-            text: root.model[root.current-index];
-            color: root.text-color;
-            font-size: root.font-size;
-            font-weight: root.font-weight;
-            font-family: root.font-family;
-            vertical-alignment: center;
+            min-width: 0px;
+            clip: true;
+            preferred-width: max(label-sizer.preferred-width, current-label.preferred-width);
+            preferred-height: current-label.preferred-height;
+            label-sizer := VerticalLayout {
+                visible: false;
+                height: 0px;
+                for item in root.model : Text {
+                    text: item;
+                    font-size: root.font-size;
+                    font-weight: root.font-weight;
+                    font-family: root.font-family;
+                }
+            }
+            current-label := Text {
+                width: 100%;
+                height: 100%;
+                text: root.model[root.current-index];
+                color: root.text-color;
+                font-size: root.font-size;
+                font-weight: root.font-weight;
+                font-family: root.font-family;
+                vertical-alignment: center;
+                overflow: elide;
+            }
         }
         Text {
             horizontal-stretch: 0;
@@ -43,7 +62,7 @@ component WebSelect inherits Rectangle {
     popup := PopupWindow {
         x: 0px;
         y: root.height + 4px;
-        width: root.width;
+        width: max(root.width, popup-list.preferred-width + 2px);
         Rectangle {
             background: #ffffff;
             border-width: 1px;
@@ -52,14 +71,15 @@ component WebSelect inherits Rectangle {
             drop-shadow-offset-y: 4px;
             drop-shadow-blur: 12px;
             drop-shadow-color: #0f172a1a;
-            VerticalLayout {
+            popup-list := VerticalLayout {
                 padding: 4px;
                 spacing: 2px;
                 for item[idx] in root.model : Rectangle {
                     height: 30px;
+                    preferred-width: item-row.preferred-width;
                     border-radius: 6px;
                     background: item-ta.has-hover ? #f1f5f9 : (idx == root.current-index ? #eff6ff : transparent);
-                    HorizontalLayout {
+                    item-row := HorizontalLayout {
                         padding-left: 8px;
                         padding-right: 8px;
                         Text {

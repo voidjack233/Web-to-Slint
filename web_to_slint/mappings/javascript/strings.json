@@ -1,0 +1,154 @@
+{
+  "category": "strings",
+  "entries": {
+    "String.prototype.length": {
+      "operation": "length",
+      "receiver_type": "string",
+      "args": [],
+      "return_type": "int",
+      "overloads": [],
+      "strategy": "native_expression",
+      "handler": "string_length",
+      "status": "exact",
+      "limitations": "Lowers to Slint .character-count (Unicode scalar count, not UTF-16 code units)."
+    },
+    "String.prototype.trim": {
+      "operation": "trim",
+      "receiver_type": "string",
+      "args": [],
+      "return_type": "string",
+      "overloads": [{"args": [], "return_type": "string"}],
+      "strategy": "native_expression",
+      "handler": "string_trim",
+      "status": "approximate",
+      "limitations": "Static strings trim exactly at compile time. Slint 1.19.1 has no native leading/trailing trim builtin; dynamic strings collapse whitespace-only input to \"\" while preserving surrounding whitespace on non-empty text."
+    },
+    "String.prototype.toLowerCase": {
+      "operation": "toLowerCase",
+      "receiver_type": "string",
+      "args": [],
+      "return_type": "string",
+      "overloads": [{"args": [], "return_type": "string"}],
+      "strategy": "native_expression",
+      "handler": "string_to_lower",
+      "status": "exact",
+      "limitations": "Lowers to native Slint 1.19.1 .to-lowercase()."
+    },
+    "String.prototype.toUpperCase": {
+      "operation": "toUpperCase",
+      "receiver_type": "string",
+      "args": [],
+      "return_type": "string",
+      "overloads": [{"args": [], "return_type": "string"}],
+      "strategy": "native_expression",
+      "handler": "string_to_upper",
+      "status": "exact",
+      "limitations": "Lowers to native Slint 1.19.1 .to-uppercase()."
+    },
+    "String.prototype.includes": {
+      "operation": "includes",
+      "receiver_type": "string",
+      "args": [{"name": "searchString", "type": "string"}],
+      "return_type": "bool",
+      "overloads": [{"args": ["string"], "return_type": "bool"}],
+      "strategy": "native_expression",
+      "handler": "string_includes",
+      "status": "exact",
+      "limitations": "Static strings fold at compile time; dynamic strings lower to (q == \"\" || s.replace-all(q, \"\") != s). Optional position argument is unsupported."
+    },
+    "String.prototype.startsWith": {
+      "operation": "startsWith",
+      "receiver_type": "string",
+      "args": [{"name": "searchString", "type": "string"}],
+      "return_type": "bool",
+      "overloads": [{"args": ["string"], "return_type": "bool"}],
+      "strategy": "native_expression",
+      "handler": "string_starts_with",
+      "status": "exact",
+      "limitations": "Lowers to native Slint 1.19.1 .starts-with(). Optional position argument is unsupported."
+    },
+    "String.prototype.endsWith": {
+      "operation": "endsWith",
+      "receiver_type": "string",
+      "args": [{"name": "searchString", "type": "string"}],
+      "return_type": "bool",
+      "overloads": [{"args": ["string"], "return_type": "bool"}],
+      "strategy": "native_expression",
+      "handler": "string_ends_with",
+      "status": "exact",
+      "limitations": "Lowers to native Slint 1.19.1 .ends-with(). Optional endPosition argument is unsupported."
+    },
+    "String.prototype.replaceAll": {
+      "operation": "replaceAll",
+      "receiver_type": "string",
+      "args": [
+        {"name": "pattern", "type": "string"},
+        {"name": "replacement", "type": "string"}
+      ],
+      "return_type": "string",
+      "overloads": [{"args": ["string", "string"], "return_type": "string"}],
+      "strategy": "native_expression",
+      "handler": "string_replace_all",
+      "status": "exact",
+      "limitations": "Lowers to native Slint 1.19.1 .replace-all() for string search patterns; regex patterns are unsupported."
+    },
+    "String": {
+      "operation": "String",
+      "receiver_type": "global",
+      "args": [{"name": "value", "type": "any"}],
+      "return_type": "string",
+      "overloads": [{"args": ["any"], "return_type": "string"}],
+      "strategy": "native_expression",
+      "handler": "string_ctor",
+      "status": "exact",
+      "limitations": "Formats primitive values using Slint string interpolation."
+    },
+    "String.prototype.replace": {
+      "operation": "replace",
+      "receiver_type": "string",
+      "args": [
+        {"name": "pattern", "type": "any"},
+        {"name": "replacement", "type": "string"}
+      ],
+      "return_type": "string",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Slint 1.19.1 lacks regex and single-occurrence replace builtins."
+    },
+    "String.prototype.split": {
+      "operation": "split",
+      "receiver_type": "string",
+      "args": [{"name": "separator", "type": "string"}],
+      "return_type": "list",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Slint 1.19.1 has no native string split builtin."
+    },
+    "String.prototype.slice": {
+      "operation": "slice",
+      "receiver_type": "string",
+      "args": [{"name": "start", "type": "int"}],
+      "return_type": "string",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Slint 1.19.1 has no native substring/slice builtin."
+    },
+    "String.prototype.match": {
+      "operation": "match",
+      "receiver_type": "string",
+      "args": [{"name": "regexp", "type": "regex"}],
+      "return_type": "any",
+      "overloads": [],
+      "strategy": "unsupported",
+      "handler": "unsupported",
+      "status": "unsupported",
+      "limitations": "Regular expressions are not supported in native Slint."
+    }
+  }
+}

@@ -126,4 +126,5 @@ class ConverterProtocol(Protocol):
         ctx: _ConvertContext,
         skip_paint: bool = False,
         responsive: list[tuple[str, dict[str, str]]] | None = None,
+        attach_events: bool = True,
     ) -> list[SlintNode | SlintComment]: ...

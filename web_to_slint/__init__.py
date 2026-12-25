@@ -60,9 +60,15 @@ def compile_html(
     base_dir: Path | None = None,
     registry: Registry | None = None,
     window_constraints: WindowConstraints | None = None,
+    *,
+    enable_js: bool = False,
 ) -> CompileResult:
     reg = registry or Registry()
     ir_doc = parse_html(html, base_dir=base_dir, registry=reg)
+    if enable_js:
+        from .javascript import lower_javascript_into_ir
+
+        lower_javascript_into_ir(ir_doc, html, base_dir=base_dir, registry=reg)
     slint_doc = SlintConverter(
         registry=reg, window_constraints=window_constraints
     ).convert(ir_doc)
@@ -79,9 +85,21 @@ def compile_file(
     html_path: str | Path,
     registry: Registry | None = None,
     window_constraints: WindowConstraints | None = None,
+    *,
+    enable_js: bool = False,
 ) -> CompileResult:
     reg = registry or Registry()
-    ir_doc = parse_file(html_path, registry=reg)
+    path = Path(html_path).resolve()
+    if enable_js:
+        html = path.read_text(encoding="utf-8")
+        return compile_html(
+            html,
+            base_dir=path.parent,
+            registry=reg,
+            window_constraints=window_constraints,
+            enable_js=True,
+        )
+    ir_doc = parse_file(path, registry=reg)
     slint_doc = SlintConverter(
         registry=reg, window_constraints=window_constraints
     ).convert(ir_doc)
@@ -98,8 +116,12 @@ def translate(
     html_path: str | Path,
     output_path: str | Path | None = None,
     window_constraints: WindowConstraints | None = None,
+    *,
+    enable_js: bool = False,
 ) -> str:
-    result = compile_file(html_path, window_constraints=window_constraints)
+    result = compile_file(
+        html_path, window_constraints=window_constraints, enable_js=enable_js
+    )
     for diag in result.diagnostics:
         print(f"{diag.level.capitalize()}: {diag.message}")
 

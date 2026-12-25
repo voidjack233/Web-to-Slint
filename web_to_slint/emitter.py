@@ -20,6 +20,8 @@ def _escape_string(text: str) -> str:
 
 
 def _format_property(prop: SlintProperty) -> str:
+    if prop.kind == "two_way":
+        return f"{prop.name} <=> {prop.value};"
     if prop.kind == "string":
         return f'{prop.name}: "{_escape_string(str(prop.value))}";'
     if prop.kind == "image":
@@ -39,7 +41,7 @@ def _format_property_decl(decl: SlintPropertyDecl) -> str:
 
 def _format_handler(handler: SlintHandler, level: int = 1) -> list[str]:
     pad = INDENT * level
-    if "\n" not in handler.body:
+    if "\n" not in handler.body and not handler.body.lstrip().startswith("//"):
         return [f"{pad}{handler.name} => {{ {handler.body} }}"]
     inner_pad = INDENT * (level + 1)
     lines = [f"{pad}{handler.name} => {{"]
