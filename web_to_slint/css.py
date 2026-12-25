@@ -610,6 +610,15 @@ def expand_shorthands(styles: dict[str, str]) -> dict[str, str]:
                 expanded.setdefault("border-bottom-right-radius", br)
                 expanded.setdefault("border-bottom-left-radius", bl)
 
+    if "flex-flow" in expanded:
+        flow_val = expanded.pop("flex-flow").strip()
+        for tok in _split_spaces_respecting_parens(flow_val):
+            low_tok = tok.lower()
+            if low_tok in ("row", "row-reverse", "column", "column-reverse"):
+                expanded.setdefault("flex-direction", low_tok)
+            elif low_tok in ("nowrap", "wrap", "wrap-reverse"):
+                expanded.setdefault("flex-wrap", low_tok)
+
     if "flex" in expanded:
         val = expanded.pop("flex").strip()
         low = val.lower()
@@ -619,6 +628,10 @@ def expand_shorthands(styles: dict[str, str]) -> dict[str, str]:
             expanded.setdefault("flex-basis", "auto")
         elif low == "auto":
             expanded.setdefault("flex-grow", "1")
+            expanded.setdefault("flex-shrink", "1")
+            expanded.setdefault("flex-basis", "auto")
+        elif low == "initial":
+            expanded.setdefault("flex-grow", "0")
             expanded.setdefault("flex-shrink", "1")
             expanded.setdefault("flex-basis", "auto")
         else:

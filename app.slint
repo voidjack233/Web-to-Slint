@@ -440,6 +440,7 @@ export component App inherits Window {
                 padding-left: 16px;
                 padding-right: 16px;
                 HorizontalLayout {
+                    cross-axis-alignment: center;
                     spacing: 10px;
                     padding-top: 2px;
                     padding-bottom: 2px;
@@ -447,45 +448,38 @@ export component App inherits Window {
                     padding-right: 8px;
                     alignment: start;
                     vertical-stretch: 0;
-                    VerticalLayout {
-                        alignment: center;
-                        horizontal-stretch: 0;
-                        Rectangle {
-                            width: 34px;
-                            height: 34px;
-                            border-radius: 9px;
-                            background: @linear-gradient(135deg, #2563eb 0%, #4338ca 100%);
-                            HorizontalLayout {
-                                alignment: center;
-                                Text {
-                                    text: "P";
-                                    font-family: "Inter";
-                                    color: #ffffff;
-                                    font-size: 16px;
-                                    font-weight: 700;
-                                    vertical-alignment: center;
-                                }
+                    Rectangle {
+                        width: 34px;
+                        height: 34px;
+                        border-radius: 9px;
+                        background: @linear-gradient(135deg, #2563eb 0%, #4338ca 100%);
+                        HorizontalLayout {
+                            cross-axis-alignment: center;
+                            alignment: center;
+                            Text {
+                                text: "P";
+                                font-family: "Inter";
+                                color: #ffffff;
+                                font-size: 16px;
+                                font-weight: 700;
                             }
                         }
                     }
                     VerticalLayout {
-                        alignment: center;
-                        VerticalLayout {
-                            spacing: 1px;
-                            Text {
-                                text: "PulseUI";
-                                font-family: "Inter";
-                                font-size: 16px;
-                                font-weight: 700;
-                                letter-spacing: -0.32px;
-                                color: #0f172a;
-                            }
-                            Text {
-                                text: "Analytics Suite";
-                                font-family: "Inter";
-                                font-size: 11.2px;
-                                color: #64748b;
-                            }
+                        spacing: 1px;
+                        Text {
+                            text: "PulseUI";
+                            font-family: "Inter";
+                            font-size: 16px;
+                            font-weight: 700;
+                            letter-spacing: -0.32px;
+                            color: #0f172a;
+                        }
+                        Text {
+                            text: "Analytics Suite";
+                            font-family: "Inter";
+                            font-size: 11.2px;
+                            color: #64748b;
                         }
                     }
                 }
@@ -514,21 +508,18 @@ export component App inherits Window {
                             border-radius: 8px;
                             background: #eff6ff;
                             HorizontalLayout {
+                                cross-axis-alignment: center;
                                 spacing: 10px;
                                 padding-top: 9px;
                                 padding-bottom: 9px;
                                 padding-left: 10px;
                                 padding-right: 10px;
                                 alignment: start;
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    Rectangle {
-                                        width: 6px;
-                                        height: 6px;
-                                        border-radius: 999px;
-                                        background: #2563eb;
-                                    }
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 999px;
+                                    background: #2563eb;
                                 }
                                 Text {
                                     text: "Dashboard";
@@ -536,7 +527,6 @@ export component App inherits Window {
                                     color: #2563eb;
                                     font-size: 14px;
                                     font-weight: 600;
-                                    vertical-alignment: center;
                                 }
                             }
                             TouchArea {
@@ -548,21 +538,18 @@ export component App inherits Window {
                             background: link-ta-1.has-hover ? #f8fafc : transparent;
                             border-radius: 8px;
                             HorizontalLayout {
+                                cross-axis-alignment: center;
                                 spacing: 10px;
                                 padding-top: 9px;
                                 padding-bottom: 9px;
                                 padding-left: 10px;
                                 padding-right: 10px;
                                 alignment: start;
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    Rectangle {
-                                        width: 6px;
-                                        height: 6px;
-                                        border-radius: 999px;
-                                        background: #cbd5e1;
-                                    }
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 999px;
+                                    background: #cbd5e1;
                                 }
                                 Text {
                                     text: "Revenue";
@@ -570,7 +557,6 @@ export component App inherits Window {
                                     color: link-ta-1.has-hover ? #0f172a : #475569;
                                     font-size: 14px;
                                     font-weight: 500;
-                                    vertical-alignment: center;
                                 }
                             }
                             link-ta-1 := TouchArea {
@@ -582,21 +568,18 @@ export component App inherits Window {
                             background: link-ta-2.has-hover ? #f8fafc : transparent;
                             border-radius: 8px;
                             HorizontalLayout {
+                                cross-axis-alignment: center;
                                 spacing: 10px;
                                 padding-top: 9px;
                                 padding-bottom: 9px;
                                 padding-left: 10px;
                                 padding-right: 10px;
                                 alignment: start;
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    Rectangle {
-                                        width: 6px;
-                                        height: 6px;
-                                        border-radius: 999px;
-                                        background: #cbd5e1;
-                                    }
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 999px;
+                                    background: #cbd5e1;
                                 }
                                 Text {
                                     text: "Customers";
@@ -604,7 +587,6 @@ export component App inherits Window {
                                     color: link-ta-2.has-hover ? #0f172a : #475569;
                                     font-size: 14px;
                                     font-weight: 500;
-                                    vertical-alignment: center;
                                 }
                             }
                             link-ta-2 := TouchArea {
@@ -616,21 +598,18 @@ export component App inherits Window {
                             background: link-ta-3.has-hover ? #f8fafc : transparent;
                             border-radius: 8px;
                             HorizontalLayout {
+                                cross-axis-alignment: center;
                                 spacing: 10px;
                                 padding-top: 9px;
                                 padding-bottom: 9px;
                                 padding-left: 10px;
                                 padding-right: 10px;
                                 alignment: start;
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    Rectangle {
-                                        width: 6px;
-                                        height: 6px;
-                                        border-radius: 999px;
-                                        background: #cbd5e1;
-                                    }
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 999px;
+                                    background: #cbd5e1;
                                 }
                                 Text {
                                     text: "Activity";
@@ -638,7 +617,6 @@ export component App inherits Window {
                                     color: link-ta-3.has-hover ? #0f172a : #475569;
                                     font-size: 14px;
                                     font-weight: 500;
-                                    vertical-alignment: center;
                                 }
                             }
                             link-ta-3 := TouchArea {
@@ -673,21 +651,18 @@ export component App inherits Window {
                             background: link-ta-4.has-hover ? #f8fafc : transparent;
                             border-radius: 8px;
                             HorizontalLayout {
+                                cross-axis-alignment: center;
                                 spacing: 10px;
                                 padding-top: 9px;
                                 padding-bottom: 9px;
                                 padding-left: 10px;
                                 padding-right: 10px;
                                 alignment: start;
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    Rectangle {
-                                        width: 6px;
-                                        height: 6px;
-                                        border-radius: 999px;
-                                        background: #cbd5e1;
-                                    }
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 999px;
+                                    background: #cbd5e1;
                                 }
                                 Text {
                                     text: "Reports";
@@ -695,7 +670,6 @@ export component App inherits Window {
                                     color: link-ta-4.has-hover ? #0f172a : #475569;
                                     font-size: 14px;
                                     font-weight: 500;
-                                    vertical-alignment: center;
                                 }
                             }
                             link-ta-4 := TouchArea {
@@ -707,21 +681,18 @@ export component App inherits Window {
                             background: link-ta-5.has-hover ? #f8fafc : transparent;
                             border-radius: 8px;
                             HorizontalLayout {
+                                cross-axis-alignment: center;
                                 spacing: 10px;
                                 padding-top: 9px;
                                 padding-bottom: 9px;
                                 padding-left: 10px;
                                 padding-right: 10px;
                                 alignment: start;
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    Rectangle {
-                                        width: 6px;
-                                        height: 6px;
-                                        border-radius: 999px;
-                                        background: #cbd5e1;
-                                    }
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 999px;
+                                    background: #cbd5e1;
                                 }
                                 Text {
                                     text: "Integrations";
@@ -729,7 +700,6 @@ export component App inherits Window {
                                     color: link-ta-5.has-hover ? #0f172a : #475569;
                                     font-size: 14px;
                                     font-weight: 500;
-                                    vertical-alignment: center;
                                 }
                             }
                             link-ta-5 := TouchArea {
@@ -741,21 +711,18 @@ export component App inherits Window {
                             background: link-ta-6.has-hover ? #f8fafc : transparent;
                             border-radius: 8px;
                             HorizontalLayout {
+                                cross-axis-alignment: center;
                                 spacing: 10px;
                                 padding-top: 9px;
                                 padding-bottom: 9px;
                                 padding-left: 10px;
                                 padding-right: 10px;
                                 alignment: start;
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    Rectangle {
-                                        width: 6px;
-                                        height: 6px;
-                                        border-radius: 999px;
-                                        background: #cbd5e1;
-                                    }
+                                Rectangle {
+                                    width: 6px;
+                                    height: 6px;
+                                    border-radius: 999px;
+                                    background: #cbd5e1;
                                 }
                                 Text {
                                     text: "Settings";
@@ -763,7 +730,6 @@ export component App inherits Window {
                                     color: link-ta-6.has-hover ? #0f172a : #475569;
                                     font-size: 14px;
                                     font-weight: 500;
-                                    vertical-alignment: center;
                                 }
                             }
                             link-ta-6 := TouchArea {
@@ -785,39 +751,33 @@ export component App inherits Window {
                             border-width: 1px;
                             border-color: #e2e8f0;
                             HorizontalLayout {
+                                cross-axis-alignment: center;
                                 spacing: 10px;
                                 padding-top: 10px;
                                 padding-bottom: 10px;
                                 padding-left: 12px;
                                 padding-right: 12px;
                                 alignment: start;
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 0;
-                                    Rectangle {
-                                        width: 8px;
-                                        height: 8px;
-                                        border-radius: 999px;
-                                        background: #059669;
-                                    }
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    border-radius: 999px;
+                                    background: #059669;
                                 }
                                 VerticalLayout {
-                                    alignment: center;
-                                    VerticalLayout {
-                                        spacing: 1px;
-                                        Text {
-                                            text: "Production";
-                                            font-family: "Inter";
-                                            font-size: 13px;
-                                            font-weight: 600;
-                                            color: #0f172a;
-                                        }
-                                        Text {
-                                            text: "us-east-1 • Healthy";
-                                            font-family: "Inter";
-                                            font-size: 11.52px;
-                                            color: #64748b;
-                                        }
+                                    spacing: 1px;
+                                    Text {
+                                        text: "Production";
+                                        font-family: "Inter";
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        color: #0f172a;
+                                    }
+                                    Text {
+                                        text: "us-east-1 • Healthy";
+                                        font-family: "Inter";
+                                        font-size: 11.52px;
+                                        color: #64748b;
                                     }
                                 }
                             }
@@ -871,65 +831,59 @@ export component App inherits Window {
                             horizontal-stretch: root.width <= 768px ? 1 : 0;
                             row: root.width <= 768px ? 1 : 0;
                             col: root.width <= 768px ? 0 : 1;
-                            HorizontalLayout {
+                            FlexboxLayout {
+                                cross-axis-alignment: center;
                                 spacing: 10px;
-                                VerticalLayout {
-                                    alignment: center;
+                                flex-wrap: root.width <= 768px ? wrap : no-wrap;
+                                alignment: root.width <= 768px ? stretch : start;
+                                WebTextInput {
+                                    placeholder-text: "Search metrics...";
+                                    preferred-width: 240px;
+                                    height: 36px;
+                                    border-radius: 8px;
+                                    normal-background: #f8fafc;
+                                    border-width: 1px;
+                                    normal-border-color: #e2e8f0;
+                                    min-width: root.width <= 768px ? 180px : 0px;
+                                    focus-background: #ffffff;
+                                    focus-border-color: #2563eb;
+                                    pad-right: 12px;
+                                    pad-left: 12px;
+                                    font-family: "Inter";
+                                    font-size: 13px;
                                     horizontal-stretch: root.width <= 768px ? 1 : 0;
-                                    WebTextInput {
-                                        placeholder-text: "Search metrics...";
-                                        preferred-width: 240px;
-                                        height: 36px;
-                                        border-radius: 8px;
-                                        normal-background: #f8fafc;
-                                        border-width: 1px;
-                                        normal-border-color: #e2e8f0;
-                                        min-width: root.width <= 768px ? 180px : 0px;
-                                        focus-background: #ffffff;
-                                        focus-border-color: #2563eb;
-                                        pad-right: 12px;
-                                        pad-left: 12px;
-                                        font-family: "Inter";
-                                        font-size: 13px;
-                                    }
                                 }
-                                VerticalLayout {
-                                    alignment: center;
+                                WebSelect {
+                                    model: ["Last 30 days", "Last 7 days", "Quarter to date"];
+                                    height: 36px;
+                                    border-radius: 8px;
+                                    background: #ffffff;
+                                    border-width: 1px;
+                                    border-color: #e2e8f0;
+                                    font-family: "Inter";
+                                    font-size: 13px;
+                                    font-weight: 500;
+                                    text-color: #475569;
                                     horizontal-stretch: 0;
-                                    WebSelect {
-                                        model: ["Last 30 days", "Last 7 days", "Quarter to date"];
-                                        height: 36px;
-                                        border-radius: 8px;
-                                        background: #ffffff;
-                                        border-width: 1px;
-                                        border-color: #e2e8f0;
-                                        font-family: "Inter";
-                                        font-size: 13px;
-                                        font-weight: 500;
-                                        text-color: #475569;
-                                    }
                                 }
-                                VerticalLayout {
-                                    alignment: center;
+                                WebButton {
+                                    text: "+ New Report";
+                                    height: 36px;
+                                    border-radius: 8px;
+                                    normal-background: #2563eb;
+                                    border-width: 0px;
+                                    drop-shadow-offset-x: 0px;
+                                    drop-shadow-offset-y: 1px;
+                                    drop-shadow-blur: 2px;
+                                    drop-shadow-color: #2563eb33;
+                                    hover-background: #1d4ed8;
+                                    pad-right: 14px;
+                                    pad-left: 14px;
+                                    font-family: "Inter";
+                                    text-color: #ffffff;
+                                    font-size: 13px;
+                                    font-weight: 600;
                                     horizontal-stretch: 0;
-                                    WebButton {
-                                        text: "+ New Report";
-                                        height: 36px;
-                                        border-radius: 8px;
-                                        normal-background: #2563eb;
-                                        border-width: 0px;
-                                        drop-shadow-offset-x: 0px;
-                                        drop-shadow-offset-y: 1px;
-                                        drop-shadow-blur: 2px;
-                                        drop-shadow-color: #2563eb33;
-                                        hover-background: #1d4ed8;
-                                        pad-right: 14px;
-                                        pad-left: 14px;
-                                        font-family: "Inter";
-                                        text-color: #ffffff;
-                                        font-size: 13px;
-                                        font-weight: 600;
-                                    }
                                 }
                             }
                         }
@@ -987,25 +941,24 @@ export component App inherits Window {
                                     VerticalLayout {
                                         padding-top: 2px;
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             spacing: 6px;
                                             alignment: start;
-                                            VerticalLayout {
-                                                alignment: center;
-                                                Rectangle {
-                                                    border-radius: 999px;
-                                                    background: #ffffff29;
-                                                    HorizontalLayout {
-                                                        padding-top: 2px;
-                                                        padding-bottom: 2px;
-                                                        padding-left: 8px;
-                                                        padding-right: 8px;
-                                                        Text {
-                                                            text: "+12.4%";
-                                                            font-family: "Inter";
-                                                            font-size: 11.52px;
-                                                            font-weight: 600;
-                                                            color: #bbf7d0;
-                                                        }
+                                            Rectangle {
+                                                border-radius: 999px;
+                                                background: #ffffff29;
+                                                horizontal-stretch: 0;
+                                                HorizontalLayout {
+                                                    padding-top: 2px;
+                                                    padding-bottom: 2px;
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    Text {
+                                                        text: "+12.4%";
+                                                        font-family: "Inter";
+                                                        font-size: 11.52px;
+                                                        font-weight: 600;
+                                                        color: #bbf7d0;
                                                     }
                                                 }
                                             }
@@ -1014,7 +967,6 @@ export component App inherits Window {
                                                 font-family: "Inter";
                                                 font-size: 12px;
                                                 color: #dbeafe;
-                                                vertical-alignment: center;
                                             }
                                         }
                                     }
@@ -1081,25 +1033,24 @@ export component App inherits Window {
                                     VerticalLayout {
                                         padding-top: 2px;
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             spacing: 6px;
                                             alignment: start;
-                                            VerticalLayout {
-                                                alignment: center;
-                                                Rectangle {
-                                                    border-radius: 999px;
-                                                    background: #ecfdf5;
-                                                    HorizontalLayout {
-                                                        padding-top: 2px;
-                                                        padding-bottom: 2px;
-                                                        padding-left: 8px;
-                                                        padding-right: 8px;
-                                                        Text {
-                                                            text: "+8.1%";
-                                                            font-family: "Inter";
-                                                            font-size: 11.52px;
-                                                            font-weight: 600;
-                                                            color: #059669;
-                                                        }
+                                            Rectangle {
+                                                border-radius: 999px;
+                                                background: #ecfdf5;
+                                                horizontal-stretch: 0;
+                                                HorizontalLayout {
+                                                    padding-top: 2px;
+                                                    padding-bottom: 2px;
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    Text {
+                                                        text: "+8.1%";
+                                                        font-family: "Inter";
+                                                        font-size: 11.52px;
+                                                        font-weight: 600;
+                                                        color: #059669;
                                                     }
                                                 }
                                             }
@@ -1108,7 +1059,6 @@ export component App inherits Window {
                                                 font-family: "Inter";
                                                 font-size: 12px;
                                                 color: #64748b;
-                                                vertical-alignment: center;
                                             }
                                         }
                                     }
@@ -1153,25 +1103,24 @@ export component App inherits Window {
                                     VerticalLayout {
                                         padding-top: 2px;
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             spacing: 6px;
                                             alignment: start;
-                                            VerticalLayout {
-                                                alignment: center;
-                                                Rectangle {
-                                                    border-radius: 999px;
-                                                    background: #ecfdf5;
-                                                    HorizontalLayout {
-                                                        padding-top: 2px;
-                                                        padding-bottom: 2px;
-                                                        padding-left: 8px;
-                                                        padding-right: 8px;
-                                                        Text {
-                                                            text: "+0.6pp";
-                                                            font-family: "Inter";
-                                                            font-size: 11.52px;
-                                                            font-weight: 600;
-                                                            color: #059669;
-                                                        }
+                                            Rectangle {
+                                                border-radius: 999px;
+                                                background: #ecfdf5;
+                                                horizontal-stretch: 0;
+                                                HorizontalLayout {
+                                                    padding-top: 2px;
+                                                    padding-bottom: 2px;
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    Text {
+                                                        text: "+0.6pp";
+                                                        font-family: "Inter";
+                                                        font-size: 11.52px;
+                                                        font-weight: 600;
+                                                        color: #059669;
                                                     }
                                                 }
                                             }
@@ -1180,7 +1129,6 @@ export component App inherits Window {
                                                 font-family: "Inter";
                                                 font-size: 12px;
                                                 color: #64748b;
-                                                vertical-alignment: center;
                                             }
                                         }
                                     }
@@ -1225,25 +1173,24 @@ export component App inherits Window {
                                     VerticalLayout {
                                         padding-top: 2px;
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             spacing: 6px;
                                             alignment: start;
-                                            VerticalLayout {
-                                                alignment: center;
-                                                Rectangle {
-                                                    border-radius: 999px;
-                                                    background: #ecfdf5;
-                                                    HorizontalLayout {
-                                                        padding-top: 2px;
-                                                        padding-bottom: 2px;
-                                                        padding-left: 8px;
-                                                        padding-right: 8px;
-                                                        Text {
-                                                            text: "Healthy";
-                                                            font-family: "Inter";
-                                                            font-size: 11.52px;
-                                                            font-weight: 600;
-                                                            color: #059669;
-                                                        }
+                                            Rectangle {
+                                                border-radius: 999px;
+                                                background: #ecfdf5;
+                                                horizontal-stretch: 0;
+                                                HorizontalLayout {
+                                                    padding-top: 2px;
+                                                    padding-bottom: 2px;
+                                                    padding-left: 8px;
+                                                    padding-right: 8px;
+                                                    Text {
+                                                        text: "Healthy";
+                                                        font-family: "Inter";
+                                                        font-size: 11.52px;
+                                                        font-weight: 600;
+                                                        color: #059669;
                                                     }
                                                 }
                                             }
@@ -1252,7 +1199,6 @@ export component App inherits Window {
                                                 font-family: "Inter";
                                                 font-size: 12px;
                                                 color: #64748b;
-                                                vertical-alignment: center;
                                             }
                                         }
                                     }
@@ -1278,42 +1224,37 @@ export component App inherits Window {
                                     spacing: 14px;
                                     alignment: start;
                                     HorizontalLayout {
+                                        cross-axis-alignment: center;
                                         alignment: space-between;
                                         spacing: 12px;
                                         VerticalLayout {
-                                            alignment: center;
-                                            VerticalLayout {
-                                                spacing: 2px;
-                                                Text {
-                                                    text: "Recent Activity";
-                                                    font-family: "Inter";
-                                                    font-size: 15.2px;
-                                                    font-weight: 700;
-                                                    color: #0f172a;
-                                                }
-                                                Text {
-                                                    text: "Latest workspace and platform events";
-                                                    wrap: word-wrap;
-                                                    font-family: "Inter";
-                                                    font-size: 12px;
-                                                    color: #64748b;
-                                                }
+                                            spacing: 2px;
+                                            Text {
+                                                text: "Recent Activity";
+                                                font-family: "Inter";
+                                                font-size: 15.2px;
+                                                font-weight: 700;
+                                                color: #0f172a;
+                                            }
+                                            Text {
+                                                text: "Latest workspace and platform events";
+                                                wrap: word-wrap;
+                                                font-family: "Inter";
+                                                font-size: 12px;
+                                                color: #64748b;
                                             }
                                         }
-                                        VerticalLayout {
-                                            alignment: center;
-                                            link-ta-7 := TouchArea {
-                                                mouse-cursor: pointer;
-                                                clicked => { root.open-link("#activity"); }
-                                                HorizontalLayout {
-                                                    alignment: start;
-                                                    Text {
-                                                        text: "View all";
-                                                        font-family: "Inter";
-                                                        color: link-ta-7.has-hover ? #1d4ed8 : #2563eb;
-                                                        font-size: 12.48px;
-                                                        font-weight: 600;
-                                                    }
+                                        link-ta-7 := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.open-link("#activity"); }
+                                            HorizontalLayout {
+                                                alignment: start;
+                                                Text {
+                                                    text: "View all";
+                                                    font-family: "Inter";
+                                                    color: link-ta-7.has-hover ? #1d4ed8 : #2563eb;
+                                                    font-size: 12.48px;
+                                                    font-weight: 600;
                                                 }
                                             }
                                         }
@@ -1323,43 +1264,41 @@ export component App inherits Window {
                                         alignment: start;
                                         Rectangle {
                                             HorizontalLayout {
+                                                cross-axis-alignment: start;
                                                 spacing: 12px;
                                                 padding-top: 2px;
                                                 padding-bottom: 11px;
                                                 padding-left: 0px;
                                                 padding-right: 0px;
                                                 VerticalLayout {
-                                                    alignment: start;
+                                                    padding-top: 6px;
                                                     horizontal-stretch: 0;
                                                     vertical-stretch: 0;
-                                                    VerticalLayout {
-                                                        padding-top: 6px;
-                                                        Rectangle {
-                                                            width: 8px;
-                                                            height: 8px;
-                                                            border-radius: 999px;
-                                                            background: #3b82f6;
-                                                        }
+                                                    Rectangle {
+                                                        width: 8px;
+                                                        height: 8px;
+                                                        border-radius: 999px;
+                                                        background: #3b82f6;
                                                     }
                                                 }
                                                 VerticalLayout {
-                                                    alignment: start;
+                                                    spacing: 2px;
                                                     horizontal-stretch: 1;
-                                                    VerticalLayout {
-                                                        spacing: 2px;
-                                                        Text {
-                                                            text: "Enterprise plan upgraded by Northwind Labs";
-                                                            font-family: "Inter";
-                                                            font-size: 13.44px;
-                                                            font-weight: 500;
-                                                            color: #0f172a;
-                                                        }
-                                                        Text {
-                                                            text: "Billing • +$1,400/mo recurring";
-                                                            font-family: "Inter";
-                                                            font-size: 11.84px;
-                                                            color: #64748b;
-                                                        }
+                                                    min-width: 0px;
+                                                    Text {
+                                                        text: "Enterprise plan upgraded by Northwind Labs";
+                                                        font-family: "Inter";
+                                                        font-size: 13.44px;
+                                                        font-weight: 500;
+                                                        color: #0f172a;
+                                                        wrap: word-wrap;
+                                                    }
+                                                    Text {
+                                                        text: "Billing • +$1,400/mo recurring";
+                                                        font-family: "Inter";
+                                                        font-size: 11.84px;
+                                                        color: #64748b;
+                                                        wrap: word-wrap;
                                                     }
                                                 }
                                                 Text {
@@ -1373,43 +1312,41 @@ export component App inherits Window {
                                         }
                                         Rectangle {
                                             HorizontalLayout {
+                                                cross-axis-alignment: start;
                                                 spacing: 12px;
                                                 padding-top: 11px;
                                                 padding-bottom: 11px;
                                                 padding-left: 0px;
                                                 padding-right: 0px;
                                                 VerticalLayout {
-                                                    alignment: start;
+                                                    padding-top: 6px;
                                                     horizontal-stretch: 0;
                                                     vertical-stretch: 0;
-                                                    VerticalLayout {
-                                                        padding-top: 6px;
-                                                        Rectangle {
-                                                            width: 8px;
-                                                            height: 8px;
-                                                            border-radius: 999px;
-                                                            background: #059669;
-                                                        }
+                                                    Rectangle {
+                                                        width: 8px;
+                                                        height: 8px;
+                                                        border-radius: 999px;
+                                                        background: #059669;
                                                     }
                                                 }
                                                 VerticalLayout {
-                                                    alignment: start;
+                                                    spacing: 2px;
                                                     horizontal-stretch: 1;
-                                                    VerticalLayout {
-                                                        spacing: 2px;
-                                                        Text {
-                                                            text: "Weekly digest dispatched to 3,420 subscribers";
-                                                            font-family: "Inter";
-                                                            font-size: 13.44px;
-                                                            font-weight: 500;
-                                                            color: #0f172a;
-                                                        }
-                                                        Text {
-                                                            text: "Notifications • 99.2% delivered";
-                                                            font-family: "Inter";
-                                                            font-size: 11.84px;
-                                                            color: #64748b;
-                                                        }
+                                                    min-width: 0px;
+                                                    Text {
+                                                        text: "Weekly digest dispatched to 3,420 subscribers";
+                                                        font-family: "Inter";
+                                                        font-size: 13.44px;
+                                                        font-weight: 500;
+                                                        color: #0f172a;
+                                                        wrap: word-wrap;
+                                                    }
+                                                    Text {
+                                                        text: "Notifications • 99.2% delivered";
+                                                        font-family: "Inter";
+                                                        font-size: 11.84px;
+                                                        color: #64748b;
+                                                        wrap: word-wrap;
                                                     }
                                                 }
                                                 Text {
@@ -1423,43 +1360,41 @@ export component App inherits Window {
                                         }
                                         Rectangle {
                                             HorizontalLayout {
+                                                cross-axis-alignment: start;
                                                 spacing: 12px;
                                                 padding-top: 11px;
                                                 padding-bottom: 11px;
                                                 padding-left: 0px;
                                                 padding-right: 0px;
                                                 VerticalLayout {
-                                                    alignment: start;
+                                                    padding-top: 6px;
                                                     horizontal-stretch: 0;
                                                     vertical-stretch: 0;
-                                                    VerticalLayout {
-                                                        padding-top: 6px;
-                                                        Rectangle {
-                                                            width: 8px;
-                                                            height: 8px;
-                                                            border-radius: 999px;
-                                                            background: #059669;
-                                                        }
+                                                    Rectangle {
+                                                        width: 8px;
+                                                        height: 8px;
+                                                        border-radius: 999px;
+                                                        background: #059669;
                                                     }
                                                 }
                                                 VerticalLayout {
-                                                    alignment: start;
+                                                    spacing: 2px;
                                                     horizontal-stretch: 1;
-                                                    VerticalLayout {
-                                                        spacing: 2px;
-                                                        Text {
-                                                            text: "API gateway latency dropped to 42ms p95";
-                                                            font-family: "Inter";
-                                                            font-size: 13.44px;
-                                                            font-weight: 500;
-                                                            color: #0f172a;
-                                                        }
-                                                        Text {
-                                                            text: "Infrastructure • Down from 58ms";
-                                                            font-family: "Inter";
-                                                            font-size: 11.84px;
-                                                            color: #64748b;
-                                                        }
+                                                    min-width: 0px;
+                                                    Text {
+                                                        text: "API gateway latency dropped to 42ms p95";
+                                                        font-family: "Inter";
+                                                        font-size: 13.44px;
+                                                        font-weight: 500;
+                                                        color: #0f172a;
+                                                        wrap: word-wrap;
+                                                    }
+                                                    Text {
+                                                        text: "Infrastructure • Down from 58ms";
+                                                        font-family: "Inter";
+                                                        font-size: 11.84px;
+                                                        color: #64748b;
+                                                        wrap: word-wrap;
                                                     }
                                                 }
                                                 Text {
@@ -1472,43 +1407,41 @@ export component App inherits Window {
                                             Rectangle { y: parent.height - 1px; width: 100%; height: 1px; background: #f1f5f9; }
                                         }
                                         HorizontalLayout {
+                                            cross-axis-alignment: start;
                                             spacing: 12px;
                                             padding-bottom: 0px;
                                             padding-top: 11px;
                                             padding-left: 0px;
                                             padding-right: 0px;
                                             VerticalLayout {
-                                                alignment: start;
+                                                padding-top: 6px;
                                                 horizontal-stretch: 0;
                                                 vertical-stretch: 0;
-                                                VerticalLayout {
-                                                    padding-top: 6px;
-                                                    Rectangle {
-                                                        width: 8px;
-                                                        height: 8px;
-                                                        border-radius: 999px;
-                                                        background: #d97706;
-                                                    }
+                                                Rectangle {
+                                                    width: 8px;
+                                                    height: 8px;
+                                                    border-radius: 999px;
+                                                    background: #d97706;
                                                 }
                                             }
                                             VerticalLayout {
-                                                alignment: start;
+                                                spacing: 2px;
                                                 horizontal-stretch: 1;
-                                                VerticalLayout {
-                                                    spacing: 2px;
-                                                    Text {
-                                                        text: "New webhook endpoint registered for billing";
-                                                        font-family: "Inter";
-                                                        font-size: 13.44px;
-                                                        font-weight: 500;
-                                                        color: #0f172a;
-                                                    }
-                                                    Text {
-                                                        text: "Webhooks • Awaiting first retry check";
-                                                        font-family: "Inter";
-                                                        font-size: 11.84px;
-                                                        color: #64748b;
-                                                    }
+                                                min-width: 0px;
+                                                Text {
+                                                    text: "New webhook endpoint registered for billing";
+                                                    font-family: "Inter";
+                                                    font-size: 13.44px;
+                                                    font-weight: 500;
+                                                    color: #0f172a;
+                                                    wrap: word-wrap;
+                                                }
+                                                Text {
+                                                    text: "Webhooks • Awaiting first retry check";
+                                                    font-family: "Inter";
+                                                    font-size: 11.84px;
+                                                    color: #64748b;
+                                                    wrap: word-wrap;
                                                 }
                                             }
                                             Text {
@@ -1538,45 +1471,41 @@ export component App inherits Window {
                                     spacing: 14px;
                                     alignment: start;
                                     HorizontalLayout {
+                                        cross-axis-alignment: center;
                                         alignment: space-between;
                                         spacing: 12px;
                                         VerticalLayout {
-                                            alignment: center;
-                                            VerticalLayout {
-                                                spacing: 2px;
-                                                Text {
-                                                    text: "Service Health";
-                                                    font-family: "Inter";
-                                                    font-size: 15.2px;
-                                                    font-weight: 700;
-                                                    color: #0f172a;
-                                                }
-                                                Text {
-                                                    text: "Rolling 24-hour uptime";
-                                                    wrap: word-wrap;
-                                                    font-family: "Inter";
-                                                    font-size: 12px;
-                                                    color: #64748b;
-                                                }
+                                            spacing: 2px;
+                                            Text {
+                                                text: "Service Health";
+                                                font-family: "Inter";
+                                                font-size: 15.2px;
+                                                font-weight: 700;
+                                                color: #0f172a;
+                                            }
+                                            Text {
+                                                text: "Rolling 24-hour uptime";
+                                                wrap: word-wrap;
+                                                font-family: "Inter";
+                                                font-size: 12px;
+                                                color: #64748b;
                                             }
                                         }
-                                        VerticalLayout {
-                                            alignment: center;
-                                            Rectangle {
-                                                border-radius: 999px;
-                                                background: #ecfdf5;
-                                                HorizontalLayout {
-                                                    padding-top: 2px;
-                                                    padding-bottom: 2px;
-                                                    padding-left: 8px;
-                                                    padding-right: 8px;
-                                                    Text {
-                                                        text: "Operational";
-                                                        font-family: "Inter";
-                                                        font-size: 11.52px;
-                                                        font-weight: 600;
-                                                        color: #059669;
-                                                    }
+                                        Rectangle {
+                                            border-radius: 999px;
+                                            background: #ecfdf5;
+                                            horizontal-stretch: 0;
+                                            HorizontalLayout {
+                                                padding-top: 2px;
+                                                padding-bottom: 2px;
+                                                padding-left: 8px;
+                                                padding-right: 8px;
+                                                Text {
+                                                    text: "Operational";
+                                                    font-family: "Inter";
+                                                    font-size: 11.52px;
+                                                    font-weight: 600;
+                                                    color: #059669;
                                                 }
                                             }
                                         }
@@ -1596,6 +1525,7 @@ export component App inherits Window {
                                                 spacing: 6px;
                                                 alignment: start;
                                                 HorizontalLayout {
+                                                    cross-axis-alignment: center;
                                                     alignment: space-between;
                                                     Text {
                                                         text: "API Gateway";
@@ -1603,7 +1533,6 @@ export component App inherits Window {
                                                         font-size: 13.12px;
                                                         font-weight: 500;
                                                         color: #0f172a;
-                                                        vertical-alignment: center;
                                                     }
                                                     Text {
                                                         text: "98%";
@@ -1611,7 +1540,6 @@ export component App inherits Window {
                                                         font-size: 12.48px;
                                                         font-weight: 600;
                                                         color: #475569;
-                                                        vertical-alignment: center;
                                                     }
                                                 }
                                                 WebProgress {
@@ -1625,6 +1553,7 @@ export component App inherits Window {
                                                 spacing: 6px;
                                                 alignment: start;
                                                 HorizontalLayout {
+                                                    cross-axis-alignment: center;
                                                     alignment: space-between;
                                                     Text {
                                                         text: "Auth Service";
@@ -1632,7 +1561,6 @@ export component App inherits Window {
                                                         font-size: 13.12px;
                                                         font-weight: 500;
                                                         color: #0f172a;
-                                                        vertical-alignment: center;
                                                     }
                                                     Text {
                                                         text: "95%";
@@ -1640,7 +1568,6 @@ export component App inherits Window {
                                                         font-size: 12.48px;
                                                         font-weight: 600;
                                                         color: #475569;
-                                                        vertical-alignment: center;
                                                     }
                                                 }
                                                 WebProgress {
@@ -1654,6 +1581,7 @@ export component App inherits Window {
                                                 spacing: 6px;
                                                 alignment: start;
                                                 HorizontalLayout {
+                                                    cross-axis-alignment: center;
                                                     alignment: space-between;
                                                     Text {
                                                         text: "Search Index";
@@ -1661,7 +1589,6 @@ export component App inherits Window {
                                                         font-size: 13.12px;
                                                         font-weight: 500;
                                                         color: #0f172a;
-                                                        vertical-alignment: center;
                                                     }
                                                     Text {
                                                         text: "87%";
@@ -1669,7 +1596,6 @@ export component App inherits Window {
                                                         font-size: 12.48px;
                                                         font-weight: 600;
                                                         color: #d97706;
-                                                        vertical-alignment: center;
                                                     }
                                                 }
                                                 WebProgress {
@@ -1684,6 +1610,7 @@ export component App inherits Window {
                                                 spacing: 6px;
                                                 alignment: start;
                                                 HorizontalLayout {
+                                                    cross-axis-alignment: center;
                                                     alignment: space-between;
                                                     Text {
                                                         text: "Background Jobs";
@@ -1691,7 +1618,6 @@ export component App inherits Window {
                                                         font-size: 13.12px;
                                                         font-weight: 500;
                                                         color: #0f172a;
-                                                        vertical-alignment: center;
                                                     }
                                                     Text {
                                                         text: "92%";
@@ -1699,7 +1625,6 @@ export component App inherits Window {
                                                         font-size: 12.48px;
                                                         font-weight: 600;
                                                         color: #475569;
-                                                        vertical-alignment: center;
                                                     }
                                                 }
                                                 WebProgress {
@@ -1713,6 +1638,7 @@ export component App inherits Window {
                                                 spacing: 6px;
                                                 alignment: start;
                                                 HorizontalLayout {
+                                                    cross-axis-alignment: center;
                                                     alignment: space-between;
                                                     Text {
                                                         text: "Webhook Dispatcher";
@@ -1720,7 +1646,6 @@ export component App inherits Window {
                                                         font-size: 13.12px;
                                                         font-weight: 500;
                                                         color: #0f172a;
-                                                        vertical-alignment: center;
                                                     }
                                                     Text {
                                                         text: "99%";
@@ -1728,7 +1653,6 @@ export component App inherits Window {
                                                         font-size: 12.48px;
                                                         font-weight: 600;
                                                         color: #475569;
-                                                        vertical-alignment: center;
                                                     }
                                                 }
                                                 WebProgress {
@@ -1757,26 +1681,24 @@ export component App inherits Window {
                                 spacing: 14px;
                                 alignment: start;
                                 HorizontalLayout {
+                                    cross-axis-alignment: center;
                                     alignment: space-between;
                                     spacing: 12px;
                                     VerticalLayout {
-                                        alignment: center;
-                                        VerticalLayout {
-                                            spacing: 2px;
-                                            Text {
-                                                text: "Recent Account Activity";
-                                                font-family: "Inter";
-                                                font-size: 15.2px;
-                                                font-weight: 700;
-                                                color: #0f172a;
-                                            }
-                                            Text {
-                                                text: "Newest plan changes and renewals";
-                                                wrap: word-wrap;
-                                                font-family: "Inter";
-                                                font-size: 12px;
-                                                color: #64748b;
-                                            }
+                                        spacing: 2px;
+                                        Text {
+                                            text: "Recent Account Activity";
+                                            font-family: "Inter";
+                                            font-size: 15.2px;
+                                            font-weight: 700;
+                                            color: #0f172a;
+                                        }
+                                        Text {
+                                            text: "Newest plan changes and renewals";
+                                            wrap: word-wrap;
+                                            font-family: "Inter";
+                                            font-size: 12px;
+                                            color: #64748b;
                                         }
                                     }
                                     Text {
@@ -1784,7 +1706,6 @@ export component App inherits Window {
                                         font-family: "Inter";
                                         font-size: 12px;
                                         color: #64748b;
-                                        vertical-alignment: center;
                                     }
                                 }
                                 GridLayout {

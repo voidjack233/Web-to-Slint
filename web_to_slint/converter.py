@@ -18,6 +18,8 @@ _HOISTED_PROPS = frozenset(
         "col",
         "rowspan",
         "colspan",
+        "cross-axis-self-alignment",
+        "layout-order",
     }
 )
 
@@ -175,11 +177,24 @@ _NATIVE_ELEMENT_DEFAULTS: dict[str, dict[str, frozenset[str]]] = {
         **_COMMON_DEFAULT_PROPS,
         "spacing": frozenset({"0px"}),
         "alignment": frozenset({"stretch", "LayoutAlignment.stretch"}),
+        "cross-axis-alignment": frozenset({"stretch", "CrossAxisAlignment.stretch"}),
     },
     "HorizontalLayout": {
         **_COMMON_DEFAULT_PROPS,
         "spacing": frozenset({"0px"}),
         "alignment": frozenset({"stretch", "LayoutAlignment.stretch"}),
+        "cross-axis-alignment": frozenset({"stretch", "CrossAxisAlignment.stretch"}),
+    },
+    "FlexboxLayout": {
+        **_COMMON_DEFAULT_PROPS,
+        "spacing": frozenset({"0px"}),
+        "spacing-horizontal": frozenset({"0px"}),
+        "spacing-vertical": frozenset({"0px"}),
+        "alignment": frozenset({"start", "LayoutAlignment.start"}),
+        "flex-direction": frozenset({"row", "FlexboxLayoutDirection.row"}),
+        "flex-wrap": frozenset({"wrap", "FlexboxLayoutWrap.wrap"}),
+        "cross-axis-line-alignment": frozenset({"stretch", "LayoutAlignment.stretch"}),
+        "cross-axis-alignment": frozenset({"stretch", "CrossAxisAlignment.stretch"}),
     },
     "GridLayout": {
         **_COMMON_DEFAULT_PROPS,
@@ -390,11 +405,24 @@ def _eliminate_redundant_props_for_element(
         if element == "Rectangle" and prop.name == "border-radius" and has_corner_radius:
             continue
         if (
-            element == "GridLayout"
+            element in ("GridLayout", "FlexboxLayout")
             and prop.name in ("spacing-horizontal", "spacing-vertical")
             and "spacing" in prop_names
         ):
             continue
+        if parent_element in ("FlexboxLayout", "HorizontalLayout", "VerticalLayout"):
+            if prop.name == "cross-axis-self-alignment" and _matches_default_literal(
+                prop, frozenset({"auto", "CrossAxisAlignment.auto"})
+            ):
+                redundant_indices.add(idx)
+                redundant_names.add(prop.name)
+                continue
+            if prop.name == "layout-order" and _matches_default_literal(
+                prop, frozenset({"0"})
+            ):
+                redundant_indices.add(idx)
+                redundant_names.add(prop.name)
+                continue
         if element == "WebSelect" and prop.name == "model" and prop.kind == "string_list":
             if prop.value == []:
                 redundant_indices.add(idx)
@@ -1105,7 +1133,7 @@ def _reconcile_dimension_constraints(node: SlintNode) -> None:
 
 def _sanitize_layout_child_sizing(child_node: SlintNode, layout_type: str) -> None:
     """Remove circular 100%/parent.* width/height directly inside Slint layouts."""
-    if layout_type not in ("VerticalLayout", "HorizontalLayout", "GridLayout"):
+    if layout_type not in ("VerticalLayout", "HorizontalLayout", "GridLayout", "FlexboxLayout"):
         return
 
     updated: list[SlintProperty] = []
@@ -1177,6 +1205,18 @@ def _default_fallback_for_slint_prop(slint_prop: str) -> str:
         return "true"
     if slint_prop == "alignment":
         return "start"
+    if slint_prop == "cross-axis-alignment":
+        return "stretch"
+    if slint_prop == "cross-axis-line-alignment":
+        return "stretch"
+    if slint_prop == "cross-axis-self-alignment":
+        return "auto"
+    if slint_prop == "flex-direction":
+        return "row"
+    if slint_prop == "flex-wrap":
+        return "no-wrap"
+    if slint_prop == "layout-order":
+        return "0"
     if slint_prop == "horizontal-alignment":
         return "left"
     if slint_prop == "vertical-alignment":
@@ -1438,6 +1478,96 @@ def _subtree_references_root_size(nodes: list[SlintNode | SlintComment]) -> bool
         if _subtree_references_root_size(item.children):
             return True
     return False
+
+
+def _map_cross_align_value(
+    raw: str,
+    allow_auto: bool,
+    prop_name: str,
+    tag_name: str,
+    ctx: _ConvertContext,
+) -> str | None:
+    low = raw.strip().lower()
+    if low == "stretch":
+        return "stretch"
+    if low in ("flex-start", "start"):
+        return "start"
+    if low in ("flex-end", "end"):
+        return "end"
+    if low == "center":
+        return "center"
+    if low == "auto" and allow_auto:
+        return "auto"
+    if low == "baseline":
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="info",
+                message=f"{prop_name}: baseline approximated as start on <{tag_name}>",
+                tag=tag_name,
+            )
+        )
+        return "start"
+    return None
+
+
+def _map_flex_wrap_value(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    low = raw.strip().lower()
+    if low == "nowrap":
+        return "no-wrap"
+    if low == "wrap":
+        return "wrap"
+    if low == "wrap-reverse":
+        return "wrap-reverse"
+    return None
+
+
+def _apply_wrap_to_flex_column_text(node: IRNode, slint_node: SlintNode) -> None:
+    """Allow direct non-nowrap Text children of a flexible column to wrap cleanly."""
+    if slint_node.element not in ("VerticalLayout", "FlexboxLayout"):
+        return
+    if _get_prop_value(slint_node, "min-width") is None:
+        _set_or_replace_prop(slint_node, SlintProperty("min-width", "0px", "raw"))
+    text_children_ir = [
+        c for c in node.children if c.role == "text" or c.role == "text_node"
+    ]
+    text_children_slint = [
+        c
+        for c in slint_node.children
+        if isinstance(c, SlintNode) and c.element == "Text"
+    ]
+    for ir_child, s_child in zip(text_children_ir, text_children_slint):
+        ws = ir_child.styles.get("white-space", "").strip().lower()
+        if ws in ("nowrap", "pre"):
+            continue
+        if _get_prop_value(s_child, "wrap") is None:
+            _set_or_replace_prop(s_child, SlintProperty("wrap", "word-wrap", "raw"))
+
+
+def _has_wrapping_flex_descendant(node: IRNode) -> bool:
+    for child in node.children:
+        if child.styles.get("flex-wrap", "").strip().lower() in ("wrap", "wrap-reverse"):
+            return True
+        if any(
+            rs.get("flex-wrap", "").strip().lower() in ("wrap", "wrap-reverse")
+            for _, rs in child.responsive_styles
+        ):
+            return True
+        if _has_wrapping_flex_descendant(child):
+            return True
+    return False
+
+
+def _margin_auto_clear_conditions(
+    child_resp: list[tuple[str, dict[str, str]]],
+    margin_prop: str,
+) -> list[str]:
+    return [
+        cond
+        for cond, rs in child_resp
+        if margin_prop in rs and rs[margin_prop].strip().lower() != "auto"
+    ]
 
 
 class SlintConverter:
@@ -1854,9 +1984,12 @@ class SlintConverter:
         container_align: str | None,
         ctx: _ConvertContext,
         child_resp: list[tuple[str, dict[str, str]]] | None = None,
-    ) -> list[SlintNode | SlintComment]:
+        container_dir_flips: list[tuple[str, str]] | None = None,
+        container_align_overrides: list[tuple[str, str]] | None = None,
+    ) -> tuple[list[SlintNode | SlintComment], bool, list[str]]:
+        """Apply native flex-child props. Returns (nodes, has_base_grow, resp_grow_conds)."""
         if len(child_nodes) != 1 or not isinstance(child_nodes[0], SlintNode):
-            return child_nodes
+            return child_nodes, False, []
 
         out = child_nodes[0]
         styles = child.styles
@@ -1864,7 +1997,34 @@ class SlintConverter:
 
         stretch_prop = "horizontal-stretch" if is_row else "vertical-stretch"
         basis_prop = "preferred-width" if is_row else "preferred-height"
+        size_prop = "width" if is_row else "height"
+        min_prop = "min-width" if is_row else "min-height"
+        cross_size_prop = "height" if is_row else "width"
+        cross_stretch_prop = "vertical-stretch" if is_row else "horizontal-stretch"
 
+        # 1. Native layout-order (static or responsive).
+        base_order = "0"
+        if "order" in styles:
+            try:
+                base_order = str(int(styles["order"].strip()))
+            except ValueError:
+                base_order = "0"
+        order_overrides: list[tuple[str, str]] = []
+        for cond, rstyles in c_resp:
+            if "order" in rstyles:
+                try:
+                    order_overrides.append((cond, str(int(rstyles["order"].strip()))))
+                except ValueError:
+                    pass
+        if base_order != "0" or order_overrides:
+            order_expr = (
+                _build_ternary(base_order, order_overrides)
+                if order_overrides
+                else base_order
+            )
+            _set_or_replace_prop(out, SlintProperty("layout-order", order_expr, "raw"))
+
+        # 2. Flex grow -> *-stretch (tracks unconditional vs conditional growth).
         base_grow_val = "0"
         has_base_grow = False
         grow = styles.get("flex-grow")
@@ -1877,11 +2037,13 @@ class SlintConverter:
                 pass
 
         resp_grows: list[tuple[str, str]] = []
+        resp_grow_conds: list[str] = []
         for cond, rstyles in c_resp:
             if "flex-grow" in rstyles:
                 rg = rstyles["flex-grow"]
                 try:
-                    float(rg)
+                    if float(rg) > 0:
+                        resp_grow_conds.append(cond)
                     resp_grows.append((cond, rg))
                 except ValueError:
                     pass
@@ -1918,62 +2080,128 @@ class SlintConverter:
                         and p.value == "0"
                     )
                 ]
+            if is_row and has_base_grow:
+                _apply_wrap_to_flex_column_text(child, out)
 
-        shrink = styles.get("flex-shrink")
-        if shrink is not None and shrink not in ("0", "1"):
-            ctx.diagnostics.append(
-                Diagnostic(
-                    level="info",
-                    message=f"flex-shrink ({shrink}) has no direct Slint equivalent on <{child.tag}>",
-                    tag=child.tag,
-                )
-            )
+        # Inline-flex child shrinks to fit along main axis unless it grows or has explicit size.
+        if (
+            child.styles.get("display") == "inline-flex"
+            and not has_base_grow
+            and not resp_grows
+            and _get_prop_value(out, stretch_prop) is None
+            and _get_prop_value(out, size_prop) is None
+        ):
+            _set_or_replace_prop(out, SlintProperty(stretch_prop, "0", "raw"))
 
+        # 3. Flex basis -> preferred-* (static length) or width/min-width (%).
         basis = styles.get("flex-basis")
         if basis and basis not in ("auto", "0", "0px"):
-            _set_or_replace_prop(out, SlintProperty(basis_prop, basis, "raw"))
+            if _is_percent(basis):
+                pct_prop = min_prop if has_base_grow else size_prop
+                _set_or_replace_prop(out, SlintProperty(pct_prop, basis, "raw"))
+            else:
+                _set_or_replace_prop(out, SlintProperty(basis_prop, basis, "raw"))
 
-        align = styles.get("align-self") or container_align
-        if align:
-            low = align.strip().lower()
-            align_map = {
-                "center": "center",
-                "flex-start": "start",
-                "start": "start",
-                "flex-end": "end",
-                "end": "end",
-            }
-            slint_align = align_map.get(low)
-            if slint_align:
-                if out.element == "Text" and is_row:
-                    text_align_map = {
-                        "center": "center",
-                        "start": "top",
-                        "end": "bottom",
-                    }
-                    _set_or_replace_prop(
-                        out,
-                        SlintProperty("vertical-alignment", text_align_map[slint_align], "raw"),
+        # 4. Flex shrink (Slint FlexboxLayout shrinks uniformly to min-* / fixed size).
+        shrink = styles.get("flex-shrink")
+        if shrink is not None:
+            if shrink == "0":
+                pref_val = _get_prop_value(out, basis_prop)
+                if (
+                    pref_val is not None
+                    and _get_prop_value(out, min_prop) is None
+                    and _get_prop_value(out, size_prop) is None
+                    and not _is_percent(pref_val)
+                    and "preferred-" not in pref_val
+                    and "natural-" not in pref_val
+                ):
+                    _set_or_replace_prop(out, SlintProperty(min_prop, pref_val, "raw"))
+            elif shrink != "1":
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="info",
+                        message=f"flex-shrink ({shrink}) approximated as uniform shrinking on <{child.tag}>",
+                        tag=child.tag,
                     )
-                elif low != "stretch":
-                    cross_layout = "VerticalLayout" if is_row else "HorizontalLayout"
-                    wrapper = SlintNode(
-                        element=cross_layout,
-                        properties=[SlintProperty("alignment", slint_align, "raw")],
-                    )
-                    # Preserve non-stretching main-axis sizing when wrapping in a cross-axis layout.
-                    if _get_prop_value(out, stretch_prop) is None and not has_base_grow and not resp_grows:
-                        if is_row and _get_prop_value(out, "width") is not None:
-                            _set_or_replace_prop(
-                                wrapper, SlintProperty("horizontal-stretch", "0", "raw")
-                            )
-                        elif not is_row and _get_prop_value(out, "height") is not None:
-                            _set_or_replace_prop(
-                                wrapper, SlintProperty("vertical-stretch", "0", "raw")
-                            )
-                    out = _wrap_preserving_hoisted(wrapper, out)
+                )
 
-        return [out]
+        # 5. Native cross-axis-self-alignment (no synthetic wrapper layouts).
+        base_self_align = "auto"
+        has_base_self_align = False
+        if "align-self" in styles:
+            mapped_sa = _map_cross_align_value(
+                styles["align-self"], True, "align-self", child.tag, ctx
+            )
+            if mapped_sa is not None:
+                base_self_align = mapped_sa
+                has_base_self_align = True
+
+        self_align_overrides: list[tuple[str, str]] = []
+        for cond, rstyles in c_resp:
+            if "align-self" in rstyles:
+                mapped_rsa = _map_cross_align_value(
+                    rstyles["align-self"], True, "align-self", child.tag, ctx
+                )
+                if mapped_rsa is not None:
+                    self_align_overrides.append((cond, mapped_rsa))
+
+        # Handle width: 100% (in column) / height: 100% (in row) cross-axis overrides,
+        # including when a container flips direction across @media.
+        dir_flips = container_dir_flips or []
+        align_overrides = container_align_overrides or []
+
+        def _is_non_stretch_align_under(cond: str) -> bool:
+            eff = container_align or "stretch"
+            for ac, av in align_overrides:
+                if ac == cond:
+                    eff = av
+            return eff.strip().lower() != "stretch"
+
+        def _is_row_under(cond: str) -> bool:
+            eff_row = is_row
+            for dc, fd in dir_flips:
+                if dc == cond:
+                    eff_row = fd in ("row", "row-reverse")
+            return eff_row
+
+        if not has_base_self_align:
+            for cond, rstyles in c_resp:
+                if any(c == cond for c, _ in self_align_overrides):
+                    continue
+                target_is_row = _is_row_under(cond)
+                cross_dim = "height" if target_is_row else "width"
+                if rstyles.get(cross_dim, "").strip() == "100%" and _is_non_stretch_align_under(cond):
+                    self_align_overrides.append((cond, "stretch"))
+                    # Remove spurious *-stretch fabricated from responsive-only cross-axis width/height: 100%.
+                    spurious_stretch = "vertical-stretch" if target_is_row else "horizontal-stretch"
+                    expected_expr = _build_ternary("0", [(cond, "1")])
+                    if _get_prop_value(out, spurious_stretch) == expected_expr:
+                        out.properties = [
+                            p for p in out.properties if p.name != spurious_stretch
+                        ]
+            # Base cross-axis width/height: 100% when container cross-axis alignment is non-stretch.
+            if (
+                styles.get(cross_size_prop, "").strip() == "100%"
+                and (container_align or "stretch").strip().lower() != "stretch"
+            ):
+                base_self_align = "stretch"
+                has_base_self_align = True
+                if _get_prop_value(out, cross_stretch_prop) == "1":
+                    out.properties = [
+                        p for p in out.properties if p.name != cross_stretch_prop
+                    ]
+
+        if has_base_self_align or self_align_overrides:
+            sa_expr = (
+                _build_ternary(base_self_align, self_align_overrides)
+                if self_align_overrides
+                else base_self_align
+            )
+            _set_or_replace_prop(
+                out, SlintProperty("cross-axis-self-alignment", sa_expr, "raw")
+            )
+
+        return [out], has_base_grow, resp_grow_conds
 
     def _convert_children(
         self, node: IRNode, ctx: _ConvertContext
@@ -2189,78 +2417,148 @@ class SlintConverter:
                     )
                 flow_children.append(child)
 
-        # Justify-content space-evenly approximation.
-        if styles.get("justify-content") == "space-evenly":
+        # Handle align-items: baseline approximation (not in Slint CrossAxisAlignment).
+        layout_props = self._collect_css_props(styles, "layout", responsive=resp)
+        if styles.get("align-items", "").strip().lower() == "baseline":
             ctx.diagnostics.append(
                 Diagnostic(
                     level="info",
-                    message=f"justify-content: space-evenly approximated as space-around on <{node.tag}>",
+                    message=f"align-items: baseline approximated as start on <{node.tag}>",
                     tag=node.tag,
                 )
             )
-
-        # Layout props + gap axis fallback.
-        layout_props = self._collect_css_props(styles, "layout", responsive=resp)
-        if styles.get("justify-content") == "space-evenly":
-            layout_props.append(SlintProperty("alignment", "space-around", "raw"))
+            if not any(p.name == "cross-axis-alignment" for p in layout_props):
+                layout_props.append(
+                    SlintProperty("cross-axis-alignment", "start", "raw")
+                )
 
         display = styles.get("display", "")
+        is_flex = display in ("flex", "inline-flex") or any(
+            rs.get("display") in ("flex", "inline-flex") for _, rs in resp
+        )
         default_dir = "row" if display in ("flex", "inline-flex") else "column"
         direction = styles.get("flex-direction", default_dir)
         is_grid = display == "grid"
         is_row = direction in ("row", "row-reverse") and not is_grid
         is_reverse = direction in ("row-reverse", "column-reverse")
 
-        has_spacing = any(p.name == "spacing" for p in layout_props)
-        if not has_spacing and not is_grid:
-            axis_gap = styles.get("column-gap" if is_row else "row-gap")
-            if axis_gap:
-                layout_props.append(SlintProperty("spacing", axis_gap, "raw"))
-
-        # Detect responsive flex-direction flip between row and column.
+        # Detect responsive flex-direction changes and flex-wrap usage.
         dir_flips = [
             (cond, rs["flex-direction"])
             for cond, rs in resp
             if "flex-direction" in rs and rs["flex-direction"] != direction
         ]
-        cross_axis_flip = (
-            not is_grid
-            and any(
-                (fd in ("row", "row-reverse")) != is_row for _, fd in dir_flips
-            )
+        flex_wrap = styles.get("flex-wrap", "nowrap").strip().lower()
+        wrap_overrides: list[tuple[str, str]] = []
+        for cond, rs in resp:
+            if "flex-wrap" in rs:
+                mapped_rw = _map_flex_wrap_value(rs["flex-wrap"])
+                if mapped_rw is not None:
+                    wrap_overrides.append((cond, mapped_rw))
+
+        has_wrap = flex_wrap in ("wrap", "wrap-reverse") or any(
+            val in ("wrap", "wrap-reverse") for _, val in wrap_overrides
+        )
+        has_align_content = "align-content" in styles or any(
+            "align-content" in rs for _, rs in resp
+        )
+        has_distinct_gaps = (
+            "row-gap" in styles
+            and "column-gap" in styles
+            and styles["row-gap"] != styles["column-gap"]
+        ) or any("row-gap" in rs or "column-gap" in rs for _, rs in resp)
+
+        cross_axis_flip = not is_grid and any(
+            (fd in ("row", "row-reverse")) != is_row for _, fd in dir_flips
+        )
+        # Slint 1.19.1 limitation: a column FlexboxLayout does not propagate its width
+        # to a wrapping child FlexboxLayout when computing vertical LayoutInfo, causing
+        # wrapped rows to overflow/overlap following siblings. Use GridLayout for a
+        # direction-flipping container when a descendant wraps.
+        grid_fallback_for_wrapping = (
+            cross_axis_flip and _has_wrapping_flex_descendant(node)
         )
 
-        # Stable sort by flex order if any child specifies order.
-        if any("order" in c.styles for c in flow_children):
-            def _order_key(child: IRNode) -> int:
-                try:
-                    return int(child.styles.get("order", "0"))
-                except ValueError:
-                    return 0
-            flow_children = sorted(flow_children, key=_order_key)
+        use_flexbox = not is_grid and not grid_fallback_for_wrapping and is_flex and (
+            has_wrap
+            or is_reverse
+            or bool(dir_flips)
+            or has_align_content
+            or has_distinct_gaps
+        )
 
-        if is_reverse:
-            flow_children = list(reversed(flow_children))
+        # Normalize layout properties to those supported by the target Slint layout.
+        if is_grid or grid_fallback_for_wrapping:
+            layout_props = [
+                p
+                for p in layout_props
+                if p.name not in ("cross-axis-alignment", "cross-axis-line-alignment")
+            ]
+            if grid_fallback_for_wrapping:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="info",
+                        message=(
+                            f"responsive flex-direction container <{node.tag}> with wrapping "
+                            "descendant lowered to GridLayout (Slint 1.19.1 column FlexboxLayout "
+                            "height-for-width limitation)"
+                        ),
+                        tag=node.tag,
+                    )
+                )
+        elif use_flexbox:
+            mapped_base_wrap = _map_flex_wrap_value(flex_wrap) or "no-wrap"
+            wrap_expr = (
+                _build_ternary(mapped_base_wrap, wrap_overrides)
+                if wrap_overrides
+                else mapped_base_wrap
+            )
+            dir_expr = _build_ternary(direction, dir_flips) if dir_flips else direction
+            layout_props.append(SlintProperty("flex-direction", dir_expr, "raw"))
+            layout_props.append(SlintProperty("flex-wrap", wrap_expr, "raw"))
+            if has_align_content and not has_wrap:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="info",
+                        message=f"align-content on non-wrapping container <{node.tag}> has no effect unless items wrap",
+                        tag=node.tag,
+                    )
+                )
+        else:
+            has_spacing = any(p.name == "spacing" for p in layout_props)
+            if not has_spacing:
+                axis_gap = styles.get("column-gap" if is_row else "row-gap")
+                if axis_gap:
+                    layout_props.append(SlintProperty("spacing", axis_gap, "raw"))
+            layout_props = [
+                p
+                for p in layout_props
+                if p.name
+                not in ("spacing-horizontal", "spacing-vertical", "cross-axis-line-alignment")
+            ]
 
-        flex_wrap = styles.get("flex-wrap", "")
-        is_wrap = flex_wrap in ("wrap", "wrap-reverse") and not is_grid
+        align_overrides = [
+            (cond, rs["align-items"])
+            for cond, rs in resp
+            if "align-items" in rs
+        ]
         has_main_spacer = False
+        has_base_growing_child = False
+        resp_growing_conds: list[str] = []
 
         if is_grid:
             layout_node = self._convert_grid_container(
                 node, flow_children, layout_props, resp, ctx
             )
-        elif cross_axis_flip:
-            # Lower flipping row<->column container to a single GridLayout with reactive row/col.
+        elif grid_fallback_for_wrapping:
             container_align = styles.get("align-items")
-            align_map = {
-                "center": "center",
-                "flex-start": "start",
-                "start": "start",
-                "flex-end": "end",
-                "end": "end",
-            }
-            slint_align = align_map.get((container_align or "").strip().lower())
+            slint_align = (
+                _map_cross_align_value(
+                    container_align, False, "align-items", node.tag, ctx
+                )
+                if container_align
+                else None
+            )
             grid_children: list[SlintNode | SlintComment] = []
             rendered_cells: list[tuple[IRNode, SlintNode]] = []
             for idx, child in enumerate(flow_children):
@@ -2298,7 +2596,6 @@ class SlintConverter:
                 else:
                     grid_children.extend(rendered)
 
-            # Preserve margin-left: auto push when row flips to column across @media.
             if is_row and len(rendered_cells) >= 2:
                 col_flip_conds = [
                     cond for cond, fd in dir_flips if fd not in ("row", "row-reverse")
@@ -2328,107 +2625,138 @@ class SlintConverter:
                 properties=layout_props,
                 children=grid_children,
             )
-        elif is_wrap:
-            ctx.diagnostics.append(
-                Diagnostic(
-                    level="info",
-                    message=f"flex-wrap: {flex_wrap} has no native Slint equivalent on <{node.tag}>",
-                    tag=node.tag,
-                )
-            )
-            wrap_cols = _infer_wrap_columns(flow_children)
-            if wrap_cols and wrap_cols >= 1:
-                placements = _compute_grid_placements(flow_children, wrap_cols)
-                wrapped_children: list[SlintNode | SlintComment] = []
-                for idx, child in enumerate(flow_children):
-                    rendered = self._convert_node(child, ctx)
-                    if len(rendered) == 1 and isinstance(rendered[0], SlintNode):
-                        bp = placements[idx]
-                        _set_or_replace_prop(
-                            rendered[0], SlintProperty("row", str(bp.row), "raw")
-                        )
-                        _set_or_replace_prop(
-                            rendered[0], SlintProperty("col", str(bp.col), "raw")
-                        )
-                    wrapped_children.extend(rendered)
-                layout_node = SlintNode(
-                    element="GridLayout",
-                    properties=layout_props,
-                    children=wrapped_children,
-                )
-            else:
-                layout_node = SlintNode(
-                    element="HorizontalLayout",
-                    properties=layout_props,
-                    children=[
-                        item
-                        for child in flow_children
-                        for item in self._convert_node(child, ctx)
-                    ],
-                )
         else:
-            layout_type = "HorizontalLayout" if is_row else "VerticalLayout"
+            layout_type = (
+                "FlexboxLayout"
+                if use_flexbox
+                else ("HorizontalLayout" if is_row else "VerticalLayout")
+            )
             container_align = styles.get("align-items")
             built_children: list[SlintNode | SlintComment] = []
-            for child in flow_children:
+
+            # Detect 2-child margin-left/top: auto push -> alignment: space-between
+            # (with responsive fallback to start when the auto margin is cleared).
+            has_explicit_alignment = any(
+                p.name == "alignment" for p in layout_props
+            )
+            auto_margin_prop = "margin-left" if is_row else "margin-top"
+            use_space_between_for_auto = False
+            auto_space_between_expr: str | None = None
+            if (
+                not has_explicit_alignment
+                and len(flow_children) == 2
+                and flow_children[1].styles.get(auto_margin_prop) == "auto"
+                and flow_children[0].styles.get("margin-right" if is_row else "margin-bottom") != "auto"
+                and flow_children[1].styles.get("margin-right" if is_row else "margin-bottom") != "auto"
+                and not any(
+                    (g := c.styles.get("flex-grow")) is not None
+                    and g not in ("0", "0.0")
+                    for c in flow_children
+                )
+            ):
+                child1_resp = self._translate_responsive(flow_children[1], ctx)
+                clear_conds = _margin_auto_clear_conditions(child1_resp, auto_margin_prop)
+                use_space_between_for_auto = True
+                auto_space_between_expr = (
+                    _build_ternary("space-between", [(c, "start") for c in clear_conds])
+                    if clear_conds
+                    else "space-between"
+                )
+
+            for idx, child in enumerate(flow_children):
                 rendered = self._convert_node(child, ctx)
                 if not rendered:
                     continue
-                rendered = self._apply_flex_child_props(
-                    child, rendered, is_row, container_align, ctx
+                child_resp = self._translate_responsive(child, ctx)
+                rendered, child_base_grow, child_resp_grows = self._apply_flex_child_props(
+                    child,
+                    rendered,
+                    is_row,
+                    container_align,
+                    ctx,
+                    child_resp=child_resp,
+                    container_dir_flips=dir_flips,
+                    container_align_overrides=align_overrides,
                 )
+                if child_base_grow:
+                    has_base_growing_child = True
+                for gc in child_resp_grows:
+                    if gc not in resp_growing_conds:
+                        resp_growing_conds.append(gc)
+
+                if use_space_between_for_auto and idx == 1:
+                    built_children.extend(rendered)
+                    continue
+
                 if is_row:
                     ml_auto = child.styles.get("margin-left") == "auto"
                     mr_auto = child.styles.get("margin-right") == "auto"
                     if ml_auto and not mr_auto:
-                        has_main_spacer = True
-                        built_children.append(
-                            SlintNode(
-                                element="Rectangle",
-                                properties=[
-                                    SlintProperty("horizontal-stretch", "1", "raw")
-                                ],
-                                inline=True,
-                            )
+                        clear_conds = _margin_auto_clear_conditions(
+                            child_resp, "margin-left"
                         )
+                        spacer = SlintNode(
+                            element="Rectangle",
+                            properties=[SlintProperty("horizontal-stretch", "1", "raw")],
+                            inline=True,
+                            condition=(
+                                f"!({' || '.join(clear_conds)})" if clear_conds else None
+                            ),
+                        )
+                        has_main_spacer = True
+                        built_children.append(spacer)
                     built_children.extend(rendered)
                     if mr_auto and not ml_auto:
-                        has_main_spacer = True
-                        built_children.append(
-                            SlintNode(
-                                element="Rectangle",
-                                properties=[
-                                    SlintProperty("horizontal-stretch", "1", "raw")
-                                ],
-                                inline=True,
-                            )
+                        clear_conds = _margin_auto_clear_conditions(
+                            child_resp, "margin-right"
                         )
+                        spacer = SlintNode(
+                            element="Rectangle",
+                            properties=[SlintProperty("horizontal-stretch", "1", "raw")],
+                            inline=True,
+                            condition=(
+                                f"!({' || '.join(clear_conds)})" if clear_conds else None
+                            ),
+                        )
+                        has_main_spacer = True
+                        built_children.append(spacer)
                 else:
                     mt_auto = child.styles.get("margin-top") == "auto"
                     mb_auto = child.styles.get("margin-bottom") == "auto"
                     if mt_auto and not mb_auto:
-                        has_main_spacer = True
-                        built_children.append(
-                            SlintNode(
-                                element="Rectangle",
-                                properties=[
-                                    SlintProperty("vertical-stretch", "1", "raw")
-                                ],
-                                inline=True,
-                            )
+                        clear_conds = _margin_auto_clear_conditions(
+                            child_resp, "margin-top"
                         )
+                        spacer = SlintNode(
+                            element="Rectangle",
+                            properties=[SlintProperty("vertical-stretch", "1", "raw")],
+                            inline=True,
+                            condition=(
+                                f"!({' || '.join(clear_conds)})" if clear_conds else None
+                            ),
+                        )
+                        has_main_spacer = True
+                        built_children.append(spacer)
                     built_children.extend(rendered)
                     if mb_auto and not mt_auto:
-                        has_main_spacer = True
-                        built_children.append(
-                            SlintNode(
-                                element="Rectangle",
-                                properties=[
-                                    SlintProperty("vertical-stretch", "1", "raw")
-                                ],
-                                inline=True,
-                            )
+                        clear_conds = _margin_auto_clear_conditions(
+                            child_resp, "margin-bottom"
                         )
+                        spacer = SlintNode(
+                            element="Rectangle",
+                            properties=[SlintProperty("vertical-stretch", "1", "raw")],
+                            inline=True,
+                            condition=(
+                                f"!({' || '.join(clear_conds)})" if clear_conds else None
+                            ),
+                        )
+                        has_main_spacer = True
+                        built_children.append(spacer)
+
+            if use_space_between_for_auto and auto_space_between_expr is not None:
+                layout_props.append(
+                    SlintProperty("alignment", auto_space_between_expr, "raw")
+                )
 
             layout_node = SlintNode(
                 element=layout_type,
@@ -2441,34 +2769,70 @@ class SlintConverter:
                 _sanitize_layout_child_sizing(child_item, layout_node.element)
                 _reconcile_dimension_constraints(child_item)
 
-        # Enforce CSS flex-start / flex-grow: 0 main-axis defaults instead of Slint's
-        # default alignment: stretch (which evenly expands non-growing children).
-        if layout_node.element in ("HorizontalLayout", "VerticalLayout") and layout_node.children:
+        # Align main axis for CSS flex-start / flex-grow semantics:
+        # - FlexboxLayout defaults to `start`; emit `stretch` only when items grow
+        #   (or `cond ? stretch : start` when growth is conditional, avoiding Taffy's
+        #   all-zero-stretch fallback).
+        # - HorizontalLayout / VerticalLayout default to `stretch`; emit `start` when
+        #   no item grows (or `cond ? stretch : start` for conditional growth).
+        if (
+            layout_node.element in ("HorizontalLayout", "VerticalLayout", "FlexboxLayout")
+            and layout_node.children
+        ):
             has_explicit_alignment = any(
                 p.name == "alignment" for p in layout_node.properties
             )
-            if not has_explicit_alignment:
-                main_stretch = (
-                    "horizontal-stretch"
-                    if layout_node.element == "HorizontalLayout"
-                    else "vertical-stretch"
-                )
-                child_nodes = [
-                    c for c in layout_node.children if isinstance(c, SlintNode)
-                ]
-                has_growing_child = has_main_spacer or any(
+            main_stretch = "horizontal-stretch" if is_row else "vertical-stretch"
+            child_nodes = [c for c in layout_node.children if isinstance(c, SlintNode)]
+            has_static_grow = (
+                has_main_spacer
+                or has_base_growing_child
+                or any(
                     (sv := _get_prop_value(c, main_stretch)) is not None
+                    and "?" not in sv
                     and sv not in ("0", "0.0")
                     for c in child_nodes
                 )
-                if has_growing_child:
-                    # Keep Slint's stretch alignment so growing/spacer children absorb
-                    # free space, while pinning non-growing siblings to stretch: 0.
-                    for c in child_nodes:
-                        if _get_prop_value(c, main_stretch) is None and c.element != "Text":
-                            _set_or_replace_prop(
-                                c, SlintProperty(main_stretch, "0", "raw")
-                            )
+            )
+            if not resp_growing_conds:
+                # Pick up conditional growth generated from responsive-only width/height: 100%.
+                for c in child_nodes:
+                    sv = _get_prop_value(c, main_stretch)
+                    if sv and "?" in sv and ": 0" in sv:
+                        m = re.match(r"^(.+?)\s*\?", sv)
+                        if m and m.group(1).strip() not in resp_growing_conds:
+                            resp_growing_conds.append(m.group(1).strip())
+
+            def _pin_non_growing() -> None:
+                for c in child_nodes:
+                    if _get_prop_value(c, main_stretch) is None and c.element != "Text":
+                        _set_or_replace_prop(
+                            c, SlintProperty(main_stretch, "0", "raw")
+                        )
+
+            if layout_node.element == "FlexboxLayout":
+                if has_static_grow:
+                    _set_or_replace_prop(
+                        layout_node, SlintProperty("alignment", "stretch", "raw")
+                    )
+                    _pin_non_growing()
+                elif not has_explicit_alignment and resp_growing_conds:
+                    cond_expr = " || ".join(resp_growing_conds)
+                    _set_or_replace_prop(
+                        layout_node,
+                        SlintProperty("alignment", f"{cond_expr} ? stretch : start", "raw"),
+                    )
+                    _pin_non_growing()
+            elif not has_explicit_alignment:
+                if has_static_grow:
+                    _pin_non_growing()
+                elif resp_growing_conds:
+                    cond_expr = " || ".join(resp_growing_conds)
+                    _set_or_replace_prop(
+                        layout_node,
+                        SlintProperty("alignment", f"{cond_expr} ? stretch : start", "raw"),
+                    )
+                    _pin_non_growing()
                 elif layout_node.element == "HorizontalLayout":
                     layout_node.properties.append(
                         SlintProperty("alignment", "start", "raw")

@@ -53,7 +53,35 @@
       "end": "end",
       "space-between": "space-between",
       "space-around": "space-around",
+      "space-evenly": "space-evenly",
       "stretch": "stretch"
+    }
+  },
+  "align-items": {
+    "target": "layout",
+    "slint": "cross-axis-alignment",
+    "values": {
+      "stretch": "stretch",
+      "flex-start": "start",
+      "start": "start",
+      "flex-end": "end",
+      "end": "end",
+      "center": "center"
+    }
+  },
+  "align-content": {
+    "target": "layout",
+    "slint": "cross-axis-line-alignment",
+    "values": {
+      "stretch": "stretch",
+      "flex-start": "start",
+      "start": "start",
+      "flex-end": "end",
+      "end": "end",
+      "center": "center",
+      "space-between": "space-between",
+      "space-around": "space-around",
+      "space-evenly": "space-evenly"
     }
   },
 

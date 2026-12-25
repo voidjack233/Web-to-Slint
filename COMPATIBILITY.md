@@ -25,28 +25,49 @@ Legend:
 
 ## Flexbox
 
+`web_to_slint` targets Slint 1.19.1's native `FlexboxLayout` (Taffy-backed) when wrapping, reverse directions, `align-content`, distinct row/column gaps, or responsive `flex-direction` changes are needed, and retains the simpler `HorizontalLayout` / `VerticalLayout` otherwise (using Slint 1.19.1's native `cross-axis-alignment`, `cross-axis-self-alignment`, `layout-order`, and `space-evenly` support on all three).
+
 | Feature | Status | Slint Translation / Notes |
 | --- | --- | --- |
-| `display: flex`, `flex-direction: row \| column` | Supported | `HorizontalLayout` / `VerticalLayout` |
-| `flex-direction: row-reverse \| column-reverse` | Supported | Reverses emitted child order |
-| `gap`, `row-gap`, `column-gap` (1/2-value) | Supported | `spacing` (axis-specific fallback on `VerticalLayout`/`HorizontalLayout`) |
-| `justify-content: start \| flex-start \| center \| end \| flex-end \| space-between \| space-around \| stretch` | Supported | Native layout `alignment` |
-| `justify-content: space-evenly` | Approximated | Mapped to `space-around` + `info` diagnostic |
-| `align-items` / `align-self` | Approximated | `vertical-alignment` on row `Text`; cross-axis layout wrapper on other children |
-| `flex`, `flex-grow`, `flex-basis` | Supported | `horizontal-stretch` / `vertical-stretch` and `preferred-width` / `preferred-height` |
-| `flex-shrink` (custom values other than `0`/`1`) | Approximated | Preserved via `info` diagnostic (no direct Slint shrink ratio) |
-| `order` | Supported | Stable child reordering by integer `order` |
-| `flex-wrap: wrap \| wrap-reverse` | Approximated | `GridLayout` when children have `%` basis/width; otherwise `HorizontalLayout` + `info` diagnostic |
+| `display: flex` | Supported (Exact) | `FlexboxLayout`, `HorizontalLayout`, or `VerticalLayout` |
+| `display: inline-flex` | Supported (Exact) | Shrinks to fit along parent main axis (`*-stretch: 0`) unless explicit size/`flex-grow` is set |
+| `flex-direction: row \| column` | Supported (Exact) | `HorizontalLayout`/`VerticalLayout` (or `FlexboxLayout` when combined with other flex features) |
+| `flex-direction: row-reverse \| column-reverse` | Supported (Exact) | Native `FlexboxLayout` `flex-direction` (DOM order preserved) |
+| `flex-wrap: nowrap \| wrap \| wrap-reverse` | Supported (Exact) | Native `FlexboxLayout` `flex-wrap` (`no-wrap` emitted explicitly because Slint defaults to `wrap`; static `wrap` omitted as default) |
+| `flex-flow` | Supported (Exact) | Expanded to `flex-direction` and `flex-wrap` |
+| `gap`, `row-gap`, `column-gap` (1/2-value) | Supported (Exact) | `spacing` on box layouts; `spacing`, `spacing-horizontal`, `spacing-vertical` on `FlexboxLayout` |
+| `justify-content: start \| flex-start \| center \| end \| flex-end \| space-between \| space-around \| space-evenly \| stretch` | Supported (Exact) | Native `alignment` (including native `space-evenly`) |
+| `align-items` / `align-self` (`stretch`, `start`, `flex-start`, `end`, `flex-end`, `center`, `auto`) | Supported (Exact) | Native `cross-axis-alignment` / `cross-axis-self-alignment` (no wrapper layouts; `auto` only on `align-self`) |
+| `align-items: baseline` / `align-self: baseline` | Approximated | Mapped to `start` + `info` diagnostic (Slint `CrossAxisAlignment` has no `baseline`) |
+| `align-content` (`stretch`, `start`, `end`, `center`, `space-between`, `space-around`, `space-evenly`) | Supported (Exact) | Native `FlexboxLayout` `cross-axis-line-alignment` (`info` diagnostic when container does not wrap) |
+| `flex`, `flex-grow` | Supported (Exact) | Container `alignment: stretch` (or `cond ? stretch : start` when growth is conditional, avoiding Taffy's all-zero-stretch fallback) + child `horizontal-stretch` / `vertical-stretch` |
+| `flex-basis` (`px` / `%`) | Supported (Exact) | Static lengths -> `preferred-width` / `preferred-height`; `%` -> `width`/`height` (when `flex-grow: 0`) or `min-width`/`min-height` (when `flex-grow > 0`) |
+| `flex-shrink: 0 \| 1` | Approximated | `0` pins `min-*` to static `flex-basis` when unset; Taffy shrinks uniformly down to `min-*` |
+| `flex-shrink` (custom values other than `0`/`1`) | Approximated | Uniform shrinking in Slint/Taffy + `info` diagnostic (no per-item shrink ratio) |
+| `order` (static & responsive) | Supported (Exact) | Native `layout-order` on `FlexboxLayout`, `HorizontalLayout`, and `VerticalLayout` |
+| `margin-left: auto` / `margin-top: auto` (2-child flex container) | Supported (Exact) | Collapsed to `alignment: space-between` (with responsive fallback to `start` when cleared); 3+ children use stretch spacer `Rectangle` |
+| Responsive `flex-direction` flip with wrapping descendant | Approximated | Lowered to `GridLayout` with reactive `row`/`col` + `info` diagnostic (works around Slint 1.19.1 column `FlexboxLayout` not propagating width to wrapping child `FlexboxLayout` during vertical `LayoutInfo`) |
+| Flexible column (`flex-grow > 0`) text wrapping | Supported (Exact) | Sets `min-width: 0px` and defaults direct non-`nowrap`/`pre` `Text` children to `wrap: word-wrap` |
+
+**Known Slint 1.19.1 Flexbox Limitations:**
+- Per-item `flex-grow`, `flex-shrink`, and `flex-basis` do not exist as Slint properties; `flex-shrink` ratios cannot be weighted per item.
+- `baseline` alignment is not exposed by `CrossAxisAlignment`.
+- Column `FlexboxLayout` (static or dynamic) does not propagate its width to a wrapping child `FlexboxLayout` when computing its own vertical `LayoutInfo` (mitigated automatically with a `GridLayout` fallback when a direction-flipping container contains a wrapping descendant).
+- `FlexboxLayout` `alignment: stretch` treats all children as `flex-grow: 1` when every child has `stretch == 0` (mitigated by emitting `cond ? stretch : start` for conditional growth).
 
 ## CSS Grid
 
 | Feature | Status | Slint Translation / Notes |
 | --- | --- | --- |
-| `display: grid` | Supported | Native `GridLayout` |
-| `grid-template-columns`, `grid-template-rows` (`fr`, `px`, `minmax`, `auto`, `repeat(N, ...)`) | Supported | Per-cell `horizontal-stretch`/`vertical-stretch`, `width`/`height`, `min-width`/`min-height` |
+| `display: grid` | Supported (Exact) | Native `GridLayout` |
+| `grid-template-columns`, `grid-template-rows` (`fr`, `px`, `minmax`, `auto`, `repeat(N, ...)`) | Approximated | Per-cell `horizontal-stretch`/`vertical-stretch`, `width`/`height`, `min-width`/`min-height` (no independent row/column track sizing API in Slint `GridLayout`) |
 | `repeat(auto-fit \| auto-fill, minmax(...))` | Approximated | Fixed column count inferred + `info` diagnostic |
-| `grid-column`, `grid-row`, `*-start`, `*-end` (`k`, `span N`, `start / end`, `1 / -1`) | Supported | 0-based `row`, `col`, `rowspan`, `colspan` with auto-placement cursor |
-| Responsive `grid-template-columns` in `@media` | Supported | Reactive ternary `row:`, `col:`, `colspan:` bindings |
+| `grid-column`, `grid-row`, `*-start`, `*-end` (`k`, `span N`, `start / end`, `1 / -1`) | Supported (Exact) | 0-based `row`, `col`, `rowspan`, `colspan` with auto-placement cursor |
+| Responsive `grid-template-columns` in `@media` | Supported (Exact) | Reactive ternary `row:`, `col:`, `colspan:` bindings |
+
+**Remaining Grid & Table Limitations (next phase):**
+- `GridLayout` cells inherit intrinsic minimum widths from unwrappable content, so 4-column HTML tables (`<table>`) do not horizontally scroll or collapse on narrow mobile viewports (e.g. `390px`).
+- `grid-auto-flow`, `grid-template-areas`, and true CSS `minmax(min, max)` track clamping across resizes are not yet modeled.
 
 ## Inheritance & Custom Properties
 
@@ -64,7 +85,7 @@ Legend:
 | `@media (prefers-color-scheme: dark \| light)` | Supported | Reactive `Palette.color-scheme` bindings |
 | Combined conditions with `and` (`screen and (...)`) | Supported | Joined with `&&` |
 | `display: none` toggled in `@media` | Supported | Conditional element `if cond : Element { ... }` |
-| `flex-direction` flip (`row` <-> `column`) across `@media` | Supported | Single `GridLayout` with reactive `row:`/`col:` bindings |
+| `flex-direction` flip (`row` <-> `column`) across `@media` | Supported / Approximated | Native `FlexboxLayout` reactive `flex-direction:`; lowers to `GridLayout` with reactive `row:`/`col:` + `info` diagnostic when a descendant wraps (Slint 1.19.1 column `FlexboxLayout` height-for-width limitation) |
 | Unsupported features (e.g., `print`, `orientation`) | Unsupported | Emits `warning` diagnostic |
 
 ## Positioning

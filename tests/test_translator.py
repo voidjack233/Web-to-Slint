@@ -643,22 +643,30 @@ class TestFlexboxFeatures(unittest.TestCase):
         """
         result = compile_html(html)
         code = result.code
-        # space-evenly -> space-around + info diagnostic
-        self.assertIn("alignment: space-around;", code)
+        # Native space-evenly alignment (no approximation diagnostic).
+        self.assertIn("alignment: space-evenly;", code)
         self.assertIn("spacing: 10px;", code)
+        self.assertIn("cross-axis-alignment: center;", code)
         self.assertIn("horizontal-stretch: 1;", code)
         self.assertIn("preferred-width: 120px;", code)
         self.assertIn("Rectangle { horizontal-stretch: 1; }", code)
-        # Order: "First" emitted before "Second"
-        self.assertLess(code.index('"First"'), code.index('"Second"'))
-        # Reverse: "Top" emitted before "Bottom"
-        self.assertLess(code.index('"Top"'), code.index('"Bottom"'))
-        # Wrap with 50% basis -> GridLayout with 2 columns
-        self.assertIn("GridLayout {", code)
+        # Native layout-order preserves DOM order instead of statically reordering.
+        self.assertIn("layout-order: 2;", code)
+        self.assertIn("layout-order: 1;", code)
+        self.assertLess(code.index('"Second"'), code.index('"First"'))
+        # Native column-reverse on FlexboxLayout preserves DOM order.
+        self.assertIn("flex-direction: column-reverse;", code)
+        self.assertIn("flex-wrap: no-wrap;", code)
+        self.assertLess(code.index('"Bottom"'), code.index('"Top"'))
+        # Native FlexboxLayout for wrap with distinct row/column gap and % basis.
+        self.assertIn("FlexboxLayout {", code)
+        self.assertIn("spacing-vertical: 8px;", code)
+        self.assertIn("spacing-horizontal: 16px;", code)
+        self.assertIn("width: 50%;", code)
         msgs = [d.message for d in result.diagnostics]
-        self.assertTrue(any("space-evenly" in m for m in msgs))
+        self.assertFalse(any("space-evenly" in m for m in msgs))
         self.assertTrue(any("flex-shrink" in m for m in msgs))
-        self.assertTrue(any("flex-wrap" in m for m in msgs))
+        self.assertFalse(any("flex-wrap" in m for m in msgs))
 
 
 class TestCSSGridFeatures(unittest.TestCase):
@@ -1453,6 +1461,12 @@ class TestVisualFidelityAndLayoutSemantics(unittest.TestCase):
     def test_column_auto_margin_spacer_and_compact_vertical_packing(self) -> None:
         html = """
         <style>
+            .two-child {
+                display: flex;
+                flex-direction: column;
+                gap: 16px;
+                width: 240px;
+            }
             .sidebar {
                 display: flex;
                 flex-direction: column;
@@ -1461,12 +1475,20 @@ class TestVisualFidelityAndLayoutSemantics(unittest.TestCase):
             }
             .footer { margin-top: auto; }
         </style>
+        <aside class="two-child">
+            <div class="top"><span>Top</span></div>
+            <div class="footer"><span>Bottom</span></div>
+        </aside>
         <aside class="sidebar">
             <div class="top"><span>Top</span></div>
+            <div class="mid"><span>Middle</span></div>
             <div class="footer"><span>Bottom</span></div>
         </aside>
         """
         result = compile_html(html)
+        # 2-child margin-top: auto collapses cleanly to alignment: space-between.
+        self.assertIn("alignment: space-between;", result.code)
+        # 3+ child column keeps explicit vertical-stretch spacer + non-growing siblings pinned to 0.
         self.assertIn("Rectangle { vertical-stretch: 1; }", result.code)
         self.assertIn("vertical-stretch: 0;", result.code)
 
@@ -1995,6 +2017,203 @@ class TestRedundantPropertyElimination(unittest.TestCase):
         self.assertTrue(
             any(p.name == "placeholder-text" and p.value == "" for p in line_edit.properties)
         )
+
+
+class TestNativeFlexboxLayout(unittest.TestCase):
+    def test_selection_policy_flexbox_vs_box_layouts(self) -> None:
+        html = """
+        <style>
+            .simple-row { display: flex; gap: 8px; align-items: center; }
+            .simple-col { display: flex; flex-direction: column; }
+            .plain-block { padding: 4px; }
+            .wrapped { display: flex; flex-wrap: wrap; }
+            .wrap-rev { display: flex; flex-wrap: wrap-reverse; }
+            .row-rev { display: flex; flex-direction: row-reverse; }
+            .col-rev { display: flex; flex-direction: column-reverse; }
+            .align-cont { display: flex; flex-wrap: wrap; align-content: center; }
+            .diff-gaps { display: flex; row-gap: 4px; column-gap: 12px; }
+            .resp-dir { display: flex; flex-direction: row; }
+            @media (max-width: 600px) {
+                .resp-dir { flex-direction: column; }
+            }
+        </style>
+        <div class="simple-row"><span>A</span></div>
+        <div class="simple-col"><span>B</span></div>
+        <div class="plain-block"><span>C</span></div>
+        <div class="wrapped"><span>D</span></div>
+        <div class="wrap-rev"><span>E</span></div>
+        <div class="row-rev"><span>F</span></div>
+        <div class="col-rev"><span>G</span></div>
+        <div class="align-cont"><span>H</span></div>
+        <div class="diff-gaps"><span>I</span></div>
+        <div class="resp-dir"><span>J</span></div>
+        """
+        result = compile_html(html)
+        nodes = _walk_slint_nodes(result.slint_doc.children)
+        top_layouts = [n for n in result.slint_doc.children[0].children if isinstance(n, SlintNode)]
+        self.assertEqual(top_layouts[0].element, "HorizontalLayout")
+        self.assertEqual(top_layouts[1].element, "VerticalLayout")
+        self.assertEqual(top_layouts[2].element, "VerticalLayout")
+        for idx in range(3, 10):
+            self.assertEqual(top_layouts[idx].element, "FlexboxLayout", f"child {idx} expected FlexboxLayout")
+
+        # Verify flex-wrap polarity and redundant-default elimination on FlexboxLayout.
+        w_props = {p.name: p.value for p in top_layouts[3].properties}
+        self.assertNotIn("flex-wrap", w_props)  # Slint FlexboxLayout defaults to wrap
+        self.assertNotIn("flex-direction", w_props)  # defaults to row
+        self.assertNotIn("alignment", w_props)  # defaults to start
+        wr_props = {p.name: p.value for p in top_layouts[4].properties}
+        self.assertEqual(wr_props.get("flex-wrap"), "wrap-reverse")
+        rr_props = {p.name: p.value for p in top_layouts[5].properties}
+        self.assertEqual(rr_props.get("flex-direction"), "row-reverse")
+        self.assertEqual(rr_props.get("flex-wrap"), "no-wrap")  # CSS default preserved
+        ac_props = {p.name: p.value for p in top_layouts[7].properties}
+        self.assertEqual(ac_props.get("cross-axis-line-alignment"), "center")
+        dg_props = {p.name: p.value for p in top_layouts[8].properties}
+        self.assertEqual(dg_props.get("spacing-vertical"), "4px")
+        self.assertEqual(dg_props.get("spacing-horizontal"), "12px")
+        rd_props = {p.name: p.value for p in top_layouts[9].properties}
+        self.assertEqual(rd_props.get("flex-direction"), "root.width <= 600px ? column : row")
+        # Ensure child defaults are stripped cleanly
+        for n in nodes:
+            np = {p.name: p.value for p in n.properties}
+            self.assertNotEqual(np.get("cross-axis-self-alignment"), "auto")
+            self.assertNotEqual(np.get("layout-order"), "0")
+
+    def test_flex_flow_shorthands_basis_shrink_inline_flex_and_baseline(self) -> None:
+        html = """
+        <style>
+            .flow { display: flex; flex-flow: row-reverse wrap; }
+            .init { flex: initial; }
+            .auto { flex: auto; }
+            .none { flex: none; }
+            .grow-pct { flex: 1 0 40%; }
+            .fixed-shrink0 { flex: 0 0 120px; }
+            .custom-shrink { flex: 0 3 80px; }
+            .inl { display: inline-flex; }
+            .base-row { display: flex; align-items: baseline; }
+            .self-base { align-self: baseline; }
+            .nonwrap-ac { display: flex; flex-direction: row-reverse; align-content: center; }
+        </style>
+        <div class="flow">
+            <div class="init"><span>I</span></div>
+            <div class="auto"><span>A</span></div>
+            <div class="none"><span>N</span></div>
+            <div class="grow-pct"><span>G</span></div>
+            <div class="fixed-shrink0"><span>F</span></div>
+            <div class="custom-shrink"><span>C</span></div>
+            <div class="inl"><span>In</span></div>
+        </div>
+        <div class="base-row">
+            <span class="self-base">B</span>
+        </div>
+        <div class="nonwrap-ac"><span>W</span></div>
+        """
+        result = compile_html(html)
+        flow = next(
+            n for n in result.slint_doc.children[0].children
+            if isinstance(n, SlintNode) and n.element == "FlexboxLayout"
+        )
+        fp = {p.name: p.value for p in flow.properties}
+        self.assertEqual(fp.get("flex-direction"), "row-reverse")
+        self.assertNotIn("flex-wrap", fp)  # wrap is FlexboxLayout default
+        self.assertEqual(fp.get("alignment"), "stretch")  # items grow
+
+        children = [c for c in flow.children if isinstance(c, SlintNode)]
+        grow_pct = {p.name: p.value for p in children[3].properties}
+        self.assertEqual(grow_pct.get("horizontal-stretch"), "1")
+        self.assertEqual(grow_pct.get("min-width"), "40%")
+        fixed_s0 = {p.name: p.value for p in children[4].properties}
+        self.assertEqual(fixed_s0.get("preferred-width"), "120px")
+        self.assertEqual(fixed_s0.get("min-width"), "120px")
+        inl = {p.name: p.value for p in children[6].properties}
+        self.assertEqual(inl.get("horizontal-stretch"), "0")
+
+        msgs = [d.message for d in result.diagnostics]
+        self.assertTrue(any("flex-shrink (3)" in m for m in msgs))
+        self.assertTrue(any("align-items: baseline" in m for m in msgs))
+        self.assertTrue(any("align-self: baseline" in m for m in msgs))
+        self.assertTrue(any("align-content on non-wrapping" in m for m in msgs))
+
+    def test_conditional_growth_margin_clear_responsive_order_and_margin_hoisting(self) -> None:
+        html = """
+        <style>
+            .bar { display: flex; flex-direction: row; gap: 12px; }
+            .a { width: 100px; }
+            .b { margin-left: auto; width: 80px; }
+            .act { display: flex; flex-wrap: nowrap; gap: 8px; }
+            .inp { preferred-width: 200px; }
+            .btn { width: 90px; }
+            .ord { display: flex; }
+            .ord-item { order: 1; align-self: flex-end; margin-top: 6px; background: #fff; }
+            @media (max-width: 768px) {
+                .b { margin-left: 0; }
+                .act { flex-wrap: wrap; }
+                .inp { flex: 1; }
+                .ord-item { order: 3; align-self: center; }
+            }
+        </style>
+        <div class="bar">
+            <div class="a"><span>A</span></div>
+            <div class="b"><span>B</span></div>
+        </div>
+        <div class="act">
+            <input class="inp" type="text" />
+            <button class="btn">Ok</button>
+        </div>
+        <div class="ord">
+            <div class="ord-item"><span>O</span></div>
+        </div>
+        """
+        result = compile_html(html)
+        top = [c for c in result.slint_doc.children[0].children if isinstance(c, SlintNode)]
+        bar_p = {p.name: p.value for p in top[0].properties}
+        self.assertEqual(bar_p.get("alignment"), "root.width <= 768px ? start : space-between")
+
+        act = top[1]
+        self.assertEqual(act.element, "FlexboxLayout")
+        act_p = {p.name: p.value for p in act.properties}
+        self.assertEqual(act_p.get("flex-wrap"), "root.width <= 768px ? wrap : no-wrap")
+        # Avoid Taffy all-zero-stretch fallback on desktop when growth is conditional.
+        self.assertEqual(act_p.get("alignment"), "root.width <= 768px ? stretch : start")
+
+        # Margin wrapper + painted Rectangle hoist layout-order and cross-axis-self-alignment.
+        ord_cell = [c for c in top[2].children if isinstance(c, SlintNode)][0]
+        ord_p = {p.name: p.value for p in ord_cell.properties}
+        self.assertEqual(ord_p.get("layout-order"), "root.width <= 768px ? 3 : 1")
+        self.assertEqual(ord_p.get("cross-axis-self-alignment"), "root.width <= 768px ? center : end")
+
+    def test_grid_fallback_for_direction_flipping_container_with_wrapping_child(self) -> None:
+        html = """
+        <style>
+            .tb { display: flex; flex-direction: row; align-items: center; gap: 16px; }
+            .acts { display: flex; margin-left: auto; gap: 8px; }
+            @media (max-width: 768px) {
+                .tb { flex-direction: column; align-items: flex-start; }
+                .acts { margin-left: 0; width: 100%; flex-wrap: wrap; }
+            }
+        </style>
+        <header class="tb">
+            <div><span>Title</span></div>
+            <div class="acts"><button>A</button><button>B</button></div>
+        </header>
+        """
+        result = compile_html(html)
+        header = result.slint_doc.children[0].children[0]
+        self.assertEqual(header.element, "GridLayout")
+        self.assertTrue(any(n.element == "FlexboxLayout" for n in _walk_slint_nodes(header.children)))
+        self.assertTrue(
+            any("lowered to GridLayout" in d.message and d.level == "info" for d in result.diagnostics)
+        )
+
+        # Also verify PulseUI example uses FlexboxLayout for .toolbar-actions and GridLayout for .toolbar.
+        dash = compile_file(EXAMPLE_HTML)
+        dash_nodes = _walk_slint_nodes(dash.slint_doc.children)
+        flex_nodes = [n for n in dash_nodes if n.element == "FlexboxLayout"]
+        self.assertEqual(len(flex_nodes), 1)
+        fp = {p.name: p.value for p in flex_nodes[0].properties}
+        self.assertEqual(fp.get("flex-wrap"), "root.width <= 768px ? wrap : no-wrap")
+        self.assertEqual(fp.get("alignment"), "root.width <= 768px ? stretch : start")
 
 
 if __name__ == "__main__":
