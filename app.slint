@@ -914,6 +914,8 @@ export component App inherits Window {
                                 drop-shadow-color: #2563eb33;
                                 row: 0;
                                 col: 0;
+                                min-width: 0px;
+                                preferred-width: 0px;
                                 horizontal-stretch: 1;
                                 VerticalLayout {
                                     spacing: 8px;
@@ -964,6 +966,7 @@ export component App inherits Window {
                                             }
                                             Text {
                                                 text: "vs last month";
+                                                wrap: word-wrap;
                                                 font-family: "Inter";
                                                 font-size: 12px;
                                                 color: #dbeafe;
@@ -1006,6 +1009,8 @@ export component App inherits Window {
                                 drop-shadow-color: #0f172a0a;
                                 row: root.width <= 768px ? 1 : 0;
                                 col: root.width <= 768px ? 0 : 1;
+                                min-width: 0px;
+                                preferred-width: 0px;
                                 horizontal-stretch: 1;
                                 VerticalLayout {
                                     spacing: 8px;
@@ -1056,6 +1061,7 @@ export component App inherits Window {
                                             }
                                             Text {
                                                 text: "vs last month";
+                                                wrap: word-wrap;
                                                 font-family: "Inter";
                                                 font-size: 12px;
                                                 color: #64748b;
@@ -1076,6 +1082,8 @@ export component App inherits Window {
                                 drop-shadow-color: #0f172a0a;
                                 row: root.width <= 768px ? 2 : root.width <= 1024px ? 1 : 0;
                                 col: root.width <= 768px ? 0 : root.width <= 1024px ? 0 : 2;
+                                min-width: 0px;
+                                preferred-width: 0px;
                                 horizontal-stretch: 1;
                                 VerticalLayout {
                                     spacing: 8px;
@@ -1126,6 +1134,7 @@ export component App inherits Window {
                                             }
                                             Text {
                                                 text: "vs last month";
+                                                wrap: word-wrap;
                                                 font-family: "Inter";
                                                 font-size: 12px;
                                                 color: #64748b;
@@ -1146,6 +1155,8 @@ export component App inherits Window {
                                 drop-shadow-color: #0f172a0a;
                                 row: root.width <= 768px ? 3 : root.width <= 1024px ? 1 : 0;
                                 col: root.width <= 768px ? 0 : root.width <= 1024px ? 1 : 3;
+                                min-width: 0px;
+                                preferred-width: 0px;
                                 horizontal-stretch: 1;
                                 VerticalLayout {
                                     spacing: 8px;
@@ -1196,6 +1207,7 @@ export component App inherits Window {
                                             }
                                             Text {
                                                 text: "SLA target 99.9%";
+                                                wrap: word-wrap;
                                                 font-family: "Inter";
                                                 font-size: 12px;
                                                 color: #64748b;
@@ -1218,7 +1230,9 @@ export component App inherits Window {
                                 drop-shadow-color: #0f172a0a;
                                 row: 0;
                                 col: 0;
-                                horizontal-stretch: 1.55;
+                                min-width: 0px;
+                                preferred-width: 0px;
+                                horizontal-stretch: 1;
                                 VerticalLayout {
                                     padding: 20px;
                                     spacing: 14px;
@@ -1231,6 +1245,7 @@ export component App inherits Window {
                                             spacing: 2px;
                                             Text {
                                                 text: "Recent Activity";
+                                                wrap: word-wrap;
                                                 font-family: "Inter";
                                                 font-size: 15.2px;
                                                 font-weight: 700;
@@ -1287,18 +1302,18 @@ export component App inherits Window {
                                                     min-width: 0px;
                                                     Text {
                                                         text: "Enterprise plan upgraded by Northwind Labs";
+                                                        wrap: word-wrap;
                                                         font-family: "Inter";
                                                         font-size: 13.44px;
                                                         font-weight: 500;
                                                         color: #0f172a;
-                                                        wrap: word-wrap;
                                                     }
                                                     Text {
                                                         text: "Billing • +$1,400/mo recurring";
+                                                        wrap: word-wrap;
                                                         font-family: "Inter";
                                                         font-size: 11.84px;
                                                         color: #64748b;
-                                                        wrap: word-wrap;
                                                     }
                                                 }
                                                 Text {
@@ -1335,18 +1350,18 @@ export component App inherits Window {
                                                     min-width: 0px;
                                                     Text {
                                                         text: "Weekly digest dispatched to 3,420 subscribers";
+                                                        wrap: word-wrap;
                                                         font-family: "Inter";
                                                         font-size: 13.44px;
                                                         font-weight: 500;
                                                         color: #0f172a;
-                                                        wrap: word-wrap;
                                                     }
                                                     Text {
                                                         text: "Notifications • 99.2% delivered";
+                                                        wrap: word-wrap;
                                                         font-family: "Inter";
                                                         font-size: 11.84px;
                                                         color: #64748b;
-                                                        wrap: word-wrap;
                                                     }
                                                 }
                                                 Text {
@@ -1383,18 +1398,18 @@ export component App inherits Window {
                                                     min-width: 0px;
                                                     Text {
                                                         text: "API gateway latency dropped to 42ms p95";
+                                                        wrap: word-wrap;
                                                         font-family: "Inter";
                                                         font-size: 13.44px;
                                                         font-weight: 500;
                                                         color: #0f172a;
-                                                        wrap: word-wrap;
                                                     }
                                                     Text {
                                                         text: "Infrastructure • Down from 58ms";
+                                                        wrap: word-wrap;
                                                         font-family: "Inter";
                                                         font-size: 11.84px;
                                                         color: #64748b;
-                                                        wrap: word-wrap;
                                                     }
                                                 }
                                                 Text {
@@ -1430,18 +1445,18 @@ export component App inherits Window {
                                                 min-width: 0px;
                                                 Text {
                                                     text: "New webhook endpoint registered for billing";
+                                                    wrap: word-wrap;
                                                     font-family: "Inter";
                                                     font-size: 13.44px;
                                                     font-weight: 500;
                                                     color: #0f172a;
-                                                    wrap: word-wrap;
                                                 }
                                                 Text {
                                                     text: "Webhooks • Awaiting first retry check";
+                                                    wrap: word-wrap;
                                                     font-family: "Inter";
                                                     font-size: 11.84px;
                                                     color: #64748b;
-                                                    wrap: word-wrap;
                                                 }
                                             }
                                             Text {
@@ -1465,7 +1480,9 @@ export component App inherits Window {
                                 drop-shadow-color: #0f172a0a;
                                 row: root.width <= 1024px ? 1 : 0;
                                 col: root.width <= 1024px ? 0 : 1;
-                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                preferred-width: 0px;
+                                horizontal-stretch: root.width <= 1024px ? 1 : 0.645161;
                                 VerticalLayout {
                                     padding: 20px;
                                     spacing: 14px;
@@ -1478,6 +1495,7 @@ export component App inherits Window {
                                             spacing: 2px;
                                             Text {
                                                 text: "Service Health";
+                                                wrap: word-wrap;
                                                 font-family: "Inter";
                                                 font-size: 15.2px;
                                                 font-weight: 700;
@@ -1529,6 +1547,7 @@ export component App inherits Window {
                                                     alignment: space-between;
                                                     Text {
                                                         text: "API Gateway";
+                                                        wrap: word-wrap;
                                                         font-family: "Inter";
                                                         font-size: 13.12px;
                                                         font-weight: 500;
@@ -1557,6 +1576,7 @@ export component App inherits Window {
                                                     alignment: space-between;
                                                     Text {
                                                         text: "Auth Service";
+                                                        wrap: word-wrap;
                                                         font-family: "Inter";
                                                         font-size: 13.12px;
                                                         font-weight: 500;
@@ -1585,6 +1605,7 @@ export component App inherits Window {
                                                     alignment: space-between;
                                                     Text {
                                                         text: "Search Index";
+                                                        wrap: word-wrap;
                                                         font-family: "Inter";
                                                         font-size: 13.12px;
                                                         font-weight: 500;
@@ -1614,6 +1635,7 @@ export component App inherits Window {
                                                     alignment: space-between;
                                                     Text {
                                                         text: "Background Jobs";
+                                                        wrap: word-wrap;
                                                         font-family: "Inter";
                                                         font-size: 13.12px;
                                                         font-weight: 500;
@@ -1642,6 +1664,7 @@ export component App inherits Window {
                                                     alignment: space-between;
                                                     Text {
                                                         text: "Webhook Dispatcher";
+                                                        wrap: word-wrap;
                                                         font-family: "Inter";
                                                         font-size: 13.12px;
                                                         font-weight: 500;
@@ -1791,6 +1814,7 @@ export component App inherits Window {
                                                 alignment: start;
                                                 Text {
                                                     text: "Northwind Labs";
+                                                    wrap: word-wrap;
                                                     font-family: "Inter";
                                                     font-weight: 600;
                                                     color: #475569;
@@ -1873,6 +1897,7 @@ export component App inherits Window {
                                                 alignment: start;
                                                 Text {
                                                     text: "Acme Cloud";
+                                                    wrap: word-wrap;
                                                     font-family: "Inter";
                                                     font-weight: 600;
                                                     color: #475569;
@@ -1955,6 +1980,7 @@ export component App inherits Window {
                                                 alignment: start;
                                                 Text {
                                                     text: "Kestrel Systems";
+                                                    wrap: word-wrap;
                                                     font-family: "Inter";
                                                     font-weight: 600;
                                                     color: #475569;

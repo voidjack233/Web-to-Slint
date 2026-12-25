@@ -975,6 +975,7 @@ class _ConvertContext:
     helpers: set[str] = field(default_factory=set)
     warned_media: set[str] = field(default_factory=set)
     id_counter: int = 0
+    in_grid_cell: bool = False
 
     def next_id(self, prefix: str) -> str:
         self.id_counter += 1
@@ -983,7 +984,7 @@ class _ConvertContext:
 
 @dataclass
 class _GridTrack:
-    kind: Literal["fr", "px", "minmax", "auto"]
+    kind: Literal["fr", "px", "percent", "minmax", "auto", "min-content", "max-content"]
     value: str
     min_value: str | None = None
     max_value: str | None = None
@@ -1261,23 +1262,92 @@ def _split_top_level_spaces(text: str) -> list[str]:
     return tokens
 
 
+def _split_top_level_commas(text: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur or parts:
+        parts.append("".join(cur).strip())
+    return parts
+
+
+def _parse_fr_number(tok: str | None) -> float | None:
+    if not tok:
+        return None
+    s = tok.strip()
+    if not s.lower().endswith("fr"):
+        return None
+    num_str = s[:-2].strip()
+    if not num_str:
+        return 1.0
+    try:
+        val = float(num_str)
+    except ValueError:
+        return None
+    return val if val >= 0.0 else None
+
+
+def _format_stretch(val: float) -> str:
+    if val <= 0.0:
+        return "0"
+    if abs(val - round(val)) < 1e-6:
+        return str(int(round(val)))
+    return f"{val:.6f}".rstrip("0").rstrip(".")
+
+
+def _normalize_track_bound(tok: str) -> str:
+    s = tok.strip()
+    if s == "0":
+        return "0px"
+    return s
+
+
 def _parse_single_track(token: str) -> _GridTrack:
     tok = token.strip()
     low = tok.lower()
-    if low.endswith("fr"):
-        val = tok[:-2].strip() or "1"
-        return _GridTrack(kind="fr", value=val)
+    fr_num = _parse_fr_number(tok)
+    if fr_num is not None:
+        return _GridTrack(kind="fr", value=_format_stretch(fr_num))
     if low.startswith("minmax(") and low.endswith(")"):
         inner = tok[7:-1]
-        parts = [p.strip() for p in inner.split(",", 1)]
+        parts = _split_top_level_commas(inner)
         if len(parts) == 2:
             return _GridTrack(
-                kind="minmax", value=tok, min_value=parts[0], max_value=parts[1]
+                kind="minmax",
+                value=tok,
+                min_value=_normalize_track_bound(parts[0]),
+                max_value=_normalize_track_bound(parts[1]),
             )
+    if low.startswith("fit-content(") and low.endswith(")"):
+        bound = _normalize_track_bound(tok[12:-1])
+        return _GridTrack(
+            kind="minmax",
+            value=tok,
+            min_value="min-content",
+            max_value=bound,
+        )
+    if low == "min-content":
+        return _GridTrack(kind="min-content", value="min-content")
+    if low == "max-content":
+        return _GridTrack(kind="max-content", value="max-content")
     if low == "auto":
         return _GridTrack(kind="auto", value="auto")
-    if parse_px(tok) is not None or low.endswith("%"):
-        return _GridTrack(kind="px", value=tok)
+    if _is_percent(tok):
+        return _GridTrack(kind="percent", value=tok)
+    if parse_px(tok) is not None:
+        return _GridTrack(kind="px", value=_normalize_track_bound(tok))
     return _GridTrack(kind="auto", value=tok)
 
 
@@ -1287,13 +1357,31 @@ def _parse_grid_tracks(
     diagnostics: list[Diagnostic],
     tag_name: str,
 ) -> list[_GridTrack]:
+    stripped = template.strip()
+    low = stripped.lower()
+    if not stripped or low == "none":
+        return []
+    if "subgrid" in low:
+        diagnostics.append(
+            Diagnostic(
+                level="info",
+                message="grid subgrid is not natively supported; using implicit tracks",
+                tag=tag_name,
+            )
+        )
+        return []
+
     tracks: list[_GridTrack] = []
-    for tok in _split_top_level_spaces(template):
+    for tok in _split_top_level_spaces(stripped):
+        if tok.startswith("[") and tok.endswith("]"):
+            continue
         m = re.match(r"^repeat\(\s*([^,]+)\s*,\s*(.+)\s*\)$", tok, flags=re.IGNORECASE)
         if m:
             count_raw = m.group(1).strip().lower()
             inner_tracks = [
-                _parse_single_track(t) for t in _split_top_level_spaces(m.group(2))
+                _parse_single_track(t)
+                for t in _split_top_level_spaces(m.group(2))
+                if not (t.startswith("[") and t.endswith("]"))
             ]
             if count_raw.isdigit():
                 tracks.extend(inner_tracks * int(count_raw))
@@ -1314,6 +1402,120 @@ def _parse_grid_tracks(
         else:
             tracks.append(_parse_single_track(tok))
     return tracks
+
+
+def _track_fr_weight(track: _GridTrack) -> float:
+    if track.kind == "fr":
+        try:
+            return max(0.0, float(track.value))
+        except ValueError:
+            return 0.0
+    if track.kind == "minmax":
+        fr_v = _parse_fr_number(track.max_value)
+        if fr_v is not None:
+            return fr_v
+    return 0.0
+
+
+def _compute_track_cell_props(
+    tracks: list[_GridTrack],
+    track_index: int,
+    axis: Literal["h", "v"],
+    auto_tracks: list[_GridTrack] | None = None,
+    has_definite_axis_size: bool = False,
+) -> dict[str, str]:
+    extras = auto_tracks or []
+    if track_index < len(tracks):
+        track = tracks[track_index]
+    elif extras:
+        track = extras[(track_index - len(tracks)) % len(extras)]
+    else:
+        return {}
+
+    all_tracks = [*tracks, *extras]
+    max_fr = max((_track_fr_weight(t) for t in all_tracks), default=0.0)
+    has_any_fr = max_fr > 0.0
+
+    if axis == "h":
+        size_p, min_p, max_p, pref_p, stretch_p = (
+            "width",
+            "min-width",
+            "max-width",
+            "preferred-width",
+            "horizontal-stretch",
+        )
+    else:
+        size_p, min_p, max_p, pref_p, stretch_p = (
+            "height",
+            "min-height",
+            "max-height",
+            "preferred-height",
+            "vertical-stretch",
+        )
+
+    allow_zero_pref = (axis == "h") or has_definite_axis_size
+    out: dict[str, str] = {}
+
+    if track.kind == "fr":
+        fr_val = _track_fr_weight(track)
+        out[stretch_p] = _format_stretch(fr_val / max_fr) if max_fr > 0.0 else "1"
+        if allow_zero_pref:
+            out[min_p] = "0px"
+            out[pref_p] = "0px"
+    elif track.kind == "px":
+        out[size_p] = track.value
+        out[stretch_p] = "0"
+    elif track.kind == "percent":
+        out[size_p] = track.value
+        out[stretch_p] = "0"
+    elif track.kind == "minmax":
+        min_v = track.min_value or ""
+        max_v = track.max_value or ""
+        max_fr_v = _parse_fr_number(max_v)
+        min_is_px = parse_px(min_v) is not None
+        min_is_pct = _is_percent(min_v)
+        max_is_px = parse_px(max_v) is not None
+        max_is_pct = _is_percent(max_v)
+
+        if max_fr_v is not None:
+            out[stretch_p] = _format_stretch(max_fr_v / max_fr) if max_fr > 0.0 else "1"
+            if min_is_px:
+                out[min_p] = min_v
+                if axis == "h" or has_definite_axis_size:
+                    out[pref_p] = min_v
+            elif min_is_pct:
+                out[pref_p] = min_v
+            elif min_v.lower() in ("auto", "min-content") and allow_zero_pref:
+                out[pref_p] = "0px"
+        elif max_is_px or max_is_pct:
+            if min_is_px:
+                out[min_p] = min_v
+            if max_is_px:
+                out[max_p] = max_v
+                if min_v.lower() == "min-content" and axis == "h":
+                    out[pref_p] = "0px"
+                else:
+                    out[pref_p] = max_v
+            else:
+                out[pref_p] = max_v
+            out[stretch_p] = "0" if has_any_fr else "1"
+        else:
+            if min_is_px:
+                out[min_p] = min_v
+            elif min_is_pct:
+                out[pref_p] = min_v
+            out[stretch_p] = "0" if has_any_fr else "1"
+    elif track.kind == "auto":
+        if has_any_fr:
+            out[stretch_p] = "0"
+    elif track.kind == "min-content":
+        out[stretch_p] = "0"
+        if axis == "h":
+            out[pref_p] = "0px"
+    elif track.kind == "max-content":
+        out[stretch_p] = "0"
+
+    return out
 
 
 def _parse_span_spec(
@@ -1373,15 +1575,31 @@ def _parse_span_spec(
 def _compute_grid_placements(
     children: list[IRNode],
     col_count: int,
+    row_count: int = 0,
+    auto_flow: str = "row",
+    child_style_overrides: dict[int, dict[str, str]] | None = None,
 ) -> list[_GridPlacement]:
     cols = max(1, col_count)
+    rows = max(1, row_count) if row_count > 0 else 0
+    flow_low = auto_flow.strip().lower()
+    is_col_flow = "column" in flow_low
+    is_dense = "dense" in flow_low
     occupied: set[tuple[int, int]] = set()
     cursor_row = 0
     cursor_col = 0
     placements: list[_GridPlacement] = []
 
-    for child in children:
+    def _fits(r0: int, c0: int, rspan: int, cspan: int) -> bool:
+        return not any(
+            (r0 + dr, c0 + dc) in occupied
+            for dr in range(rspan)
+            for dc in range(cspan)
+        )
+
+    for idx, child in enumerate(children):
         cs = child.styles
+        if child_style_overrides and idx in child_style_overrides:
+            cs = {**cs, **child_style_overrides[idx]}
         col_start, colspan = _parse_span_spec(
             cs.get("grid-column"),
             cs.get("grid-column-start"),
@@ -1392,48 +1610,56 @@ def _compute_grid_placements(
             cs.get("grid-row"),
             cs.get("grid-row-start"),
             cs.get("grid-row-end"),
-            0,
+            rows,
         )
-        colspan = min(colspan, cols)
+        if not is_col_flow or col_count > 0:
+            colspan = min(colspan, cols)
+        if is_col_flow and rows > 0:
+            rowspan = min(rowspan, rows)
 
         if col_start is not None and row_start is not None:
             r, c = row_start, col_start
         elif col_start is not None:
-            r = cursor_row
+            r = 0 if is_dense else cursor_row
             c = col_start
-            while any(
-                (r + dr, c + dc) in occupied
-                for dr in range(rowspan)
-                for dc in range(colspan)
-            ):
+            while not _fits(r, c, rowspan, colspan):
                 r += 1
         elif row_start is not None:
             r = row_start
             c = 0
-            while c + colspan <= cols and any(
-                (r + dr, c + dc) in occupied
-                for dr in range(rowspan)
-                for dc in range(colspan)
-            ):
+            while not _fits(r, c, rowspan, colspan):
                 c += 1
+        elif is_col_flow:
+            max_rows = rows if rows > 0 else max(1, len(children))
+            r, c = (0, 0) if is_dense else (cursor_row, cursor_col)
+            while True:
+                if r + rowspan > max_rows:
+                    c += 1
+                    r = 0
+                if _fits(r, c, rowspan, colspan):
+                    break
+                r += 1
+            if not is_dense:
+                cursor_row = r + rowspan
+                cursor_col = c
+                if cursor_row >= max_rows:
+                    cursor_col += 1
+                    cursor_row = 0
         else:
-            r, c = cursor_row, cursor_col
+            r, c = (0, 0) if is_dense else (cursor_row, cursor_col)
             while True:
                 if c + colspan > cols:
                     r += 1
                     c = 0
-                if not any(
-                    (r + dr, c + dc) in occupied
-                    for dr in range(rowspan)
-                    for dc in range(colspan)
-                ):
+                if _fits(r, c, rowspan, colspan):
                     break
                 c += 1
-            cursor_row = r
-            cursor_col = c + colspan
-            if cursor_col >= cols:
-                cursor_row += 1
-                cursor_col = 0
+            if not is_dense:
+                cursor_row = r
+                cursor_col = c + colspan
+                if cursor_col >= cols:
+                    cursor_row += 1
+                    cursor_col = 0
 
         for dr in range(rowspan):
             for dc in range(colspan):
@@ -2220,8 +2446,23 @@ class SlintConverter:
         ctx: _ConvertContext,
     ) -> SlintNode:
         styles = node.styles
+        _PLACEMENT_KEYS = (
+            "grid-column",
+            "grid-row",
+            "grid-column-start",
+            "grid-column-end",
+            "grid-row-start",
+            "grid-row-end",
+        )
         col_template = styles.get("grid-template-columns", "")
         row_template = styles.get("grid-template-rows", "")
+        auto_col_template = styles.get("grid-auto-columns", "")
+        auto_row_template = styles.get("grid-auto-rows", "")
+        auto_flow = styles.get("grid-auto-flow", "row")
+        has_definite_height = bool(
+            styles.get("height") and styles["height"].strip().lower() != "auto"
+        )
+
         col_tracks = (
             _parse_grid_tracks(col_template, len(flow_children), ctx.diagnostics, node.tag)
             if col_template
@@ -2232,67 +2473,283 @@ class SlintConverter:
             if row_template
             else []
         )
+        auto_col_tracks = (
+            _parse_grid_tracks(
+                auto_col_template, len(flow_children), ctx.diagnostics, node.tag
+            )
+            if auto_col_template
+            else []
+        )
+        auto_row_tracks = (
+            _parse_grid_tracks(
+                auto_row_template, len(flow_children), ctx.diagnostics, node.tag
+            )
+            if auto_row_template
+            else []
+        )
 
         has_child_placement = any(
-            any(
-                k in c.styles
-                for k in (
-                    "grid-column",
-                    "grid-row",
-                    "grid-column-start",
-                    "grid-column-end",
-                    "grid-row-start",
-                    "grid-row-end",
-                )
-            )
-            for c in flow_children
+            any(k in c.styles for k in _PLACEMENT_KEYS) for c in flow_children
         )
-        responsive_grids = [
-            (
-                cond,
-                _parse_grid_tracks(
-                    rs["grid-template-columns"], len(flow_children), ctx.diagnostics, node.tag
-                ),
-            )
-            for cond, rs in responsive
-            if "grid-template-columns" in rs
-        ]
 
-        # Keep plain GridLayout when no templates, placements, or responsive grids are used.
-        if not col_tracks and not row_tracks and not has_child_placement and not responsive_grids:
-            return SlintNode(
-                element="GridLayout",
-                properties=layout_props,
-                children=[
+        # Collect ordered unique responsive conditions affecting grid layout or child placement.
+        _GRID_KEYS = (
+            "grid-template-columns",
+            "grid-template-rows",
+            "grid-auto-columns",
+            "grid-auto-rows",
+            "grid-auto-flow",
+            "height",
+        )
+        resp_cond_order: list[str] = []
+        resp_container_styles: dict[str, dict[str, str]] = {}
+        for cond, rs in responsive:
+            if any(k in rs for k in _GRID_KEYS):
+                if cond not in resp_container_styles:
+                    resp_cond_order.append(cond)
+                    resp_container_styles[cond] = {}
+                resp_container_styles[cond].update(rs)
+
+        resp_child_styles: dict[str, dict[int, dict[str, str]]] = {}
+        for idx, child in enumerate(flow_children):
+            for raw_cond, crs in child.responsive_styles:
+                if not any(k in crs for k in _PLACEMENT_KEYS):
+                    continue
+                slint_cond = media_condition_to_slint(raw_cond)
+                if slint_cond is None:
+                    continue
+                if slint_cond not in resp_child_styles:
+                    resp_child_styles[slint_cond] = {}
+                if slint_cond not in resp_cond_order:
+                    resp_cond_order.append(slint_cond)
+                resp_child_styles[slint_cond].setdefault(idx, {}).update(crs)
+
+        # Keep plain GridLayout when no templates, auto tracks, placements, or responsive grids are used.
+        if (
+            not col_tracks
+            and not row_tracks
+            and not auto_col_tracks
+            and not auto_row_tracks
+            and not has_child_placement
+            and not resp_cond_order
+            and "column" not in auto_flow.lower()
+        ):
+            prev_in_grid = ctx.in_grid_cell
+            ctx.in_grid_cell = True
+            try:
+                plain_children = [
                     item
                     for child in flow_children
                     for item in self._convert_node(child, ctx)
-                ],
+                ]
+            finally:
+                ctx.in_grid_cell = prev_in_grid
+            return SlintNode(
+                element="GridLayout",
+                properties=layout_props,
+                children=plain_children,
             )
 
-        base_col_count = len(col_tracks) if col_tracks else max(1, len(flow_children))
-        base_placements = _compute_grid_placements(flow_children, base_col_count)
-        resp_placements = [
-            (cond, _compute_grid_placements(flow_children, len(tracks) or 1))
-            for cond, tracks in responsive_grids
-        ]
+        base_col_count = len(col_tracks) if col_tracks else (
+            1 if row_tracks and "column" in auto_flow.lower() else max(1, len(flow_children))
+        )
+        base_placements = _compute_grid_placements(
+            flow_children,
+            base_col_count,
+            row_count=len(row_tracks),
+            auto_flow=auto_flow,
+        )
+
+        # Precompute per-breakpoint tracks & placements (inheriting earlier overrides).
+        resp_states: list[
+            tuple[
+                str,
+                list[_GridTrack],
+                list[_GridTrack],
+                list[_GridTrack],
+                list[_GridTrack],
+                bool,
+                list[_GridPlacement],
+            ]
+        ] = []
+        cur_col_tracks = col_tracks
+        cur_row_tracks = row_tracks
+        cur_auto_cols = auto_col_tracks
+        cur_auto_rows = auto_row_tracks
+        cur_auto_flow = auto_flow
+        cur_def_h = has_definite_height
+        cur_child_over: dict[int, dict[str, str]] = {}
+
+        for cond in resp_cond_order:
+            rs = resp_container_styles.get(cond, {})
+            if "grid-template-columns" in rs:
+                cur_col_tracks = _parse_grid_tracks(
+                    rs["grid-template-columns"], len(flow_children), ctx.diagnostics, node.tag
+                )
+            if "grid-template-rows" in rs:
+                cur_row_tracks = _parse_grid_tracks(
+                    rs["grid-template-rows"], len(flow_children), ctx.diagnostics, node.tag
+                )
+            if "grid-auto-columns" in rs:
+                cur_auto_cols = _parse_grid_tracks(
+                    rs["grid-auto-columns"], len(flow_children), ctx.diagnostics, node.tag
+                )
+            if "grid-auto-rows" in rs:
+                cur_auto_rows = _parse_grid_tracks(
+                    rs["grid-auto-rows"], len(flow_children), ctx.diagnostics, node.tag
+                )
+            if "grid-auto-flow" in rs:
+                cur_auto_flow = rs["grid-auto-flow"]
+            if "height" in rs:
+                cur_def_h = rs["height"].strip().lower() != "auto"
+            if cond in resp_child_styles:
+                for c_idx, c_rs in resp_child_styles[cond].items():
+                    cur_child_over.setdefault(c_idx, {}).update(c_rs)
+
+            r_col_count = len(cur_col_tracks) if cur_col_tracks else (
+                1
+                if cur_row_tracks and "column" in cur_auto_flow.lower()
+                else max(1, len(flow_children))
+            )
+            r_placements = _compute_grid_placements(
+                flow_children,
+                r_col_count,
+                row_count=len(cur_row_tracks),
+                auto_flow=cur_auto_flow,
+                child_style_overrides=cur_child_over,
+            )
+            resp_states.append(
+                (
+                    cond,
+                    cur_col_tracks,
+                    cur_row_tracks,
+                    cur_auto_cols,
+                    cur_auto_rows,
+                    cur_def_h,
+                    r_placements,
+                )
+            )
+
+        def _apply_axis_track_props(
+            cell: SlintNode,
+            axis: Literal["h", "v"],
+            base_props: dict[str, str],
+            resp_props_list: list[tuple[str, dict[str, str]]],
+        ) -> None:
+            if axis == "h":
+                size_p, min_p, max_p, pref_p, stretch_p, root_max = (
+                    "width",
+                    "min-width",
+                    "max-width",
+                    "preferred-width",
+                    "horizontal-stretch",
+                    "root.width",
+                )
+            else:
+                size_p, min_p, max_p, pref_p, stretch_p, root_max = (
+                    "height",
+                    "min-height",
+                    "max-height",
+                    "preferred-height",
+                    "vertical-stretch",
+                    "root.height",
+                )
+
+            all_dicts = [base_props, *(d for _, d in resp_props_list)]
+            if not any(all_dicts):
+                return
+
+            has_size = any(size_p in d for d in all_dicts)
+            has_other = any(
+                any(k in d for k in (min_p, max_p, pref_p)) for d in all_dicts
+            )
+            cell_has_other = any(
+                _get_prop_value(cell, k) is not None
+                for k in (min_p, max_p, stretch_p)
+            )
+
+            # Avoid mixing fixed width/height with min/max/preferred across breakpoints.
+            if has_size and (has_other or cell_has_other):
+                def _expand_fixed(d: dict[str, str]) -> dict[str, str]:
+                    out = dict(d)
+                    if size_p in out:
+                        v = out.pop(size_p)
+                        out.setdefault(min_p, v)
+                        out.setdefault(max_p, v)
+                        out.setdefault(pref_p, v)
+                    return out
+
+                base_props = _expand_fixed(base_props)
+                resp_props_list = [(c, _expand_fixed(d)) for c, d in resp_props_list]
+                all_dicts = [base_props, *(d for _, d in resp_props_list)]
+
+            defaults = {
+                size_p: "0px",
+                min_p: "0px",
+                max_p: root_max,
+                pref_p: "0px",
+                stretch_p: "1",
+            }
+            for prop_name in (size_p, min_p, max_p, pref_p, stretch_p):
+                if not any(prop_name in d for d in all_dicts):
+                    continue
+                if _get_prop_value(cell, prop_name) is not None:
+                    continue
+                if prop_name == size_p and (
+                    _get_prop_value(cell, min_p) is not None
+                    or _get_prop_value(cell, max_p) is not None
+                    or (
+                        _get_prop_value(cell, stretch_p) not in (None, "0", "0.0")
+                    )
+                ):
+                    continue
+                # If only a responsive state specifies fixed size without a base size, skip fabricating 0px.
+                if prop_name == size_p and size_p not in base_props:
+                    continue
+                # If a track sets percent min/max on an axis that doesn't mix with px, keep types compatible.
+                b_val = base_props.get(prop_name, defaults[prop_name])
+                overrides = [
+                    (c, d.get(prop_name, defaults[prop_name]))
+                    for c, d in resp_props_list
+                ]
+                # Guard percent vs non-percent type compatibility in Slint ternaries.
+                if prop_name in _LENGTH_LIKE_SLINT_PROPS and overrides:
+                    all_vals = [b_val, *(v for _, v in overrides)]
+                    if any(_is_percent(v) for v in all_vals) and any(
+                        not _is_percent(v) for v in all_vals
+                    ):
+                        b_val = _resolve_percent_for_length(b_val, prop_name)
+                        overrides = [
+                            (c, _resolve_percent_for_length(v, prop_name))
+                            for c, v in overrides
+                        ]
+                final_val = _build_ternary(b_val, overrides) if overrides else b_val
+                _set_or_replace_prop(cell, SlintProperty(prop_name, final_val, "raw"))
 
         grid_children: list[SlintNode | SlintComment] = []
+        prev_in_grid = ctx.in_grid_cell
         for idx, child in enumerate(flow_children):
-            rendered = self._convert_node(child, ctx)
+            ctx.in_grid_cell = True
+            try:
+                rendered = self._convert_node(child, ctx)
+            finally:
+                ctx.in_grid_cell = prev_in_grid
             if not rendered:
                 continue
             if len(rendered) == 1 and isinstance(rendered[0], SlintNode):
                 cell = rendered[0]
                 bp = base_placements[idx]
                 row_overrides = [
-                    (cond, str(pl[idx].row)) for cond, pl in resp_placements
+                    (cond, str(pl[idx].row)) for cond, *_, pl in resp_states
                 ]
                 col_overrides = [
-                    (cond, str(pl[idx].col)) for cond, pl in resp_placements
+                    (cond, str(pl[idx].col)) for cond, *_, pl in resp_states
                 ]
                 colspan_overrides = [
-                    (cond, str(pl[idx].colspan)) for cond, pl in resp_placements
+                    (cond, str(pl[idx].colspan)) for cond, *_, pl in resp_states
+                ]
+                rowspan_overrides = [
+                    (cond, str(pl[idx].rowspan)) for cond, *_, pl in resp_states
                 ]
 
                 _set_or_replace_prop(
@@ -2312,49 +2769,65 @@ class SlintConverter:
                             "raw",
                         ),
                     )
-                if bp.rowspan > 1:
+                if bp.rowspan > 1 or any(val != "1" for _, val in rowspan_overrides):
                     _set_or_replace_prop(
-                        cell, SlintProperty("rowspan", str(bp.rowspan), "raw")
+                        cell,
+                        SlintProperty(
+                            "rowspan",
+                            _build_ternary(str(bp.rowspan), rowspan_overrides),
+                            "raw",
+                        ),
                     )
 
-                # Apply column track sizing on single-column cells.
-                if bp.colspan == 1 and bp.col < len(col_tracks):
-                    track = col_tracks[bp.col]
-                    if track.kind == "fr" and _get_prop_value(cell, "horizontal-stretch") is None:
-                        _set_or_replace_prop(
-                            cell, SlintProperty("horizontal-stretch", track.value, "raw")
+                # Column track sizing across base + @media overrides (single-column cells).
+                base_col_props = (
+                    _compute_track_cell_props(
+                        col_tracks, bp.col, "h", auto_tracks=auto_col_tracks
+                    )
+                    if bp.colspan == 1
+                    else {}
+                )
+                resp_col_props = [
+                    (
+                        cond,
+                        _compute_track_cell_props(
+                            r_cols, pl[idx].col, "h", auto_tracks=r_acols
                         )
-                    elif track.kind == "px" and _get_prop_value(cell, "width") is None:
-                        _set_or_replace_prop(cell, SlintProperty("width", track.value, "raw"))
-                    elif track.kind == "minmax":
-                        if track.min_value and _get_prop_value(cell, "min-width") is None:
-                            _set_or_replace_prop(
-                                cell, SlintProperty("min-width", track.min_value, "raw")
-                            )
-                        if track.max_value and track.max_value.lower().endswith("fr"):
-                            stretch = track.max_value[:-2].strip() or "1"
-                            if _get_prop_value(cell, "horizontal-stretch") is None:
-                                _set_or_replace_prop(
-                                    cell,
-                                    SlintProperty("horizontal-stretch", stretch, "raw"),
-                                )
+                        if pl[idx].colspan == 1
+                        else {},
+                    )
+                    for cond, r_cols, _, r_acols, _, _, pl in resp_states
+                ]
+                _apply_axis_track_props(cell, "h", base_col_props, resp_col_props)
 
-                # Apply row track sizing on single-row cells.
-                if bp.rowspan == 1 and bp.row < len(row_tracks):
-                    rtrack = row_tracks[bp.row]
-                    if rtrack.kind == "fr" and _get_prop_value(cell, "vertical-stretch") is None:
-                        _set_or_replace_prop(
-                            cell, SlintProperty("vertical-stretch", rtrack.value, "raw")
+                # Row track sizing across base + @media overrides (single-row cells).
+                base_row_props = (
+                    _compute_track_cell_props(
+                        row_tracks,
+                        bp.row,
+                        "v",
+                        auto_tracks=auto_row_tracks,
+                        has_definite_axis_size=has_definite_height,
+                    )
+                    if bp.rowspan == 1
+                    else {}
+                )
+                resp_row_props = [
+                    (
+                        cond,
+                        _compute_track_cell_props(
+                            r_rows,
+                            pl[idx].row,
+                            "v",
+                            auto_tracks=r_arows,
+                            has_definite_axis_size=r_def_h,
                         )
-                    elif rtrack.kind == "px" and _get_prop_value(cell, "height") is None:
-                        _set_or_replace_prop(
-                            cell, SlintProperty("height", rtrack.value, "raw")
-                        )
-                    elif rtrack.kind == "minmax":
-                        if rtrack.min_value and _get_prop_value(cell, "min-height") is None:
-                            _set_or_replace_prop(
-                                cell, SlintProperty("min-height", rtrack.min_value, "raw")
-                            )
+                        if pl[idx].rowspan == 1
+                        else {},
+                    )
+                    for cond, _, r_rows, _, r_arows, r_def_h, pl in resp_states
+                ]
+                _apply_axis_track_props(cell, "v", base_row_props, resp_row_props)
 
                 grid_children.append(cell)
             else:
@@ -2492,8 +2965,29 @@ class SlintConverter:
             layout_props = [
                 p
                 for p in layout_props
-                if p.name not in ("cross-axis-alignment", "cross-axis-line-alignment")
+                if p.name
+                not in ("alignment", "cross-axis-alignment", "cross-axis-line-alignment")
             ]
+            if is_grid:
+                for unsupported_prop in (
+                    "justify-content",
+                    "align-items",
+                    "align-content",
+                    "justify-items",
+                    "place-items",
+                    "grid-template-areas",
+                ):
+                    if unsupported_prop in styles:
+                        ctx.diagnostics.append(
+                            Diagnostic(
+                                level="info",
+                                message=(
+                                    f"{unsupported_prop} on CSS Grid container <{node.tag}> "
+                                    "has no direct Slint GridLayout equivalent"
+                                ),
+                                tag=node.tag,
+                            )
+                        )
             if grid_fallback_for_wrapping:
                 ctx.diagnostics.append(
                     Diagnostic(
@@ -3563,6 +4057,19 @@ class SlintConverter:
             text_css = self._collect_css_props(
                 node.styles, "text", responsive=resp, ctx=ctx, tag_name=node.tag
             )
+            if (
+                ctx.in_grid_cell
+                and not spec.get("preserve_whitespace")
+                and node.styles.get("white-space", "").strip().lower() not in ("nowrap", "pre")
+                and not any(p.name == "wrap" for p in props)
+                and not any(p.name == "wrap" for p in text_css)
+            ):
+                raw_text_for_wrap = _apply_text_transform(
+                    node.text, node.styles.get("text-transform")
+                )
+                if " " in raw_text_for_wrap:
+                    insert_at = 1 if props and props[0].name == "text" else len(props)
+                    props.insert(insert_at, SlintProperty("wrap", "word-wrap", "raw"))
             props, text_css = _merge_text_wrap_props(props, text_css)
             props.extend(text_css)
 
@@ -3902,13 +4409,41 @@ class SlintConverter:
         ctx: _ConvertContext,
         responsive: list[tuple[str, dict[str, str]]] | None = None,
     ) -> list[SlintNode]:
+        layout_props = self._collect_css_props(
+            node.styles, "layout", responsive=responsive
+        )
+        if node.styles.get("border-collapse", "").strip().lower() == "collapse":
+            layout_props = [
+                p
+                for p in layout_props
+                if p.name not in ("spacing", "spacing-horizontal", "spacing-vertical")
+            ]
+        children = self._convert_children(node, ctx)
+        if node.styles.get("table-layout", "").strip().lower() == "fixed":
+            for item in children:
+                if isinstance(item, SlintNode) and item.element == "Row":
+                    for cell in item.children:
+                        if isinstance(cell, SlintNode) and cell.element == "Rectangle":
+                            if (
+                                _get_prop_value(cell, "width") is None
+                                and _get_prop_value(cell, "min-width") is None
+                            ):
+                                _set_or_replace_prop(
+                                    cell, SlintProperty("min-width", "0px", "raw")
+                                )
+                                _set_or_replace_prop(
+                                    cell, SlintProperty("preferred-width", "0px", "raw")
+                                )
+                                if _get_prop_value(cell, "horizontal-stretch") is None:
+                                    _set_or_replace_prop(
+                                        cell,
+                                        SlintProperty("horizontal-stretch", "1", "raw"),
+                                    )
         return [
             SlintNode(
                 element="GridLayout",
-                properties=self._collect_css_props(
-                    node.styles, "layout", responsive=responsive
-                ),
-                children=self._convert_children(node, ctx),
+                properties=layout_props,
+                children=children,
             )
         ]
 
@@ -3981,6 +4516,11 @@ class SlintConverter:
                 node.text, node.styles.get("text-transform")
             )
             text_props: list[SlintProperty] = [SlintProperty("text", raw_text, "string")]
+            if (
+                node.styles.get("white-space", "").strip().lower() not in ("nowrap", "pre")
+                and " " in raw_text
+            ):
+                text_props.append(SlintProperty("wrap", "word-wrap", "raw"))
             if "font-family" in node.styles:
                 primary_font = _extract_primary_font(node.styles["font-family"])
                 if primary_font:

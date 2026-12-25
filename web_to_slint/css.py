@@ -591,6 +591,13 @@ def expand_shorthands(styles: dict[str, str]) -> dict[str, str]:
             expanded.setdefault("margin-bottom", bottom)
             expanded.setdefault("margin-left", left)
 
+    if "grid-gap" in expanded:
+        expanded.setdefault("gap", expanded.pop("grid-gap"))
+    if "grid-row-gap" in expanded:
+        expanded.setdefault("row-gap", expanded.pop("grid-row-gap"))
+    if "grid-column-gap" in expanded:
+        expanded.setdefault("column-gap", expanded.pop("grid-column-gap"))
+
     if "gap" in expanded:
         parts = expanded["gap"].split()
         if len(parts) == 2:
@@ -775,6 +782,38 @@ def _normalize_calc_term(
     return _normalize_single_length(prop, term, root_font_size, ref_fs, ref_fs)
 
 
+_GRID_TRACK_LEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])([+-]?(?:\d+(?:\.\d*)?|\.\d+))(rem|em|pt)\b",
+    flags=re.IGNORECASE,
+)
+
+_GRID_TEMPLATE_PROPERTIES = {
+    "grid-template-columns",
+    "grid-template-rows",
+    "grid-auto-rows",
+    "grid-auto-columns",
+}
+
+
+def _normalize_grid_track_lengths(
+    value: str,
+    root_font_size: float,
+    current_font_size: float,
+) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        num = float(match.group(1))
+        unit = match.group(2).lower()
+        if unit == "rem":
+            return _fmt_px(num * root_font_size)
+        if unit == "em":
+            return _fmt_px(num * current_font_size)
+        if unit == "pt":
+            return _fmt_px(num * (4.0 / 3.0))
+        return match.group(0)
+
+    return _GRID_TRACK_LEN_RE.sub(_repl, value)
+
+
 def normalize_length_values(
     styles: dict[str, str],
     root_font_size: float = 16.0,
@@ -786,6 +825,10 @@ def normalize_length_values(
         if prop in _LENGTH_PROPERTIES:
             result[prop] = _normalize_single_length(
                 prop, val, root_font_size, current_font_size, parent_font_size
+            )
+        elif prop in _GRID_TEMPLATE_PROPERTIES:
+            result[prop] = _normalize_grid_track_lengths(
+                val, root_font_size, current_font_size
             )
         else:
             result[prop] = val

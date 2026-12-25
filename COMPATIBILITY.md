@@ -60,14 +60,32 @@ Legend:
 | Feature | Status | Slint Translation / Notes |
 | --- | --- | --- |
 | `display: grid` | Supported (Exact) | Native `GridLayout` |
-| `grid-template-columns`, `grid-template-rows` (`fr`, `px`, `minmax`, `auto`, `repeat(N, ...)`) | Approximated | Per-cell `horizontal-stretch`/`vertical-stretch`, `width`/`height`, `min-width`/`min-height` (no independent row/column track sizing API in Slint `GridLayout`) |
-| `repeat(auto-fit \| auto-fill, minmax(...))` | Approximated | Fixed column count inferred + `info` diagnostic |
-| `grid-column`, `grid-row`, `*-start`, `*-end` (`k`, `span N`, `start / end`, `1 / -1`) | Supported (Exact) | 0-based `row`, `col`, `rowspan`, `colspan` with auto-placement cursor |
-| Responsive `grid-template-columns` in `@media` | Supported (Exact) | Reactive ternary `row:`, `col:`, `colspan:` bindings |
+| `grid-template-columns`, `grid-template-rows` (`fr`, `px`/`rem`/`em`/`pt`, `%`, `auto`, `min-content`, `max-content`, `repeat(N, ...)`) | Supported / Approximated | Per-cell sizing on `GridLayout`: `fr` weights normalized by `max_fr` (working around Slint 1.19.1's `stretch <= 1.0` clamp) with `min-width: 0px` and `preferred-width: 0px` for equal/shrinkable columns; `%` uses `width`/`height: N%` (Slint lowers to `min_percent`/`max_percent`); `rem`/`em`/`pt` normalized to `px`; bracketed line names skipped |
+| `minmax(min, max)` & `fit-content(X)` | Approximated | Static `px` min/max mapped to `min-*`/`max-*`/`preferred-*`; `minmax(min, Xfr)` uses normalized stretch with `min` floor; `%` bounds inside `minmax()` approximated via `preferred-*` (Slint rejects `%` on `min-*`/`max-*`) |
+| `repeat(auto-fit \| auto-fill, ...)` | Approximated | Fixed column count inferred (`1..=4`) + `info` diagnostic |
+| `grid-auto-rows`, `grid-auto-columns` | Supported / Approximated | Applied cyclically to implicit tracks beyond explicit templates |
+| `grid-auto-flow` (`row`, `column`, `dense`, `row dense`, `column dense`) | Supported (Exact) | Placement algorithm packs along row/column axis and backfills gaps in `dense` mode |
+| `gap`, `row-gap`, `column-gap`, `grid-gap`, `grid-row-gap`, `grid-column-gap` | Supported (Exact) | Native `spacing`, `spacing-vertical`, `spacing-horizontal` on `GridLayout` |
+| `grid-column`, `grid-row`, `*-start`, `*-end` (`k`, `span N`, `start / end`, `1 / -1`, negative lines) | Supported (Exact) | 0-based `row`, `col`, `rowspan`, `colspan` with auto-placement cursor |
+| Responsive grid templates, auto tracks, auto-flow & child placement in `@media` | Supported (Exact) | Reactive ternary `row:`, `col:`, `colspan:`, `rowspan:`, and merged track-sizing properties (converting mixed fixed/flexible tracks to `min-*`/`max-*`/`preferred-*`/`*-stretch`) |
+| Multi-word text inside grid cells | Supported | Defaults non-`nowrap`/`pre` multi-word `Text` leaves inside grid cells to `wrap: word-wrap` so shrunk columns wrap instead of overflowing borders |
+| `justify-content`, `align-items`, `align-content`, `justify-items`, `place-items`, `grid-template-areas`, `subgrid` | Unsupported | Stripped from `GridLayout` (not supported by Slint `GridLayout`) + `info` diagnostic |
 
-**Remaining Grid & Table Limitations (next phase):**
-- `GridLayout` cells inherit intrinsic minimum widths from unwrappable content, so 4-column HTML tables (`<table>`) do not horizontally scroll or collapse on narrow mobile viewports (e.g. `390px`).
-- `grid-auto-flow`, `grid-template-areas`, and true CSS `minmax(min, max)` track clamping across resizes are not yet modeled.
+## HTML Tables
+
+| Feature | Status | Slint Translation / Notes |
+| --- | --- | --- |
+| `table`, `thead`/`tbody`/`tfoot`, `tr`, `th`, `td` (`colspan`/`rowspan`) | Supported | Native `GridLayout` + `Row` + `Rectangle` cells with side-border dividers and padding |
+| `border-collapse: collapse` | Supported | Suppresses default inter-cell `spacing: 4px` (collapses to `0px`) |
+| `table-layout: fixed` | Approximated | Gives un-sized cells `min-width: 0px; preferred-width: 0px; horizontal-stretch: 1` for equal/shrinkable columns |
+| Table cell text wrapping | Supported | Multi-word direct text cells default to `wrap: word-wrap` (unless `white-space: nowrap` or `pre`) so narrow viewports (e.g. `390px`) wrap instead of overflowing |
+
+**Remaining Grid & Table Limitations:**
+- Slint `GridLayout` has no independent row/column track sizing API or grid-container alignment (`justify-content`, `align-items`, `align-content`).
+- `repeat(auto-fit/auto-fill, ...)` uses a static inferred column count rather than dynamic viewport-width track reflow.
+- `grid-template-areas` and `subgrid` are not implemented.
+- `%` bounds inside `minmax()` cannot be emitted on Slint `min-*`/`max-*` and are approximated via `preferred-*`.
+- Row-axis `fr` tracks only emit `preferred-height: 0px` when the grid container has a definite CSS `height` to avoid collapsing auto-height rows.
 
 ## Inheritance & Custom Properties
 

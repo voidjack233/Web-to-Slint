@@ -702,8 +702,8 @@ class TestCSSGridFeatures(unittest.TestCase):
         self.assertIn("colspan: 3;", code)
         self.assertIn("rowspan: 2;", code)
         self.assertIn("width: 200px;", code)
+        self.assertIn("horizontal-stretch: 0.5;", code)
         self.assertIn("horizontal-stretch: 1;", code)
-        self.assertIn("horizontal-stretch: 2;", code)
         self.assertIn("min-height: 80px;", code)
         self.assertTrue(
             any("auto-fit" in d.message for d in result.diagnostics)
@@ -2214,6 +2214,192 @@ class TestNativeFlexboxLayout(unittest.TestCase):
         fp = {p.name: p.value for p in flex_nodes[0].properties}
         self.assertEqual(fp.get("flex-wrap"), "root.width <= 768px ? wrap : no-wrap")
         self.assertEqual(fp.get("alignment"), "root.width <= 768px ? stretch : start")
+
+
+class TestCSSGridSizingAndTracks(unittest.TestCase):
+    def test_equal_fr_tracks_and_normalized_ratios(self) -> None:
+        html = """
+        <style>
+            .equal { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+            .ratio { display: grid; grid-template-columns: 1.55fr 1fr; }
+            .triple { display: grid; grid-template-columns: 1fr 2fr 3fr; }
+        </style>
+        <div class="equal"><div>A</div><div>B</div><div>C</div><div>D</div></div>
+        <div class="ratio"><div>Left</div><div>Right</div></div>
+        <div class="triple"><div>1</div><div>2</div><div>3</div></div>
+        """
+        result = compile_html(html)
+        grids = [n for n in _walk_slint_nodes(result.slint_doc.children) if n.element == "GridLayout"]
+        self.assertEqual(len(grids), 3)
+
+        for cell in grids[0].children:
+            p = {prop.name: prop.value for prop in cell.properties}
+            self.assertEqual(p.get("min-width"), "0px")
+            self.assertEqual(p.get("preferred-width"), "0px")
+            self.assertEqual(p.get("horizontal-stretch"), "1")
+
+        r0 = {prop.name: prop.value for prop in grids[1].children[0].properties}
+        r1 = {prop.name: prop.value for prop in grids[1].children[1].properties}
+        self.assertEqual(r0.get("horizontal-stretch"), "1")
+        self.assertAlmostEqual(float(r1["horizontal-stretch"]), 1.0 / 1.55, places=5)
+        self.assertEqual(r0.get("min-width"), "0px")
+        self.assertEqual(r1.get("preferred-width"), "0px")
+
+        t_stretches = [
+            float({prop.name: prop.value for prop in c.properties}["horizontal-stretch"])
+            for c in grids[2].children
+        ]
+        self.assertAlmostEqual(t_stretches[0], 1.0 / 3.0, places=5)
+        self.assertAlmostEqual(t_stretches[1], 2.0 / 3.0, places=5)
+        self.assertAlmostEqual(t_stretches[2], 1.0, places=5)
+
+    def test_minmax_fit_content_keywords_percent_and_rem_normalization(self) -> None:
+        html = """
+        <style>
+            .g1 {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) minmax(10rem, 1fr) minmax(100px, 240px);
+            }
+            .g2 {
+                display: grid;
+                grid-template-columns: auto min-content max-content 25%;
+            }
+        </style>
+        <div class="g1"><div>A</div><div>B</div><div>C</div></div>
+        <div class="g2"><div>Auto</div><div>Min</div><div>Max</div><div>Pct</div></div>
+        """
+        result = compile_html(html)
+        grids = [n for n in _walk_slint_nodes(result.slint_doc.children) if n.element == "GridLayout"]
+        g1c = [{prop.name: prop.value for prop in c.properties} for c in grids[0].children]
+        self.assertEqual(g1c[0].get("min-width"), "0px")
+        self.assertEqual(g1c[0].get("preferred-width"), "0px")
+        self.assertEqual(g1c[0].get("horizontal-stretch"), "1")
+        self.assertEqual(g1c[1].get("min-width"), "160px")
+        self.assertEqual(g1c[1].get("preferred-width"), "160px")
+        self.assertEqual(g1c[2].get("min-width"), "100px")
+        self.assertEqual(g1c[2].get("max-width"), "240px")
+        self.assertEqual(g1c[2].get("preferred-width"), "240px")
+        self.assertEqual(g1c[2].get("horizontal-stretch"), "0")
+
+        g2c = [{prop.name: prop.value for prop in c.properties} for c in grids[1].children]
+        self.assertNotIn("horizontal-stretch", g2c[0])
+        self.assertEqual(g2c[1].get("preferred-width"), "0px")
+        self.assertEqual(g2c[1].get("horizontal-stretch"), "0")
+        self.assertEqual(g2c[2].get("horizontal-stretch"), "0")
+        self.assertEqual(g2c[3].get("width"), "25%")
+        self.assertEqual(g2c[3].get("horizontal-stretch"), "0")
+        self.assertNotIn("min-width", g2c[3])
+        self.assertNotIn("max-width", g2c[3])
+
+    def test_auto_tracks_auto_flow_gaps_and_negative_row_lines(self) -> None:
+        html = """
+        <style>
+            .colflow {
+                display: grid;
+                grid-template-rows: 40px 40px;
+                grid-auto-flow: column;
+                grid-auto-columns: 120px;
+                grid-row-gap: 6px;
+                grid-column-gap: 12px;
+            }
+            .dense {
+                display: grid;
+                grid-template-columns: repeat(3, 1fr);
+                grid-auto-flow: row dense;
+                grid-auto-rows: 50px;
+            }
+            .span2 { grid-column: span 2; }
+            .tall { grid-row: 1 / -1; }
+        </style>
+        <div class="colflow"><div>1</div><div>2</div><div>3</div></div>
+        <div class="dense"><div>A</div><div class="span2">B</div><div>C</div></div>
+        """
+        result = compile_html(html)
+        grids = [n for n in _walk_slint_nodes(result.slint_doc.children) if n.element == "GridLayout"]
+        gp0 = {p.name: p.value for p in grids[0].properties}
+        self.assertEqual(gp0.get("spacing-vertical"), "6px")
+        self.assertEqual(gp0.get("spacing-horizontal"), "12px")
+
+        c0 = [{p.name: p.value for p in c.properties} for c in grids[0].children]
+        self.assertEqual((c0[0]["row"], c0[0]["col"]), ("0", "0"))
+        self.assertEqual((c0[1]["row"], c0[1]["col"]), ("1", "0"))
+        self.assertEqual((c0[2]["row"], c0[2]["col"]), ("0", "1"))
+        self.assertEqual(c0[2].get("width"), "120px")
+
+        d = [{p.name: p.value for p in c.properties} for c in grids[1].children]
+        self.assertEqual((d[0]["row"], d[0]["col"]), ("0", "0"))
+        self.assertEqual((d[1]["row"], d[1]["col"], d[1]["colspan"]), ("0", "1", "2"))
+        # Dense packing backfills row 1 col 0 (no earlier gap in row 0).
+        self.assertEqual((d[2]["row"], d[2]["col"]), ("1", "0"))
+        self.assertEqual(d[2].get("height"), "50px")
+
+    def test_responsive_grid_tracks_and_unsupported_grid_diagnostics(self) -> None:
+        html = """
+        <style>
+            .layout {
+                display: grid;
+                grid-template-columns: 240px 1fr;
+                justify-content: center;
+                grid-template-areas: "side main";
+            }
+            .sub {
+                display: grid;
+                grid-template-columns: subgrid;
+            }
+            @media (max-width: 768px) {
+                .layout { grid-template-columns: 1fr; }
+            }
+        </style>
+        <div class="layout"><div>Sidebar</div><div>Main</div></div>
+        <div class="sub"><div>X</div></div>
+        """
+        result = compile_html(html)
+        grids = [n for n in _walk_slint_nodes(result.slint_doc.children) if n.element == "GridLayout"]
+        lp = {p.name: p.value for p in grids[0].properties}
+        self.assertNotIn("alignment", lp)
+
+        side = {p.name: p.value for p in grids[0].children[0].properties}
+        self.assertNotIn("width", side)
+        self.assertEqual(side.get("min-width"), "root.width <= 768px ? 0px : 240px")
+        self.assertEqual(side.get("max-width"), "root.width <= 768px ? root.width : 240px")
+        self.assertEqual(side.get("preferred-width"), "root.width <= 768px ? 0px : 240px")
+        self.assertEqual(side.get("horizontal-stretch"), "root.width <= 768px ? 1 : 0")
+
+        msgs = [d.message for d in result.diagnostics]
+        self.assertTrue(any("justify-content" in m for m in msgs))
+        self.assertTrue(any("grid-template-areas" in m for m in msgs))
+        self.assertTrue(any("subgrid" in m for m in msgs))
+
+    def test_table_border_collapse_wrapping_and_fixed_layout(self) -> None:
+        html = """
+        <style>
+            table { border-collapse: collapse; table-layout: fixed; }
+            td.nowrap { white-space: nowrap; }
+        </style>
+        <table>
+            <tbody>
+                <tr><td>Northwind Labs</td><td class="nowrap">Two Words</td></tr>
+            </tbody>
+        </table>
+        """
+        result = compile_html(html)
+        table = [n for n in _walk_slint_nodes(result.slint_doc.children) if n.element == "GridLayout"][0]
+        tp = {p.name: p.value for p in table.properties}
+        self.assertNotIn("spacing", tp)
+        self.assertNotIn("spacing-horizontal", tp)
+        self.assertNotIn("spacing-vertical", tp)
+
+        row = table.children[0]
+        c0, c1 = row.children[0], row.children[1]
+        c0p = {p.name: p.value for p in c0.properties}
+        self.assertEqual(c0p.get("min-width"), "0px")
+        self.assertEqual(c0p.get("preferred-width"), "0px")
+        self.assertEqual(c0p.get("horizontal-stretch"), "1")
+
+        t0 = [n for n in _walk_slint_nodes([c0]) if n.element == "Text"][0]
+        t1 = [n for n in _walk_slint_nodes([c1]) if n.element == "Text"][0]
+        self.assertEqual({p.name: p.value for p in t0.properties}.get("wrap"), "word-wrap")
+        self.assertNotIn("wrap", {p.name: p.value for p in t1.properties})
 
 
 if __name__ == "__main__":
