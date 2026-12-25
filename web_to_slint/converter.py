@@ -967,6 +967,96 @@ class SlintDocument:
     diagnostics: list[Diagnostic] = field(default_factory=list)
 
 
+DEFAULT_MIN_WINDOW_WIDTH = "320px"
+DEFAULT_MIN_WINDOW_HEIGHT = "240px"
+
+
+class _UnsetType:
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+UNSET = _UnsetType()
+
+
+@dataclass(frozen=True)
+class WindowConstraints:
+    """Native Slint Window size constraints.
+
+    Priority order:
+      1. Explicit field values (pass a px string/number to override, or None to disable)
+      2. Applicable root-level CSS constraints on <body> (min-/max-width/height)
+      3. Translator defaults (min-width: 320px, min-height: 240px; max-* unrestricted)
+
+    Use `WindowConstraints(use_defaults=False)` to keep CSS <body> constraints without
+    default minimums, or `WindowConstraints.unconstrained()` to disable all constraints.
+    """
+
+    min_width: str | int | float | None | _UnsetType = UNSET
+    min_height: str | int | float | None | _UnsetType = UNSET
+    max_width: str | int | float | None | _UnsetType = UNSET
+    max_height: str | int | float | None | _UnsetType = UNSET
+    use_defaults: bool = True
+
+    @classmethod
+    def unconstrained(cls) -> WindowConstraints:
+        return cls(
+            min_width=None,
+            min_height=None,
+            max_width=None,
+            max_height=None,
+            use_defaults=False,
+        )
+
+
+def _format_window_dim(val: str | int | float) -> str:
+    if isinstance(val, bool):
+        raise ValueError(f"invalid window constraint value: {val!r}")
+    if isinstance(val, (int, float)):
+        if val < 0:
+            raise ValueError(f"window constraint cannot be negative: {val}")
+        return f"{int(val)}px" if float(val).is_integer() else f"{val:g}px"
+    s = val.strip()
+    if not s:
+        raise ValueError("window constraint string cannot be empty")
+    low = s.lower()
+    if low in ("auto", "none", "min-content", "max-content") or low.startswith("fit-content"):
+        raise ValueError(f"unsupported window constraint value: {val!r}")
+    if _is_percent(s):
+        raise ValueError(f"percentage window constraint is not supported: {val!r}")
+    if re.match(r"^\d+(?:\.\d+)?$", s):
+        return f"{s}px"
+    return s
+
+
+def _is_intrinsic_keyword(val: str) -> bool:
+    low = val.strip().lower()
+    return low in ("min-content", "max-content", "fit-content") or (
+        low.startswith("fit-content(") and low.endswith(")")
+    )
+
+
+def _is_definite_length(val: str | None, parent_definite: bool) -> bool:
+    if not val:
+        return False
+    low = val.strip().lower()
+    if (
+        not low
+        or low in ("auto", "none", "initial", "inherit")
+        or _is_intrinsic_keyword(low)
+    ):
+        return False
+    if _is_percent(low):
+        return parent_definite
+    if "root.width" in low or "root.height" in low:
+        return True
+    if parse_px(low) is not None:
+        return True
+    if "parent.width" in low or "parent.height" in low:
+        return parent_definite
+    return False
+
+
 @dataclass
 class _ConvertContext:
     imports: set[str]
@@ -976,6 +1066,8 @@ class _ConvertContext:
     warned_media: set[str] = field(default_factory=set)
     id_counter: int = 0
     in_grid_cell: bool = False
+    parent_definite_width: bool = True
+    parent_definite_height: bool = False
 
     def next_id(self, prefix: str) -> str:
         self.id_counter += 1
@@ -1579,6 +1671,13 @@ def _compute_grid_placements(
     auto_flow: str = "row",
     child_style_overrides: dict[int, dict[str, str]] | None = None,
 ) -> list[_GridPlacement]:
+    """Place grid items following CSS Grid §8.5 multi-pass ordering.
+
+    Pass 1: definite row AND definite column
+    Pass 2: definite row only (auto column)
+    Pass 3: definite column only (auto row)
+    Pass 4: auto-placed items (row/column cursor, or (0, 0) in dense mode)
+    """
     cols = max(1, col_count)
     rows = max(1, row_count) if row_count > 0 else 0
     flow_low = auto_flow.strip().lower()
@@ -1587,7 +1686,7 @@ def _compute_grid_placements(
     occupied: set[tuple[int, int]] = set()
     cursor_row = 0
     cursor_col = 0
-    placements: list[_GridPlacement] = []
+    placements: list[_GridPlacement | None] = [None] * len(children)
 
     def _fits(r0: int, c0: int, rspan: int, cspan: int) -> bool:
         return not any(
@@ -1596,6 +1695,12 @@ def _compute_grid_placements(
             for dc in range(cspan)
         )
 
+    def _mark(r0: int, c0: int, rspan: int, cspan: int) -> None:
+        for dr in range(rspan):
+            for dc in range(cspan):
+                occupied.add((r0 + dr, c0 + dc))
+
+    parsed_specs: list[tuple[int, int | None, int, int | None, int]] = []
     for idx, child in enumerate(children):
         cs = child.styles
         if child_style_overrides and idx in child_style_overrides:
@@ -1616,20 +1721,44 @@ def _compute_grid_placements(
             colspan = min(colspan, cols)
         if is_col_flow and rows > 0:
             rowspan = min(rowspan, rows)
+        parsed_specs.append((idx, col_start, colspan, row_start, rowspan))
 
+    # Pass 1: definite row AND definite column.
+    for idx, col_start, colspan, row_start, rowspan in parsed_specs:
         if col_start is not None and row_start is not None:
             r, c = row_start, col_start
-        elif col_start is not None:
-            r = 0 if is_dense else cursor_row
-            c = col_start
-            while not _fits(r, c, rowspan, colspan):
-                r += 1
-        elif row_start is not None:
+            _mark(r, c, rowspan, colspan)
+            placements[idx] = _GridPlacement(col=c, row=r, colspan=colspan, rowspan=rowspan)
+
+    # Pass 2: definite row only.
+    for idx, col_start, colspan, row_start, rowspan in parsed_specs:
+        if placements[idx] is not None:
+            continue
+        if row_start is not None and col_start is None:
             r = row_start
             c = 0
             while not _fits(r, c, rowspan, colspan):
                 c += 1
-        elif is_col_flow:
+            _mark(r, c, rowspan, colspan)
+            placements[idx] = _GridPlacement(col=c, row=r, colspan=colspan, rowspan=rowspan)
+
+    # Pass 3: definite column only.
+    for idx, col_start, colspan, row_start, rowspan in parsed_specs:
+        if placements[idx] is not None:
+            continue
+        if col_start is not None and row_start is None:
+            r = 0 if is_dense else cursor_row
+            c = col_start
+            while not _fits(r, c, rowspan, colspan):
+                r += 1
+            _mark(r, c, rowspan, colspan)
+            placements[idx] = _GridPlacement(col=c, row=r, colspan=colspan, rowspan=rowspan)
+
+    # Pass 4: auto-placed items.
+    for idx, col_start, colspan, row_start, rowspan in parsed_specs:
+        if placements[idx] is not None:
+            continue
+        if is_col_flow:
             max_rows = rows if rows > 0 else max(1, len(children))
             r, c = (0, 0) if is_dense else (cursor_row, cursor_col)
             while True:
@@ -1660,16 +1789,10 @@ def _compute_grid_placements(
                 if cursor_col >= cols:
                     cursor_row += 1
                     cursor_col = 0
+        _mark(r, c, rowspan, colspan)
+        placements[idx] = _GridPlacement(col=c, row=r, colspan=colspan, rowspan=rowspan)
 
-        for dr in range(rowspan):
-            for dc in range(colspan):
-                occupied.add((r + dr, c + dc))
-
-        placements.append(
-            _GridPlacement(col=c, row=r, colspan=colspan, rowspan=rowspan)
-        )
-
-    return placements
+    return [p for p in placements if p is not None]
 
 
 def _infer_wrap_columns(children: list[IRNode]) -> int | None:
@@ -1797,8 +1920,13 @@ def _margin_auto_clear_conditions(
 
 
 class SlintConverter:
-    def __init__(self, registry: Registry | None = None):
+    def __init__(
+        self,
+        registry: Registry | None = None,
+        window_constraints: WindowConstraints | None = None,
+    ):
         self.registry = registry or Registry()
+        self.window_constraints = window_constraints
 
     def _translate_responsive(
         self, node: IRNode, ctx: _ConvertContext
@@ -1840,11 +1968,88 @@ class SlintConverter:
             if slint_name not in _LENGTH_LIKE_SLINT_PROPS:
                 return False
             low = val.strip().lower()
-            if low == "auto":
+            if low == "auto" or _is_intrinsic_keyword(low):
                 return True
-            if slint_name in ("max-width", "max-height") and low == "none":
+            if slint_name in ("max-width", "max-height", "min-width", "min-height") and low == "none":
                 return True
             return False
+
+        def _handle_intrinsic_sizing(
+            slint_name: str, raw_val: str, target_props: list[SlintProperty]
+        ) -> None:
+            low = raw_val.strip().lower()
+            is_h = slint_name in ("width", "min-width", "max-width", "preferred-width")
+            size_p = "width" if is_h else "height"
+            max_p = "max-width" if is_h else "max-height"
+            pref_p = "preferred-width" if is_h else "preferred-height"
+            stretch_p = "horizontal-stretch" if is_h else "vertical-stretch"
+            if slint_name not in (size_p, pref_p):
+                if ctx is not None:
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="info",
+                            message=(
+                                f"intrinsic keyword '{raw_val}' on {slint_name} has no direct "
+                                f"Slint equivalent on <{tag_name or 'element'}>"
+                            ),
+                            tag=tag_name,
+                        )
+                    )
+                return
+            if low == "min-content":
+                if is_h:
+                    if pref_p not in emitted_slint_names:
+                        target_props.append(SlintProperty(pref_p, "0px", "raw"))
+                        emitted_slint_names.add(pref_p)
+                    if stretch_p not in emitted_slint_names:
+                        target_props.append(SlintProperty(stretch_p, "0", "raw"))
+                        emitted_slint_names.add(stretch_p)
+            elif low == "max-content":
+                if is_h:
+                    if stretch_p not in emitted_slint_names:
+                        target_props.append(SlintProperty(stretch_p, "0", "raw"))
+                        emitted_slint_names.add(stretch_p)
+                    if ctx is not None:
+                        ctx.diagnostics.append(
+                            Diagnostic(
+                                level="info",
+                                message=(
+                                    f"max-content on {slint_name} approximated with "
+                                    f"{stretch_p}: 0 on <{tag_name or 'element'}>"
+                                ),
+                                tag=tag_name,
+                            )
+                        )
+            elif low == "fit-content":
+                if is_h and stretch_p not in emitted_slint_names:
+                    target_props.append(SlintProperty(stretch_p, "0", "raw"))
+                    emitted_slint_names.add(stretch_p)
+            elif low.startswith("fit-content(") and low.endswith(")"):
+                bound = raw_val.strip()[12:-1].strip()
+                if bound == "0":
+                    bound = "0px"
+                if parse_px(bound) is not None:
+                    if max_p not in emitted_slint_names:
+                        target_props.append(SlintProperty(max_p, bound, "raw"))
+                        emitted_slint_names.add(max_p)
+                elif _is_percent(bound):
+                    if pref_p not in emitted_slint_names:
+                        target_props.append(SlintProperty(pref_p, bound, "raw"))
+                        emitted_slint_names.add(pref_p)
+                    if ctx is not None:
+                        ctx.diagnostics.append(
+                            Diagnostic(
+                                level="info",
+                                message=(
+                                    f"percentage bound in {raw_val} approximated as {pref_p} "
+                                    f"on <{tag_name or 'element'}> (Slint rejects % on {max_p})"
+                                ),
+                                tag=tag_name,
+                            )
+                        )
+                if is_h and stretch_p not in emitted_slint_names:
+                    target_props.append(SlintProperty(stretch_p, "0", "raw"))
+                    emitted_slint_names.add(stretch_p)
 
         resp_list = responsive or []
 
@@ -1857,6 +2062,27 @@ class SlintConverter:
                 continue
             slint_name = rule["slint"]
             if _is_invalid_length_keyword(slint_name, mapped):
+                if _is_intrinsic_keyword(mapped):
+                    _handle_intrinsic_sizing(slint_name, mapped, props)
+                continue
+            if (
+                slint_name == "height"
+                and ctx is not None
+                and not ctx.parent_definite_height
+                and _is_percent(mapped)
+                and mapped.strip() != "100%"
+                and not any(prop in rstyles for _, rstyles in resp_list)
+            ):
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="info",
+                        message=(
+                            f"percentage height '{mapped}' inside indefinite-height parent "
+                            f"on <{tag_name or 'element'}> treated as auto"
+                        ),
+                        tag=tag_name,
+                    )
+                )
                 continue
             overrides: list[tuple[str, str]] = []
             for cond, rstyles in resp_list:
@@ -2319,10 +2545,21 @@ class SlintConverter:
         ):
             _set_or_replace_prop(out, SlintProperty(stretch_prop, "0", "raw"))
 
-        # 3. Flex basis -> preferred-* (static length) or width/min-width (%).
+        # 3. Flex basis -> preferred-* (static length), width/min-width (%), or intrinsic keywords.
         basis = styles.get("flex-basis")
         if basis and basis not in ("auto", "0", "0px"):
-            if _is_percent(basis):
+            basis_low = basis.strip().lower()
+            if basis_low == "min-content":
+                _set_or_replace_prop(out, SlintProperty(basis_prop, "0px", "raw"))
+            elif basis_low in ("max-content", "fit-content"):
+                pass
+            elif basis_low.startswith("fit-content(") and basis_low.endswith(")"):
+                bound = basis.strip()[12:-1].strip()
+                if parse_px(bound) is not None:
+                    max_axis = "max-width" if is_row else "max-height"
+                    if _get_prop_value(out, max_axis) is None:
+                        _set_or_replace_prop(out, SlintProperty(max_axis, bound, "raw"))
+            elif _is_percent(basis):
                 pct_prop = min_prop if has_base_grow else size_prop
                 _set_or_replace_prop(out, SlintProperty(pct_prop, basis, "raw"))
             else:
@@ -2459,8 +2696,8 @@ class SlintConverter:
         auto_col_template = styles.get("grid-auto-columns", "")
         auto_row_template = styles.get("grid-auto-rows", "")
         auto_flow = styles.get("grid-auto-flow", "row")
-        has_definite_height = bool(
-            styles.get("height") and styles["height"].strip().lower() != "auto"
+        has_definite_height = _is_definite_length(
+            styles.get("height"), ctx.parent_definite_height
         )
 
         col_tracks = (
@@ -2601,7 +2838,7 @@ class SlintConverter:
             if "grid-auto-flow" in rs:
                 cur_auto_flow = rs["grid-auto-flow"]
             if "height" in rs:
-                cur_def_h = rs["height"].strip().lower() != "auto"
+                cur_def_h = _is_definite_length(rs["height"], ctx.parent_definite_height)
             if cond in resp_child_styles:
                 for c_idx, c_rs in resp_child_styles[cond].items():
                     cur_child_over.setdefault(c_idx, {}).update(c_rs)
@@ -2665,10 +2902,12 @@ class SlintConverter:
             )
             cell_has_other = any(
                 _get_prop_value(cell, k) is not None
-                for k in (min_p, max_p, stretch_p)
+                for k in (size_p, min_p, max_p, stretch_p)
             )
 
             # Avoid mixing fixed width/height with min/max/preferred across breakpoints.
+            if _get_prop_value(cell, size_p) is not None:
+                return
             if has_size and (has_other or cell_has_other):
                 def _expand_fixed(d: dict[str, str]) -> dict[str, str]:
                     out = dict(d)
@@ -2890,6 +3129,21 @@ class SlintConverter:
                     )
                 flow_children.append(child)
 
+        # Propagate definite/indefinite parent dimension context to descendants.
+        prev_def_w = ctx.parent_definite_width
+        prev_def_h = ctx.parent_definite_height
+        display = styles.get("display", "")
+        if skip_paint:
+            child_def_w = True
+            child_def_h = prev_def_h or _is_definite_length(styles.get("height"), False)
+        else:
+            child_def_w = _is_definite_length(styles.get("width"), prev_def_w) or (
+                prev_def_w and display != "inline-flex"
+            )
+            child_def_h = _is_definite_length(styles.get("height"), prev_def_h)
+        ctx.parent_definite_width = child_def_w
+        ctx.parent_definite_height = child_def_h
+
         # Handle align-items: baseline approximation (not in Slint CrossAxisAlignment).
         layout_props = self._collect_css_props(styles, "layout", responsive=resp)
         if styles.get("align-items", "").strip().lower() == "baseline":
@@ -2904,8 +3158,6 @@ class SlintConverter:
                 layout_props.append(
                     SlintProperty("cross-axis-alignment", "start", "raw")
                 )
-
-        display = styles.get("display", "")
         is_flex = display in ("flex", "inline-flex") or any(
             rs.get("display") in ("flex", "inline-flex") for _, rs in resp
         )
@@ -3257,6 +3509,9 @@ class SlintConverter:
                 properties=layout_props,
                 children=built_children,
             )
+
+        ctx.parent_definite_width = prev_def_w
+        ctx.parent_definite_height = prev_def_h
 
         for child_item in layout_node.children:
             if isinstance(child_item, SlintNode):
@@ -4009,6 +4264,16 @@ class SlintConverter:
             for k, v in spec.get("props", {}).items():
                 img_props.append(SlintProperty(k, v, "raw"))
             img_props.extend(self._collect_attr_props(node, spec.get("attr_map", {})))
+            for attr_dim in ("width", "height"):
+                if (
+                    attr_dim not in node.styles
+                    and not any(p.name == attr_dim for p in wrapper_props)
+                    and attr_dim in node.attributes
+                    and re.match(r"^\d+(?:\.\d+)?$", node.attributes[attr_dim].strip())
+                ):
+                    wrapper_props.append(
+                        SlintProperty(attr_dim, f"{node.attributes[attr_dim].strip()}px", "raw")
+                    )
             img_props.extend(remaining_paint)
 
             image_node = SlintNode(element="Image", properties=img_props)
@@ -4047,6 +4312,17 @@ class SlintConverter:
             props.extend(self._collect_attr_props(node, rest_attr_map))
         else:
             props.extend(self._collect_attr_props(node, spec.get("attr_map", {})))
+        if element == "Image":
+            for attr_dim in ("width", "height"):
+                if (
+                    attr_dim not in node.styles
+                    and not any(p.name == attr_dim for p in paint_props)
+                    and attr_dim in node.attributes
+                    and re.match(r"^\d+(?:\.\d+)?$", node.attributes[attr_dim].strip())
+                ):
+                    props.append(
+                        SlintProperty(attr_dim, f"{node.attributes[attr_dim].strip()}px", "raw")
+                    )
         props.extend(paint_props)
 
         if role == "text":
@@ -4668,11 +4944,23 @@ class SlintConverter:
 
         return out
 
-    def convert(self, ir_doc: IRDocument) -> SlintDocument:
+    def convert(
+        self,
+        ir_doc: IRDocument,
+        window_constraints: WindowConstraints | None = None,
+    ) -> SlintDocument:
+        wc = (
+            window_constraints
+            if window_constraints is not None
+            else (self.window_constraints or WindowConstraints())
+        )
+        root_height = ir_doc.root.styles.get("height")
         ctx = _ConvertContext(
             imports={"Palette"},
             callbacks=set(),
             diagnostics=list(ir_doc.diagnostics),
+            parent_definite_width=True,
+            parent_definite_height=_is_definite_length(root_height, False),
         )
         root_resp = self._translate_responsive(ir_doc.root, ctx)
         body_children = self._convert_container(
@@ -4720,19 +5008,23 @@ class SlintConverter:
         )
         # Map root CSS width/height to preferred-width/preferred-height so Slint Window
         # opens at the authored initial size while staying interactively resizable.
-        # Explicit min-*/max-* constraints on <body> are preserved directly.
         existing_window_names = {p.name for p in raw_window_props}
+        css_constraints: dict[str, str] = {}
         window_props: list[SlintProperty] = []
         for p in raw_window_props:
             val_str = str(p.value) if isinstance(p.value, str) else ""
             if p.name in _WINDOW_SIZING_PROPS and isinstance(p.value, str):
                 if (
                     val_str == "auto"
+                    or _is_intrinsic_keyword(val_str)
                     or _is_percent(val_str)
                     or "root.width" in val_str
                     or "root.height" in val_str
                 ):
                     continue
+            if p.name in ("min-width", "min-height", "max-width", "max-height"):
+                css_constraints[p.name] = val_str
+                continue
             if p.name == "width":
                 if "preferred-width" not in existing_window_names:
                     window_props.append(
@@ -4747,6 +5039,63 @@ class SlintConverter:
                     existing_window_names.add("preferred-height")
             else:
                 window_props.append(p)
+
+        # Apply window constraints in priority order:
+        #   1. Explicit developer configuration (WindowConstraints)
+        #   2. Applicable root-level CSS constraints (<body>)
+        #   3. Translator defaults (320px x 240px when use_defaults=True; max-* unrestricted)
+        constraint_specs = (
+            ("min-width", wc.min_width, DEFAULT_MIN_WINDOW_WIDTH if wc.use_defaults else None),
+            ("min-height", wc.min_height, DEFAULT_MIN_WINDOW_HEIGHT if wc.use_defaults else None),
+            ("max-width", wc.max_width, None),
+            ("max-height", wc.max_height, None),
+        )
+        resolved_constraints: dict[str, str] = {}
+        from_default: set[str] = set()
+        for prop_name, explicit_val, default_val in constraint_specs:
+            if not isinstance(explicit_val, _UnsetType):
+                if explicit_val is not None:
+                    resolved_constraints[prop_name] = _format_window_dim(explicit_val)
+            elif prop_name in css_constraints:
+                resolved_constraints[prop_name] = css_constraints[prop_name]
+            elif default_val is not None:
+                resolved_constraints[prop_name] = default_val
+                from_default.add(prop_name)
+
+        for min_k, max_k in (("min-width", "max-width"), ("min-height", "max-height")):
+            if min_k in resolved_constraints and max_k in resolved_constraints:
+                min_px = parse_px(resolved_constraints[min_k])
+                max_px = parse_px(resolved_constraints[max_k])
+                if min_px is not None and max_px is not None and min_px > max_px:
+                    if min_k in from_default:
+                        dropped_val = resolved_constraints.pop(min_k)
+                        ctx.diagnostics.append(
+                            Diagnostic(
+                                level="info",
+                                message=(
+                                    f"omitted default window {min_k} ({dropped_val}) because "
+                                    f"it exceeds {max_k} ({resolved_constraints[max_k]})"
+                                ),
+                                tag="body",
+                            )
+                        )
+                    else:
+                        ctx.diagnostics.append(
+                            Diagnostic(
+                                level="warning",
+                                message=(
+                                    f"window {min_k} ({resolved_constraints[min_k]}) exceeds "
+                                    f"{max_k} ({resolved_constraints[max_k]})"
+                                ),
+                                tag="body",
+                            )
+                        )
+
+        for prop_name in ("min-width", "min-height", "max-width", "max-height"):
+            if prop_name in resolved_constraints:
+                window_props.append(
+                    SlintProperty(prop_name, resolved_constraints[prop_name], "raw")
+                )
         window_handlers = [
             SlintHandler(
                 name="init",

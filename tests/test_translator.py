@@ -2402,5 +2402,302 @@ class TestCSSGridSizingAndTracks(unittest.TestCase):
         self.assertNotIn("wrap", {p.name: p.value for p in t1.properties})
 
 
+class TestIntrinsicSizingAndWindowConstraints(unittest.TestCase):
+    def test_intrinsic_sizing_keywords_and_flex_basis(self) -> None:
+        html = """
+        <style>
+            .minc { width: min-content; }
+            .maxc { width: max-content; }
+            .fit { width: fit-content; }
+            .fitlen { width: fit-content(15rem); }
+            .fitpct { width: fit-content(50%); }
+            .badbound { min-width: min-content; max-width: max-content; }
+            .row { display: flex; flex-direction: row; }
+            .fb-min { flex-basis: min-content; }
+            .fb-max { flex-basis: max-content; }
+            .fb-fit { flex-basis: fit-content(220px); }
+        </style>
+        <div class="minc"><span>Hello World</span></div>
+        <div class="maxc"><span>Keep Wide</span></div>
+        <div class="fit"><span>Hug Me</span></div>
+        <div class="fitlen"><span>Bounded</span></div>
+        <div class="fitpct"><span>Percent Bound</span></div>
+        <div class="badbound"><span>Bounds</span></div>
+        <div class="row">
+            <div class="fb-min"><span>A</span></div>
+            <div class="fb-max"><span>B</span></div>
+            <div class="fb-fit"><span>C</span></div>
+        </div>
+        """
+        result = compile_html(html)
+        all_nodes = _walk_slint_nodes(result.slint_doc.children)
+        for node in all_nodes:
+            for p in node.properties:
+                if isinstance(p.value, str):
+                    for kw in ("min-content", "max-content", "fit-content"):
+                        self.assertNotIn(kw, p.value.lower(), f"leaked {kw} in {p.name}: {p.value}")
+
+        top = result.slint_doc.children[0].children
+        minc = {p.name: p.value for p in top[0].properties}
+        maxc = {p.name: p.value for p in top[1].properties}
+        fit = {p.name: p.value for p in top[2].properties}
+        fitlen = {p.name: p.value for p in top[3].properties}
+        fitpct = {p.name: p.value for p in top[4].properties}
+
+        self.assertEqual(minc.get("preferred-width"), "0px")
+        self.assertEqual(minc.get("horizontal-stretch"), "0")
+        self.assertEqual(maxc.get("horizontal-stretch"), "0")
+        self.assertEqual(fit.get("horizontal-stretch"), "0")
+        self.assertEqual(fitlen.get("max-width"), "240px")
+        self.assertEqual(fitlen.get("horizontal-stretch"), "0")
+        self.assertEqual(fitpct.get("preferred-width"), "50%")
+        self.assertEqual(fitpct.get("horizontal-stretch"), "0")
+
+        row_children = [{p.name: p.value for p in c.properties} for c in top[6].children]
+        self.assertEqual(row_children[0].get("preferred-width"), "0px")
+        self.assertNotIn("preferred-width", row_children[1])
+        self.assertEqual(row_children[2].get("max-width"), "220px")
+
+        msgs = [d.message for d in result.diagnostics]
+        self.assertTrue(any("max-content" in m for m in msgs))
+        self.assertTrue(any("fit-content(50%)" in m for m in msgs))
+
+    def test_image_intrinsic_attributes_and_object_fit(self) -> None:
+        html = """
+        <style>
+            .cover { object-fit: cover; }
+            .card-img { object-fit: contain; border-radius: 8px; }
+        </style>
+        <img class="cover" src="hero.png" width="320" height="180" alt="Hero" />
+        <img class="card-img" src="thumb.png" width="80" height="60" alt="Thumb" />
+        """
+        result = compile_html(html)
+        imgs = [n for n in _walk_slint_nodes(result.slint_doc.children) if n.element == "Image"]
+        self.assertEqual(len(imgs), 2)
+        p0 = {p.name: p.value for p in imgs[0].properties}
+        self.assertEqual(p0.get("width"), "320px")
+        self.assertEqual(p0.get("height"), "180px")
+        self.assertEqual(p0.get("image-fit"), "cover")
+
+        # Surface-wrapped image keeps width/height on outer Rectangle and image-fit on Image.
+        rect = next(
+            n for n in _walk_slint_nodes(result.slint_doc.children)
+            if n.element == "Rectangle"
+            and any(p.name == "border-radius" and p.value == "8px" for p in n.properties)
+        )
+        rp = {p.name: p.value for p in rect.properties}
+        self.assertEqual(rp.get("width"), "80px")
+        self.assertEqual(rp.get("height"), "60px")
+        self.assertEqual({p.name: p.value for p in imgs[1].properties}.get("image-fit"), "contain")
+
+    def test_percentage_height_definite_vs_indefinite_parent(self) -> None:
+        html = """
+        <style>
+            .indef { padding: 4px; }
+            .child-indef { height: 50%; background: #ef4444; }
+            .def { height: 400px; }
+            .child-def { height: 50%; background: #22c55e; }
+        </style>
+        <div class="indef"><div class="child-indef"></div></div>
+        <div class="def"><div class="child-def"></div></div>
+        """
+        result = compile_html(html)
+        rects = [n for n in _walk_slint_nodes(result.slint_doc.children) if n.element == "Rectangle"]
+        r_indef = next(r for r in rects if any(p.value == "#ef4444" for p in r.properties))
+        r_def = next(r for r in rects if any(p.value == "#22c55e" for p in r.properties))
+        self.assertFalse(any(p.name == "height" for p in r_indef.properties))
+        self.assertTrue(any(p.name == "height" and p.value == "50%" for p in r_def.properties))
+        self.assertTrue(any("indefinite-height parent" in d.message for d in result.diagnostics))
+
+    def test_content_box_adjusts_min_max_and_media_overrides(self) -> None:
+        html = """
+        <style>
+            .box {
+                box-sizing: content-box;
+                width: 100px;
+                min-width: 80px;
+                max-width: 160px;
+                padding: 10px 12px;
+                border: 2px solid #000000;
+            }
+            @media (max-width: 600px) {
+                .box { width: 90px; }
+            }
+        </style>
+        <div class="box"><span>Content</span></div>
+        """
+        result = compile_html(html)
+        box = next(
+            n for n in _walk_slint_nodes(result.slint_doc.children)
+            if n.element == "Rectangle"
+        )
+        bp = {p.name: p.value for p in box.properties}
+        # Extra horizontal = 12 + 12 + 2 + 2 = 28px.
+        self.assertEqual(bp.get("min-width"), "108px")
+        self.assertEqual(bp.get("max-width"), "188px")
+        self.assertEqual(bp.get("preferred-width"), "root.width <= 600px ? 118px : 128px")
+
+    def test_grid_multipass_explicit_placement_definite_height_and_explicit_cell_width(self) -> None:
+        html = """
+        <style>
+            .grid {
+                display: grid;
+                grid-template-columns: repeat(3, 1fr);
+                grid-template-rows: 1fr;
+                height: fit-content;
+            }
+            .explicit { grid-row: 1; grid-column: 1; }
+            .fixed-cell { width: 120px; }
+        </style>
+        <div class="grid">
+            <div><span>Auto1</span></div>
+            <div class="explicit"><span>Pinned</span></div>
+            <div class="fixed-cell"><span>Fixed</span></div>
+        </div>
+        """
+        result = compile_html(html)
+        grid = next(n for n in _walk_slint_nodes(result.slint_doc.children) if n.element == "GridLayout")
+        c0, c1, c2 = [{p.name: p.value for p in c.properties} for c in grid.children]
+        # Pass 1 pins item 1 ("Pinned") at (0, 0); auto items take (0, 1) and (0, 2) without colliding!
+        self.assertEqual((c1["row"], c1["col"]), ("0", "0"))
+        self.assertEqual((c0["row"], c0["col"]), ("0", "1"))
+        self.assertEqual((c2["row"], c2["col"]), ("0", "2"))
+        # height: fit-content is indefinite, so row 1fr must NOT collapse preferred-height to 0px.
+        self.assertNotIn("preferred-height", c0)
+        # Explicit fixed cell width must not be clobbered by min-width: 0px.
+        self.assertEqual(c2.get("width"), "120px")
+        self.assertNotIn("min-width", c2)
+
+    def test_window_constraints_defaults_precedence_and_cli(self) -> None:
+        from web_to_slint import WindowConstraints
+
+        plain = "<html><head><title>Plain</title></head><body><p>Hi</p></body></html>"
+        r_def = compile_html(plain)
+        wp_def = {p.name: str(p.value) for p in r_def.slint_doc.properties}
+        self.assertEqual(wp_def.get("min-width"), "320px")
+        self.assertEqual(wp_def.get("min-height"), "240px")
+        self.assertNotIn("max-width", wp_def)
+        self.assertNotIn("max-height", wp_def)
+        # Defaults never leak onto child components.
+        for child in _walk_slint_nodes(r_def.slint_doc.children):
+            cp = {p.name: p.value for p in child.properties}
+            self.assertNotEqual(cp.get("min-width"), "320px")
+            self.assertNotEqual(cp.get("min-height"), "240px")
+
+        # Root CSS overrides defaults (priority 2 > priority 3).
+        css_min = """
+        <html>
+        <head><style>body { min-width: 480px; max-width: 1200px; }</style></head>
+        <body><p>CSS Min</p></body>
+        </html>
+        """
+        wp_css = {p.name: str(p.value) for p in compile_html(css_min).slint_doc.properties}
+        self.assertEqual(wp_css.get("min-width"), "480px")
+        self.assertEqual(wp_css.get("min-height"), "240px")
+        self.assertEqual(wp_css.get("max-width"), "1200px")
+
+        # <html> root-level constraints act as fallback when <body> omits them.
+        html_min = """
+        <html>
+        <head><style>html { min-width: 400px; } body { padding: 8px; }</style></head>
+        <body><p>HTML Min</p></body>
+        </html>
+        """
+        wp_html = {p.name: str(p.value) for p in compile_html(html_min).slint_doc.properties}
+        self.assertEqual(wp_html.get("min-width"), "400px")
+        self.assertEqual(wp_html.get("min-height"), "240px")
+
+        # Default min-width is omitted with an info diagnostic when CSS max-width < 320px.
+        narrow_max = """
+        <html>
+        <head><style>body { max-width: 260px; }</style></head>
+        <body><p>Narrow</p></body>
+        </html>
+        """
+        r_narrow = compile_html(narrow_max)
+        wp_narrow = {p.name: str(p.value) for p in r_narrow.slint_doc.properties}
+        self.assertNotIn("min-width", wp_narrow)
+        self.assertEqual(wp_narrow.get("max-width"), "260px")
+        self.assertEqual(wp_narrow.get("min-height"), "240px")
+        self.assertTrue(
+            any(d.level == "info" and "omitted default window min-width" in d.message for d in r_narrow.diagnostics)
+        )
+
+        # Explicit developer config beats CSS & defaults (priority 1 > 2 > 3).
+        wc_over = WindowConstraints(min_width=200, min_height="150px", max_width="900px")
+        wp_over = {
+            p.name: str(p.value)
+            for p in compile_html(css_min, window_constraints=wc_over).slint_doc.properties
+        }
+        self.assertEqual(wp_over.get("min-width"), "200px")
+        self.assertEqual(wp_over.get("min-height"), "150px")
+        self.assertEqual(wp_over.get("max-width"), "900px")
+
+        # Explicit None disables a single constraint even when CSS sets it.
+        wc_disable_one = WindowConstraints(min_width=None)
+        wp_one = {
+            p.name: str(p.value)
+            for p in compile_html(css_min, window_constraints=wc_disable_one).slint_doc.properties
+        }
+        self.assertNotIn("min-width", wp_one)
+        self.assertEqual(wp_one.get("min-height"), "240px")
+        self.assertEqual(wp_one.get("max-width"), "1200px")
+
+        # use_defaults=False keeps CSS constraints without default 320x240.
+        wp_nodef = {
+            p.name: str(p.value)
+            for p in compile_html(
+                css_min, window_constraints=WindowConstraints(use_defaults=False)
+            ).slint_doc.properties
+        }
+        self.assertEqual(wp_nodef.get("min-width"), "480px")
+        self.assertNotIn("min-height", wp_nodef)
+        self.assertEqual(wp_nodef.get("max-width"), "1200px")
+
+        # unconstrained() disables both defaults and CSS constraints.
+        wp_un = {
+            p.name: str(p.value)
+            for p in compile_html(
+                css_min, window_constraints=WindowConstraints.unconstrained()
+            ).slint_doc.properties
+        }
+        for k in ("min-width", "min-height", "max-width", "max-height"):
+            self.assertNotIn(k, wp_un)
+
+        # min > max emits a warning diagnostic.
+        bad = compile_html(
+            plain, window_constraints=WindowConstraints(min_width=800, max_width=400)
+        )
+        self.assertTrue(
+            any(d.level == "warning" and "exceeds max-width" in d.message for d in bad.diagnostics)
+        )
+
+        # CLI flags work for compact and unconstrained outputs.
+        with tempfile.TemporaryDirectory() as tmp:
+            html_p = Path(tmp) / "widget.html"
+            out_p = Path(tmp) / "widget.slint"
+            html_p.write_text(css_min, encoding="utf-8")
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "web_to_slint.cli",
+                    str(html_p),
+                    str(out_p),
+                    "--min-width",
+                    "180px",
+                    "--min-height",
+                    "none",
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            txt = out_p.read_text(encoding="utf-8")
+            self.assertIn("min-width: 180px;", txt)
+            self.assertNotIn("min-height:", txt)
+
+
 if __name__ == "__main__":
     unittest.main()

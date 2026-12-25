@@ -161,6 +161,7 @@ def _resolve_media_styles(
     parent_font_size: float,
     diagnostics: list[Diagnostic],
     tag_name: str,
+    base_styles: dict[str, str] | None = None,
 ) -> list[tuple[str, dict[str, str]]]:
     resolved_list: list[tuple[str, dict[str, str]]] = []
     for condition, decls in raw_media:
@@ -179,8 +180,9 @@ def _resolve_media_styles(
             current_font_size=current_font_size,
             parent_font_size=parent_font_size,
         )
-        if normalized:
-            resolved_list.append((condition, normalized))
+        final_media = apply_box_sizing(normalized, base_styles=base_styles)
+        if final_media:
+            resolved_list.append((condition, final_media))
     return resolved_list
 
 
@@ -255,6 +257,7 @@ def _build_node(
         parent_font_size=parent_font_size,
         diagnostics=diagnostics,
         tag_name=tag.name,
+        base_styles=styles,
     )
 
     raw_states = compute_state_styles(tag, rules)
@@ -350,6 +353,7 @@ def parse_html(
     root_vars = extract_root_vars(rules)
     root_font_size = 16.0
     root_inherited: dict[str, str] = {}
+    html_window_constraints: dict[str, str] = {}
     if soup.html is not None:
         html_raw = compute_raw_styles(soup.html, rules)
         for prop, val in html_raw.items():
@@ -363,6 +367,15 @@ def parse_html(
         for prop in INHERITED_PROPERTIES:
             if prop in html_resolved:
                 root_inherited[prop] = html_resolved[prop]
+        html_norm = normalize_length_values(
+            expand_shorthands(html_resolved),
+            root_font_size=root_font_size,
+            current_font_size=root_font_size,
+            parent_font_size=root_font_size,
+        )
+        for prop in ("min-width", "min-height", "max-width", "max-height"):
+            if prop in html_norm:
+                html_window_constraints[prop] = html_norm[prop]
 
     title = " ".join(soup.title.get_text().split()) if soup.title else "App"
 
@@ -404,6 +417,9 @@ def parse_html(
                 if isinstance(child, Tag)
             ],
         )
+
+    for prop, val in html_window_constraints.items():
+        root.styles.setdefault(prop, val)
 
     return IRDocument(title=title, root=root, diagnostics=diagnostics)
 

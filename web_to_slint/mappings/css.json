@@ -33,6 +33,16 @@
       "visible": "true"
     }
   },
+  "object-fit": {
+    "target": "paint",
+    "slint": "image-fit",
+    "values": {
+      "contain": "contain",
+      "cover": "cover",
+      "fill": "fill",
+      "none": "preserve"
+    }
+  },
 
   "padding":        { "target": "layout", "slint": "padding" },
   "padding-top":    { "target": "layout", "slint": "padding-top" },

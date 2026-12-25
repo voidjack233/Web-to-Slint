@@ -3,11 +3,29 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from .converter import SlintConverter, SlintDocument
+from .converter import (
+    DEFAULT_MIN_WINDOW_HEIGHT,
+    DEFAULT_MIN_WINDOW_WIDTH,
+    UNSET,
+    SlintConverter,
+    SlintDocument,
+    WindowConstraints,
+)
 from .emitter import emit_slint
 from .ir import Diagnostic, IRDocument
 from .parser import parse_file, parse_html
 from .registry import Registry
+
+__all__ = [
+    "CompileResult",
+    "DEFAULT_MIN_WINDOW_HEIGHT",
+    "DEFAULT_MIN_WINDOW_WIDTH",
+    "UNSET",
+    "WindowConstraints",
+    "compile_file",
+    "compile_html",
+    "translate",
+]
 
 
 @dataclass
@@ -22,10 +40,13 @@ def compile_html(
     html: str,
     base_dir: Path | None = None,
     registry: Registry | None = None,
+    window_constraints: WindowConstraints | None = None,
 ) -> CompileResult:
     reg = registry or Registry()
     ir_doc = parse_html(html, base_dir=base_dir, registry=reg)
-    slint_doc = SlintConverter(registry=reg).convert(ir_doc)
+    slint_doc = SlintConverter(
+        registry=reg, window_constraints=window_constraints
+    ).convert(ir_doc)
     code = emit_slint(slint_doc)
     return CompileResult(
         ir=ir_doc,
@@ -38,10 +59,13 @@ def compile_html(
 def compile_file(
     html_path: str | Path,
     registry: Registry | None = None,
+    window_constraints: WindowConstraints | None = None,
 ) -> CompileResult:
     reg = registry or Registry()
     ir_doc = parse_file(html_path, registry=reg)
-    slint_doc = SlintConverter(registry=reg).convert(ir_doc)
+    slint_doc = SlintConverter(
+        registry=reg, window_constraints=window_constraints
+    ).convert(ir_doc)
     code = emit_slint(slint_doc)
     return CompileResult(
         ir=ir_doc,
@@ -54,8 +78,9 @@ def compile_file(
 def translate(
     html_path: str | Path,
     output_path: str | Path | None = None,
+    window_constraints: WindowConstraints | None = None,
 ) -> str:
-    result = compile_file(html_path)
+    result = compile_file(html_path, window_constraints=window_constraints)
     for diag in result.diagnostics:
         print(f"{diag.level.capitalize()}: {diag.message}")
 

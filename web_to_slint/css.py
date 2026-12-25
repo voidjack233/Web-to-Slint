@@ -730,6 +730,13 @@ def _normalize_single_length(
 
     ref_fs = parent_font_size if prop == "font-size" else current_font_size
 
+    if stripped.lower().startswith("fit-content(") and stripped.endswith(")"):
+        inner = stripped[12:-1].strip()
+        norm_inner = _normalize_single_length(
+            prop, inner, root_font_size, current_font_size, parent_font_size
+        )
+        return f"fit-content({norm_inner})"
+
     if stripped.startswith("calc(") and stripped.endswith(")"):
         inner = stripped[5:-1].strip()
         m = re.match(r"^(.+?)\s+([+-])\s+(.+)$", inner)
@@ -835,35 +842,47 @@ def normalize_length_values(
     return result
 
 
-def apply_box_sizing(styles: dict[str, str]) -> dict[str, str]:
-    """Convert explicit content-box px width/height to Slint border-box equivalents."""
-    if styles.get("box-sizing") != "content-box":
+def apply_box_sizing(
+    styles: dict[str, str],
+    base_styles: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Convert explicit content-box px box dimensions to Slint border-box equivalents."""
+    effective_box = styles.get("box-sizing") or (
+        base_styles.get("box-sizing") if base_styles else None
+    )
+    if effective_box != "content-box":
         return styles
 
     out = dict(styles)
+    lookup = {**(base_styles or {}), **out}
 
     def _side_px(name: str, fallback: str) -> float:
-        raw = out.get(name, out.get(fallback, "0px"))
+        raw = lookup.get(name, lookup.get(fallback, "0px"))
         parsed = parse_px(raw)
         return parsed if parsed is not None else 0.0
 
-    if "width" in out:
-        w = parse_px(out["width"])
-        if w is not None:
-            pad_l = _side_px("padding-left", "padding")
-            pad_r = _side_px("padding-right", "padding")
-            b_l = _side_px("border-left-width", "border-width")
-            b_r = _side_px("border-right-width", "border-width")
-            out["width"] = _fmt_px(w + pad_l + pad_r + b_l + b_r)
+    pad_l = _side_px("padding-left", "padding")
+    pad_r = _side_px("padding-right", "padding")
+    pad_t = _side_px("padding-top", "padding")
+    pad_b = _side_px("padding-bottom", "padding")
+    b_l = _side_px("border-left-width", "border-width")
+    b_r = _side_px("border-right-width", "border-width")
+    b_t = _side_px("border-top-width", "border-width")
+    b_b = _side_px("border-bottom-width", "border-width")
+    extra_h = pad_l + pad_r + b_l + b_r
+    extra_v = pad_t + pad_b + b_t + b_b
 
-    if "height" in out:
-        h = parse_px(out["height"])
-        if h is not None:
-            pad_t = _side_px("padding-top", "padding")
-            pad_b = _side_px("padding-bottom", "padding")
-            b_t = _side_px("border-top-width", "border-width")
-            b_b = _side_px("border-bottom-width", "border-width")
-            out["height"] = _fmt_px(h + pad_t + pad_b + b_t + b_b)
+    for prop in ("width", "min-width", "max-width"):
+        if prop in out and extra_h:
+            w = parse_px(out[prop])
+            if w is not None:
+                out[prop] = _fmt_px(w + extra_h)
+
+    for prop in ("height", "min-height", "max-height"):
+        if prop in out and extra_v:
+            h = parse_px(out[prop])
+            if h is not None:
+                out[prop] = _fmt_px(h + extra_v)
 
     return out
 
