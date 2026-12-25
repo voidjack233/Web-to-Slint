@@ -1112,6 +1112,22 @@ def _extract_primary_font(raw_family: str) -> str:
     return first
 
 
+def _subtree_references_root_size(nodes: list[SlintNode | SlintComment]) -> bool:
+    for item in nodes:
+        if not isinstance(item, SlintNode):
+            continue
+        if item.condition and ("root.width" in item.condition or "root.height" in item.condition):
+            return True
+        for prop in item.properties:
+            if isinstance(prop.value, str) and (
+                "root.width" in prop.value or "root.height" in prop.value
+            ):
+                return True
+        if _subtree_references_root_size(item.children):
+            return True
+    return False
+
+
 class SlintConverter:
     def __init__(self, registry: Registry | None = None):
         self.registry = registry or Registry()
@@ -3446,6 +3462,19 @@ class SlintConverter:
         body_children = self._convert_container(
             ir_doc.root, ctx, skip_paint=True, responsive=root_resp
         )
+        # When descendants react to root.width/root.height (e.g. @media or vw/vh),
+        # decouple the root body layout from Window's intrinsic layoutinfo to break
+        # Slint binding loops and keep the window interactively resizable.
+        if (
+            len(body_children) == 1
+            and isinstance(body_children[0], SlintNode)
+            and _subtree_references_root_size(body_children)
+        ):
+            root_body = body_children[0]
+            _set_or_replace_prop(root_body, SlintProperty("x", "0px", "raw"))
+            _set_or_replace_prop(root_body, SlintProperty("y", "0px", "raw"))
+            _set_or_replace_prop(root_body, SlintProperty("width", "100%", "raw"))
+            _set_or_replace_prop(root_body, SlintProperty("height", "100%", "raw"))
 
         # Window dimensions are responsive inputs; never emit self-referencing bindings.
         window_resp: list[tuple[str, dict[str, str]]] = []
@@ -3473,15 +3502,35 @@ class SlintConverter:
         raw_window_props = self._collect_css_props(
             ir_doc.root.styles, "paint", responsive=window_resp, ctx=ctx, tag_name="body"
         )
-        window_props = [
-            p
-            for p in raw_window_props
-            if not (
-                p.name in ("width", "height")
-                and isinstance(p.value, str)
-                and (p.value == "auto" or _is_percent(p.value))
-            )
-        ]
+        # Map root CSS width/height to preferred-width/preferred-height so Slint Window
+        # opens at the authored initial size while staying interactively resizable.
+        # Explicit min-*/max-* constraints on <body> are preserved directly.
+        existing_window_names = {p.name for p in raw_window_props}
+        window_props: list[SlintProperty] = []
+        for p in raw_window_props:
+            val_str = str(p.value) if isinstance(p.value, str) else ""
+            if p.name in _WINDOW_SIZING_PROPS and isinstance(p.value, str):
+                if (
+                    val_str == "auto"
+                    or _is_percent(val_str)
+                    or "root.width" in val_str
+                    or "root.height" in val_str
+                ):
+                    continue
+            if p.name == "width":
+                if "preferred-width" not in existing_window_names:
+                    window_props.append(
+                        SlintProperty("preferred-width", p.value, p.kind)
+                    )
+                    existing_window_names.add("preferred-width")
+            elif p.name == "height":
+                if "preferred-height" not in existing_window_names:
+                    window_props.append(
+                        SlintProperty("preferred-height", p.value, p.kind)
+                    )
+                    existing_window_names.add("preferred-height")
+            else:
+                window_props.append(p)
         window_handlers = [
             SlintHandler(
                 name="init",

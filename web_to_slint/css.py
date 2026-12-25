@@ -20,7 +20,6 @@ INHERITED_PROPERTIES: frozenset[str] = frozenset(
         "list-style",
         "list-style-type",
         "scrollbar-color",
-        "scrollbar-width",
     }
 )
 

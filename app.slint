@@ -427,14 +427,18 @@ component WebTextInput inherits Rectangle {
 
 export component App inherits Window {
     title: "PulseUI — Analytics Dashboard";
-    width: 1280px;
-    height: 800px;
+    preferred-width: 1280px;
+    preferred-height: 800px;
     background: #f1f5f9;
     init => { Palette.color-scheme = ColorScheme.light; }
     callback open-link(string);
 
     HorizontalLayout {
         padding: 0px;
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
         if !(root.width <= 768px) : Rectangle {
             width: 248px;
             background: #ffffff;

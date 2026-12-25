@@ -1124,8 +1124,50 @@ class TestSizingAndBindingSemantics(unittest.TestCase):
         <head>
         <style>
             body { width: 1280px; height: 800px; background: #ffffff; }
+            .box { padding: 8px; }
             @media (max-width: 1024px) {
                 body { width: 100%; height: auto; background: #0f172a; }
+                .box { padding: 4px; }
+            }
+        </style>
+        </head>
+        <body><div class="box"><p>Hi</p></div></body>
+        </html>
+        """
+        result = compile_html(html)
+        wprops = {p.name: str(p.value) for p in result.slint_doc.properties}
+        self.assertNotIn("width", wprops)
+        self.assertNotIn("height", wprops)
+        self.assertEqual(wprops["preferred-width"], "1280px")
+        self.assertEqual(wprops["preferred-height"], "800px")
+        self.assertNotIn("root.width", wprops["preferred-width"])
+        self.assertNotIn("auto", wprops["preferred-height"])
+        self.assertEqual(
+            wprops["background"], "root.width <= 1024px ? #0f172a : #ffffff"
+        )
+        self.assertTrue(
+            any("window dimensions" in d.message for d in result.diagnostics)
+        )
+        # Responsive root body layout is decoupled from Window layoutinfo to avoid loops.
+        root_body = result.slint_doc.children[0]
+        rb_props = {p.name: str(p.value) for p in root_body.properties}
+        self.assertEqual(rb_props.get("x"), "0px")
+        self.assertEqual(rb_props.get("y"), "0px")
+        self.assertEqual(rb_props.get("width"), "100%")
+        self.assertEqual(rb_props.get("height"), "100%")
+
+    def test_window_preserves_explicit_min_max_and_skips_viewport_units(self) -> None:
+        html = """
+        <!DOCTYPE html>
+        <html>
+        <head>
+        <style>
+            body {
+                width: 100vw;
+                height: 100vh;
+                min-width: 320px;
+                max-width: 1440px;
+                min-height: 240px;
             }
         </style>
         </head>
@@ -1134,16 +1176,58 @@ class TestSizingAndBindingSemantics(unittest.TestCase):
         """
         result = compile_html(html)
         wprops = {p.name: str(p.value) for p in result.slint_doc.properties}
-        self.assertEqual(wprops["width"], "1280px")
-        self.assertEqual(wprops["height"], "800px")
-        self.assertNotIn("root.width", wprops["width"])
-        self.assertNotIn("auto", wprops["height"])
-        self.assertEqual(
-            wprops["background"], "root.width <= 1024px ? #0f172a : #ffffff"
-        )
-        self.assertTrue(
-            any("window dimensions" in d.message for d in result.diagnostics)
-        )
+        self.assertNotIn("width", wprops)
+        self.assertNotIn("height", wprops)
+        self.assertNotIn("preferred-width", wprops)
+        self.assertNotIn("preferred-height", wprops)
+        self.assertEqual(wprops["min-width"], "320px")
+        self.assertEqual(wprops["max-width"], "1440px")
+        self.assertEqual(wprops["min-height"], "240px")
+
+    def test_scrollbar_color_inherits_but_scrollbar_width_does_not(self) -> None:
+        html = """
+        <style>
+            .outer {
+                overflow-y: auto;
+                scrollbar-color: #2563eb #e2e8f0;
+                scrollbar-width: none;
+            }
+            .inner {
+                overflow-y: auto;
+            }
+            .inner-explicit {
+                overflow-y: auto;
+                scrollbar-width: inherit;
+            }
+        </style>
+        <div class="outer">
+            <div class="inner"><p>A</p></div>
+            <div class="inner-explicit"><p>B</p></div>
+        </div>
+        """
+        result = compile_html(html)
+        scrolls = [
+            n
+            for n in _walk_slint_nodes(result.slint_doc.children)
+            if n.element == "WebScrollView"
+        ]
+        self.assertEqual(len(scrolls), 3)
+        outer_p = {p.name: p.value for p in scrolls[0].properties}
+        inner_p = {p.name: p.value for p in scrolls[1].properties}
+        explicit_p = {p.name: p.value for p in scrolls[2].properties}
+
+        # outer has scrollbar-width: none and scrollbar-color
+        self.assertEqual(outer_p["vertical-scrollbar-policy"], "ScrollBarPolicy.always-off")
+        self.assertEqual(outer_p["scrollbar-thumb-color"], "#2563eb")
+        self.assertEqual(outer_p["scrollbar-track-color"], "#e2e8f0")
+
+        # inner inherits scrollbar-color, NOT scrollbar-width
+        self.assertEqual(inner_p["vertical-scrollbar-policy"], "ScrollBarPolicy.as-needed")
+        self.assertEqual(inner_p["scrollbar-thumb-color"], "#2563eb")
+        self.assertEqual(inner_p["scrollbar-track-color"], "#e2e8f0")
+
+        # inner-explicit opts into scrollbar-width: inherit
+        self.assertEqual(explicit_p["vertical-scrollbar-policy"], "ScrollBarPolicy.always-off")
 
     def test_no_literal_auto_and_compatible_ternary_types(self) -> None:
         html = """
@@ -1240,9 +1324,22 @@ class TestSizingAndBindingSemantics(unittest.TestCase):
 
     def test_example_index_has_no_sizing_or_binding_defects(self) -> None:
         result = compile_file(EXAMPLE_HTML)
+        wprops = {p.name: str(p.value) for p in result.slint_doc.properties}
+        # Window uses preferred-width/preferred-height (resizable) and never fixes width/height.
+        self.assertNotIn("width", wprops)
+        self.assertNotIn("height", wprops)
+        self.assertEqual(wprops.get("preferred-width"), "1280px")
+        self.assertEqual(wprops.get("preferred-height"), "800px")
+        # Responsive root body layout is decoupled from Window layoutinfo.
+        root_body = result.slint_doc.children[0]
+        rb_props = {p.name: str(p.value) for p in root_body.properties}
+        self.assertEqual(rb_props.get("x"), "0px")
+        self.assertEqual(rb_props.get("y"), "0px")
+        self.assertEqual(rb_props.get("width"), "100%")
+        self.assertEqual(rb_props.get("height"), "100%")
         # Window properties must never self-reference root.width/height or use auto/%
         for p in result.slint_doc.properties:
-            if p.name in ("width", "height"):
+            if p.name in ("width", "height", "preferred-width", "preferred-height"):
                 val = str(p.value)
                 self.assertNotIn("root.width", val)
                 self.assertNotIn("root.height", val)

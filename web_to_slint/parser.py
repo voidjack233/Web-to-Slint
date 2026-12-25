@@ -56,6 +56,7 @@ def _resolve_node_styles(
     parent_font_size: float,
     diagnostics: list[Diagnostic],
     tag_name: str,
+    parent_styles: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], dict[str, str], float]:
     """Return (final_styles, next_inherited_styles, current_font_size_px)."""
     var_warnings: list[str] = []
@@ -93,6 +94,8 @@ def _resolve_node_styles(
         if low == "inherit":
             if prop in inherited_styles:
                 combined[prop] = inherited_styles[prop]
+            elif parent_styles and prop in parent_styles:
+                combined[prop] = parent_styles[prop]
             else:
                 combined.pop(prop, None)
         elif low == "initial":
@@ -218,6 +221,7 @@ def _build_node(
     root_font_size: float,
     parent_font_size: float,
     diagnostics: list[Diagnostic],
+    parent_styles: dict[str, str] | None = None,
 ) -> IRNode:
     spec = registry.get_element(tag.name)
     role = spec["role"] if spec else None
@@ -239,6 +243,7 @@ def _build_node(
         parent_font_size=parent_font_size,
         diagnostics=diagnostics,
         tag_name=tag.name,
+        parent_styles=parent_styles,
     )
 
     raw_media = compute_media_styles(tag, media_rules)
@@ -286,6 +291,7 @@ def _build_node(
                     root_font_size,
                     current_fs,
                     diagnostics,
+                    parent_styles=styles,
                 )
             )
         elif (
