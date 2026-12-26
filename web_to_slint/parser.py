@@ -38,7 +38,7 @@ from .ir import (
     IRNode,
     IRRepeatNode,
 )
-from .css_color import is_transparent_color, normalize_css_colors
+from .css.color import is_transparent_color, normalize_css_colors
 from .registry import Registry, strategy_for_role
 
 _SHORTHAND_LONGHANDS: dict[str, tuple[str, ...]] = {

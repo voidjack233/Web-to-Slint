@@ -687,7 +687,7 @@ def _soften_blurred_ambient_bg(node: IRNode, target: SlintNode) -> None:
         return
 
     from ..css import _split_spaces_respecting_parens, _split_top_level
-    from ..css_color import parse_css_color, rgba_to_hex
+    from ..css.color import parse_css_color, rgba_to_hex
 
     raw_colors: list[str] = []
     if bg_val.startswith("@linear-gradient(") or bg_val.startswith("@radial-gradient("):
@@ -744,7 +744,7 @@ def convert_positioned_overlay(
     has_both_y = top is not None and bottom is not None
 
     from ..css import _split_spaces_respecting_parens
-    from ..css_math import evaluate_css_math
+    from ..css.math import evaluate_css_math
 
     def _eval_translate_pct(tok: str) -> float | None:
         t = tok.strip()

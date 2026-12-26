@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .assets import resolve_web_asset
-from .css_color import is_transparent_color, replace_color_functions
+from .css.color import is_transparent_color, replace_color_functions
 from .ir import Diagnostic, IRNode
 
 _SVG_NS_RE = re.compile(r"^\{[^}]*\}")

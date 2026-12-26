@@ -587,11 +587,15 @@ class TestIRInspectionAndBoundaries(unittest.TestCase):
             self.assertNotIn("tree_sitter", conv_mods, f"{conv_file} must not import tree_sitter")
             self.assertNotIn("tree_sitter_javascript", conv_mods, f"{conv_file} must not import tree_sitter_javascript")
 
+        css_files = [
+            str(p.relative_to(REPO_ROOT))
+            for p in sorted((REPO_ROOT / "web_to_slint" / "css").glob("*.py"))
+        ]
         for rel in (
             "web_to_slint/ir.py",
             "web_to_slint/emitter.py",
             "web_to_slint/parser.py",
-            "web_to_slint/css.py",
+            *css_files,
             "web_to_slint/registry.py",
         ):
             mods = imported_modules(rel)
