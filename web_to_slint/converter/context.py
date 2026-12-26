@@ -90,6 +90,10 @@ class _ConvertContext:
     scope: _ComponentScope | None = None
     mutated_properties: set[str] = field(default_factory=set)
     active_form_submit: list[IRAction] | None = None
+    group_hover_ta_id: str | None = None
+    web_root: object | None = None
+    public_dir: object | None = None
+    base_url: str = "/"
 
     def next_id(self, prefix: str) -> str:
         self.id_counter += 1

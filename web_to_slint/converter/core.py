@@ -17,6 +17,7 @@ from ..ir import (
 from ..registry import Registry
 from .actions import format_action_body, lower_actions
 from .ast import (
+    RECTANGLE_ONLY_PROPS,
     SlintComment,
     SlintComponent,
     SlintDocument,
@@ -97,9 +98,10 @@ from .widgets import (
     convert_list,
     convert_select,
     convert_simple_element,
+    convert_svg,
     convert_text_node,
 )
-from ..css import parse_px
+from ..css import INHERITED_PROPERTIES, parse_px
 
 
 class SlintConverter:
@@ -194,14 +196,16 @@ class SlintConverter:
         ):
             paint_props.append(SlintProperty("clip", "true", "raw"))
 
-        # Separate positioned overlay children (absolute / fixed).
+        # Separate positioned overlay children (absolute / fixed), preserving DOM order and z-index.
         flow_children: list[IRChild] = []
-        overlay_children: list[IRNode] = []
-        for child in node.children:
+        overlay_children: list[tuple[int, IRNode]] = []
+        min_flow_idx: int | None = None
+        max_flow_z = 0
+        for child_idx, child in enumerate(node.children):
             if isinstance(child, IRNode):
                 pos = child.styles.get("position", "")
                 if pos in ("absolute", "fixed"):
-                    overlay_children.append(child)
+                    overlay_children.append((child_idx, child))
                     continue
                 if pos == "sticky":
                     ctx.diagnostics.append(
@@ -211,7 +215,41 @@ class SlintConverter:
                             tag=child.tag,
                         )
                     )
+                if min_flow_idx is None:
+                    min_flow_idx = child_idx
+                raw_z = child.styles.get("z-index", "")
+                if raw_z:
+                    try:
+                        max_flow_z = max(max_flow_z, int(float(raw_z)))
+                    except ValueError:
+                        pass
+            else:
+                if min_flow_idx is None:
+                    min_flow_idx = child_idx
             flow_children.append(child)
+
+        # Fallback for directly constructed IR containers carrying text without children.
+        if not node.children and (node.text or node.dynamic_text is not None):
+            inh_keys = INHERITED_PROPERTIES | {"text-transform"}
+            text_node_styles = {k: v for k, v in styles.items() if k in inh_keys}
+            text_node_resp = [
+                (cond, {k: v for k, v in rstyles.items() if k in inh_keys})
+                for cond, rstyles in node.responsive_styles
+                if any(k in inh_keys for k in rstyles)
+            ]
+            flow_children.append(
+                IRNode(
+                    tag="#text",
+                    role="text_node",
+                    strategy=ConversionStrategy.DIRECT,
+                    attributes={},
+                    styles=text_node_styles,
+                    text=node.text,
+                    children=[],
+                    responsive_styles=text_node_resp,
+                    dynamic_text=node.dynamic_text,
+                )
+            )
 
         # Propagate definite/indefinite parent dimension context to descendants.
         prev_def_w = ctx.parent_definite_width
@@ -465,10 +503,30 @@ class SlintConverter:
             styles,
         )
 
-        # Build positioned overlay nodes and per-side border dividers.
-        overlay_nodes: list[SlintNode | SlintComment] = []
-        for ochild in overlay_children:
-            overlay_nodes.extend(convert_positioned_overlay(self, ochild, ctx))
+        # Build positioned overlay nodes partitioned behind/in-front-of flow layout.
+        before_overlays: list[SlintNode | SlintComment] = []
+        after_overlays: list[SlintNode | SlintComment] = []
+        for orig_idx, ochild in overlay_children:
+            z_val = 0
+            raw_z = ochild.styles.get("z-index", "")
+            if raw_z:
+                try:
+                    z_val = int(float(raw_z))
+                except ValueError:
+                    z_val = 0
+            rendered_ov = convert_positioned_overlay(self, ochild, ctx)
+            go_before = z_val < 0 or (
+                z_val == 0
+                and (
+                    max_flow_z > 0
+                    or (min_flow_idx is not None and orig_idx < min_flow_idx)
+                )
+            )
+            if go_before:
+                before_overlays.extend(rendered_ov)
+            else:
+                after_overlays.extend(rendered_ov)
+        overlay_nodes: list[SlintNode | SlintComment] = [*before_overlays, *after_overlays]
         side_dividers = [] if skip_paint else build_side_borders(styles)
 
         only_stretch_paint = bool(paint_props) and all(
@@ -477,6 +535,21 @@ class SlintConverter:
         only_box_paint = bool(paint_props) and all(
             p.name in _WRAPPER_BOX_PROPS for p in paint_props
         )
+
+        gh_bg = node.state_styles.get("group-hover", {}).get("background")
+        if not skip_paint and ctx.group_hover_ta_id and gh_bg:
+            base_bg = "transparent"
+            bg_idx: int | None = None
+            for i_p, p_item in enumerate(paint_props):
+                if p_item.name == "background":
+                    base_bg = str(p_item.value)
+                    bg_idx = i_p
+                    break
+            gh_bg_expr = f"{ctx.group_hover_ta_id}.has-hover ? {gh_bg} : {base_bg}"
+            if bg_idx is not None:
+                paint_props[bg_idx] = SlintProperty("background", gh_bg_expr, "raw")
+            else:
+                paint_props.insert(0, SlintProperty("background", gh_bg_expr, "raw"))
 
         if is_scrollable:
             return wrap_scrollable_container(
@@ -507,7 +580,7 @@ class SlintConverter:
                 SlintNode(
                     element="Rectangle",
                     properties=paint_props,
-                    children=[layout_node, *side_dividers, *overlay_nodes],
+                    children=[*before_overlays, layout_node, *side_dividers, *after_overlays],
                 )
             ]
         else:
@@ -541,6 +614,11 @@ class SlintConverter:
 
         if node.strategy == ConversionStrategy.IGNORE:
             return []
+
+        if node.tag == "svg":
+            svg_nodes = convert_svg(node, ctx, responsive=translate_responsive(node, ctx))
+            if svg_nodes is not None:
+                return svg_nodes
 
         if node.strategy == ConversionStrategy.UNSUPPORTED:
             note = spec.get("note", "Not supported natively in Slint")
@@ -745,6 +823,10 @@ class SlintConverter:
         shared_imports: set[str],
         shared_helpers: set[str],
         diagnostics: list[Diagnostic],
+        *,
+        web_root: object | None = None,
+        public_dir: object | None = None,
+        base_url: str = "/",
     ) -> SlintComponent:
         scope = symbols.component_scopes[ir_comp.name]
         slint_name = symbols.component_names[ir_comp.name]
@@ -759,6 +841,9 @@ class SlintConverter:
             parent_definite_height=_is_definite_length(
                 ir_comp.root.styles.get("height"), False
             ),
+            web_root=web_root,
+            public_dir=public_dir,
+            base_url=base_url,
         )
         prop_decls, cb_lines = build_scope_declarations(
             scope,
@@ -863,6 +948,9 @@ class SlintConverter:
             parent_definite_height=_is_definite_length(root_height, False),
             symbols=symbols,
             scope=app_scope,
+            web_root=ir_doc.web_root,
+            public_dir=ir_doc.public_dir,
+            base_url=ir_doc.base_url,
         )
 
         # Build struct definitions (auto-exporting any transitively reachable from exported APIs).
@@ -898,6 +986,9 @@ class SlintConverter:
                     ctx.imports,
                     ctx.helpers,
                     ctx.diagnostics,
+                    web_root=ctx.web_root,
+                    public_dir=ctx.public_dir,
+                    base_url=ctx.base_url,
                 )
             )
 
@@ -922,16 +1013,60 @@ class SlintConverter:
         # When descendants react to root.width/root.height (e.g. @media or vw/vh),
         # decouple the root body layout from Window's intrinsic layoutinfo to break
         # Slint binding loops and keep the window interactively resizable.
+        # Wrap scrollable responsive documents in a viewport WebScrollView so mobile
+        # viewports (e.g. 390x844) scroll smoothly instead of clipping off-screen.
         if (
             len(body_children) == 1
             and isinstance(body_children[0], SlintNode)
             and _subtree_references_root_size(body_children)
         ):
             root_body = body_children[0]
-            _set_or_replace_prop(root_body, SlintProperty("x", "0px", "raw"))
-            _set_or_replace_prop(root_body, SlintProperty("y", "0px", "raw"))
-            _set_or_replace_prop(root_body, SlintProperty("width", "100%", "raw"))
-            _set_or_replace_prop(root_body, SlintProperty("height", "100%", "raw"))
+            body_ov = ir_doc.root.styles.get("overflow", "").strip().lower()
+            body_ov_y = ir_doc.root.styles.get("overflow-y", body_ov).strip().lower()
+            has_full_vh_child = any(
+                isinstance(ch, IRNode)
+                and (
+                    ch.styles.get("min-height", "").replace(" ", "") in ("root.height*1", "100vh")
+                    or ch.styles.get("height", "").replace(" ", "") in ("root.height*1", "100vh")
+                )
+                for ch in ir_doc.root.children
+            )
+            should_wrap_viewport = (
+                body_ov_y != "hidden"
+                and root_body.element != "WebScrollView"
+                and (body_ov_y in ("auto", "scroll") or has_full_vh_child)
+            )
+            if should_wrap_viewport:
+                ctx.helpers.add("WebScrollView")
+                body_children = [
+                    SlintNode(
+                        element="WebScrollView",
+                        properties=[
+                            SlintProperty("x", "0px", "raw"),
+                            SlintProperty("y", "0px", "raw"),
+                            SlintProperty("width", "100%", "raw"),
+                            SlintProperty("height", "100%", "raw"),
+                            SlintProperty(
+                                "horizontal-scrollbar-policy",
+                                "ScrollBarPolicy.always-off",
+                                "raw",
+                            ),
+                            SlintProperty(
+                                "vertical-scrollbar-policy",
+                                "ScrollBarPolicy.as-needed",
+                                "raw",
+                            ),
+                            SlintProperty("horizontal-scrolling-enabled", "false", "raw"),
+                            SlintProperty("content-width", "self.visible-width", "raw"),
+                        ],
+                        children=[root_body],
+                    )
+                ]
+            else:
+                _set_or_replace_prop(root_body, SlintProperty("x", "0px", "raw"))
+                _set_or_replace_prop(root_body, SlintProperty("y", "0px", "raw"))
+                _set_or_replace_prop(root_body, SlintProperty("width", "100%", "raw"))
+                _set_or_replace_prop(root_body, SlintProperty("height", "100%", "raw"))
 
         # Window dimensions are responsive inputs; never emit self-referencing bindings.
         window_resp: list[tuple[str, dict[str, str]]] = []
@@ -965,6 +1100,8 @@ class SlintConverter:
         css_constraints: dict[str, str] = {}
         window_props: list[SlintProperty] = []
         for p in raw_window_props:
+            if p.name in RECTANGLE_ONLY_PROPS and p.name != "background":
+                continue
             val_str = str(p.value) if isinstance(p.value, str) else ""
             if p.name in _WINDOW_SIZING_PROPS and isinstance(p.value, str):
                 if (
@@ -1060,6 +1197,7 @@ class SlintConverter:
         ]
 
         protected_app_refs = _collect_referenced_node_props(body_children, window_handlers)
+        grouped_diagnostics = _group_diagnostics(ctx.diagnostics)
         return SlintDocument(
             title=ir_doc.title,
             component_name="App",
@@ -1074,9 +1212,45 @@ class SlintConverter:
                 parent_element="Window",
                 protected_by_id=protected_app_refs,
             ),
-            diagnostics=ctx.diagnostics,
+            diagnostics=grouped_diagnostics,
             helper_components=[_HELPER_COMPONENTS[name] for name in sorted(ctx.helpers)],
             structs=slint_structs,
             components=slint_components,
             property_decls=app_prop_decls,
         )
+
+
+def _group_diagnostics(diagnostics: list[Diagnostic]) -> list[Diagnostic]:
+    """Collapse identical non-line-located diagnostics into a single entry with count."""
+    out: list[Diagnostic] = []
+    index_by_key: dict[tuple[str, str, str | None, str | None], int] = {}
+    counts: list[int] = []
+    for diag in diagnostics:
+        if diag.line is not None:
+            out.append(diag)
+            counts.append(1)
+            continue
+        key = (diag.level, diag.message, diag.tag, diag.source)
+        prev_idx = index_by_key.get(key)
+        if prev_idx is None:
+            index_by_key[key] = len(out)
+            out.append(diag)
+            counts.append(1)
+        else:
+            counts[prev_idx] += 1
+    result: list[Diagnostic] = []
+    for diag, cnt in zip(out, counts):
+        if cnt > 1:
+            result.append(
+                Diagnostic(
+                    level=diag.level,
+                    message=f"{diag.message} ({cnt} occurrences)",
+                    tag=diag.tag,
+                    source=diag.source,
+                    line=diag.line,
+                    column=diag.column,
+                )
+            )
+        else:
+            result.append(diag)
+    return result

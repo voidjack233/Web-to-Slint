@@ -1083,53 +1083,180 @@ def _unwrap_strict_fragment(child: ReactChild | None) -> ReactChild | None:
     return cur
 
 
+_MAX_BUNDLE_CHUNKS = 64
+
+
+def _warn_dynamic_imports(root_node: Any, js_path: Path, diagnostics: list[Diagnostic]) -> None:
+    """Emit warnings for any dynamic import() calls in a production bundle chunk."""
+
+    def _walk(n: Any) -> None:
+        if n.type == "call_expression":
+            fn = n.child_by_field_name("function")
+            if fn is not None and fn.type == "import":
+                sp = _span_of(n, str(js_path))
+                diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message="dynamic import() is not statically supported in production bundles",
+                        source=sp.file,
+                        line=sp.line,
+                        column=sp.column,
+                    )
+                )
+        for ch in n.named_children:
+            _walk(ch)
+
+    _walk(root_node)
+
+
 def _extract_bundle_js_into_model(
     js_path: Path,
     model: ReactAppModel,
     web_root: Path,
+    *,
+    base_url: str = "/",
 ) -> None:
     parser = _load_parser_for_suffix(".js")
-    src_bytes = js_path.read_bytes()
-    tree = parser.parse(src_bytes)
-    root = tree.root_node
-    conv = _TSXConverter(str(js_path), model.diagnostics)
-
     top_declarators: dict[str, Any] = {}
     declarator_texts: dict[str, str] = {}
     declarator_spans: dict[str, SourceSpan] = {}
     wrapper_helpers: set[str] = set()
-    entry_stmts: list[Any] = []
+    entry_stmts: list[tuple[Any, _TSXConverter, Path]] = []
 
-    for stmt in root.named_children:
-        raw_txt = _node_text(stmt)
-        if _is_modulepreload_polyfill(stmt, raw_txt):
+    visited: set[Path] = set()
+    queue: list[Path] = [js_path.resolve()]
+    chunk_count = 0
+
+    while queue:
+        cur_path = queue.pop(0).resolve()
+        if cur_path in visited:
             continue
-        if stmt.type in ("variable_declaration", "lexical_declaration"):
-            for ch in stmt.named_children:
-                if ch.type != "variable_declarator":
-                    continue
-                nm_node = ch.child_by_field_name("name")
-                val_node = ch.child_by_field_name("value")
-                if nm_node is None or nm_node.type != "identifier":
-                    model.diagnostics.append(
-                        Diagnostic(
-                            level="warning",
-                            message="unrecognized top-level destructuring in production bundle",
-                            source=str(js_path),
-                            line=ch.start_point[0] + 1,
-                            column=ch.start_point[1] + 1,
+        if chunk_count >= _MAX_BUNDLE_CHUNKS:
+            model.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=(
+                        f"bundle chunk traversal limit ({_MAX_BUNDLE_CHUNKS}) exceeded; "
+                        f"skipping '{cur_path.name}'"
+                    ),
+                    source=str(cur_path),
+                )
+            )
+            continue
+        visited.add(cur_path)
+        chunk_count += 1
+
+        try:
+            src_bytes = cur_path.read_bytes()
+        except OSError as exc:
+            model.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"failed to read bundle chunk {cur_path}: {exc}",
+                    source=str(cur_path),
+                )
+            )
+            continue
+
+        tree = parser.parse(src_bytes)
+        root = tree.root_node
+        chunk_conv = _TSXConverter(str(cur_path), model.diagnostics)
+        _warn_dynamic_imports(root, cur_path, model.diagnostics)
+
+        for stmt in root.named_children:
+            raw_txt = _node_text(stmt)
+            if _is_modulepreload_polyfill(stmt, raw_txt):
+                continue
+
+            if stmt.type == "import_statement":
+                src_node = stmt.child_by_field_name("source")
+                if src_node is not None:
+                    spec = _node_text(src_node).strip().strip("'\"")
+                    if spec and not is_remote_url(spec):
+                        resolved_chunk, err = resolve_web_asset(
+                            spec,
+                            web_root=web_root,
+                            current_dir=cur_path.parent,
+                            base_url=base_url,
                         )
-                    )
+                        if resolved_chunk is not None:
+                            if resolved_chunk.suffix.lower() == ".css":
+                                if resolved_chunk not in model.css_files:
+                                    model.css_files.append(resolved_chunk)
+                            elif resolved_chunk not in visited:
+                                queue.append(resolved_chunk)
+                        elif err and err != "remote":
+                            sp = _span_of(stmt, str(cur_path))
+                            model.diagnostics.append(
+                                Diagnostic(
+                                    level="warning",
+                                    message=err,
+                                    source=sp.file,
+                                    line=sp.line,
+                                    column=sp.column,
+                                )
+                            )
+                continue
+
+            if stmt.type == "export_statement":
+                src_node = stmt.child_by_field_name("source")
+                if src_node is not None:
+                    spec = _node_text(src_node).strip().strip("'\"")
+                    if spec and not is_remote_url(spec):
+                        resolved_chunk, err = resolve_web_asset(
+                            spec,
+                            web_root=web_root,
+                            current_dir=cur_path.parent,
+                            base_url=base_url,
+                        )
+                        if resolved_chunk is not None and resolved_chunk not in visited:
+                            queue.append(resolved_chunk)
+                        elif err and err != "remote":
+                            sp = _span_of(stmt, str(cur_path))
+                            model.diagnostics.append(
+                                Diagnostic(
+                                    level="warning",
+                                    message=err,
+                                    source=sp.file,
+                                    line=sp.line,
+                                    column=sp.column,
+                                )
+                            )
                     continue
-                nm = _node_text(nm_node)
-                top_declarators[nm] = val_node
-                v_txt = _node_text(val_node) if val_node is not None else ""
-                declarator_texts[nm] = v_txt
-                declarator_spans[nm] = _span_of(ch, str(js_path))
-                if _is_cjs_wrapper_helper(val_node, v_txt):
-                    wrapper_helpers.add(nm)
-        else:
-            entry_stmts.append(stmt)
+                decl = stmt.child_by_field_name("declaration")
+                if decl is not None:
+                    stmt = decl
+                else:
+                    continue
+
+            if stmt.type in ("variable_declaration", "lexical_declaration"):
+                for ch in stmt.named_children:
+                    if ch.type != "variable_declarator":
+                        continue
+                    nm_node = ch.child_by_field_name("name")
+                    val_node = ch.child_by_field_name("value")
+                    if nm_node is None or nm_node.type != "identifier":
+                        model.diagnostics.append(
+                            Diagnostic(
+                                level="warning",
+                                message="unrecognized top-level destructuring in production bundle",
+                                source=str(cur_path),
+                                line=ch.start_point[0] + 1,
+                                column=ch.start_point[1] + 1,
+                            )
+                        )
+                        continue
+                    nm = _node_text(nm_node)
+                    top_declarators[nm] = val_node
+                    v_txt = _node_text(val_node) if val_node is not None else ""
+                    declarator_texts[nm] = v_txt
+                    declarator_spans[nm] = _span_of(ch, str(cur_path))
+                    if _is_cjs_wrapper_helper(val_node, v_txt):
+                        wrapper_helpers.add(nm)
+            else:
+                entry_stmts.append((stmt, chunk_conv, cur_path))
+
+    conv = _TSXConverter(str(js_path), model.diagnostics)
 
     rt = _fingerprint_runtimes(top_declarators, declarator_texts, wrapper_helpers)
     if not rt.react_ns or not rt.react_dom_ns or (not rt.jsx_ns and not rt.react_ns):
@@ -1159,15 +1286,15 @@ def _extract_bundle_js_into_model(
 
     # Parse entry statements and locate `<react_dom_ns>.createRoot(...).render(...)`.
     render_calls: list[JSCallExpr] = []
-    unrecognized_entries: list[Any] = []
-    for stmt in entry_stmts:
+    unrecognized_entries: list[tuple[Any, Path]] = []
+    for stmt, st_conv, st_path in entry_stmts:
         if stmt.type == "function_declaration":
-            converted = conv.convert_stmt(stmt)
+            converted = st_conv.convert_stmt(stmt)
             for s in converted:
                 if isinstance(s, JSFuncDecl):
                     top_funcs[s.name] = s
             continue
-        converted = conv.convert_stmt(stmt)
+        converted = st_conv.convert_stmt(stmt)
         matched_render = False
         for s in converted:
             if isinstance(s, JSExprStmt) and isinstance(s.expr, JSCallExpr):
@@ -1186,10 +1313,10 @@ def _extract_bundle_js_into_model(
                     render_calls.append(c)
                     matched_render = True
         if not matched_render:
-            unrecognized_entries.append(stmt)
+            unrecognized_entries.append((stmt, st_path))
 
-    for u_stmt in unrecognized_entries:
-        sp = _span_of(u_stmt, str(js_path))
+    for u_stmt, u_path in unrecognized_entries:
+        sp = _span_of(u_stmt, str(u_path))
         model.diagnostics.append(
             Diagnostic(
                 level="warning",
@@ -1290,7 +1417,10 @@ def _extract_bundle_js_into_model(
             raw_s = str(expr.value or "")
             if raw_s.startswith(("./", "../", "/")):
                 resolved_asset, err = resolve_web_asset(
-                    raw_s, web_root=web_root, public_dir=model.public_dir
+                    raw_s,
+                    web_root=web_root,
+                    public_dir=model.public_dir,
+                    base_url=base_url,
                 )
                 if resolved_asset is not None:
                     model.asset_bindings[nm] = resolved_asset
@@ -1325,6 +1455,8 @@ def _extract_bundle_js_into_model(
 def parse_react_bundle_html(
     html: str,
     base_dir: Path,
+    *,
+    base_url: str = "/",
 ) -> ReactAppModel:
     """Parse a built React dist/index.html + JS bundle into a shared ReactAppModel."""
     web_root = base_dir.resolve()
@@ -1337,7 +1469,10 @@ def parse_react_bundle_html(
             href = tag.get("href")
             if href and not is_remote_url(str(href)):
                 css_path, err = resolve_web_asset(
-                    str(href), web_root=web_root, current_dir=web_root
+                    str(href),
+                    web_root=web_root,
+                    current_dir=web_root,
+                    base_url=base_url,
                 )
                 if css_path is not None and css_path not in model.css_files:
                     model.css_files.append(css_path)
@@ -1351,7 +1486,12 @@ def parse_react_bundle_html(
         src = tag.get("src")
         if not src or is_remote_url(str(src)):
             continue
-        js_path, err = resolve_web_asset(str(src), web_root=web_root, current_dir=web_root)
+        js_path, err = resolve_web_asset(
+            str(src),
+            web_root=web_root,
+            current_dir=web_root,
+            base_url=base_url,
+        )
         if js_path is not None:
             scripts.append(js_path)
         elif err and err != "remote":
@@ -1363,5 +1503,5 @@ def parse_react_bundle_html(
         )
         return model
 
-    _extract_bundle_js_into_model(scripts[0], model, web_root)
+    _extract_bundle_js_into_model(scripts[0], model, web_root, base_url=base_url)
     return model

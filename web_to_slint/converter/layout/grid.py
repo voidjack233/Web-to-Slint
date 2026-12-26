@@ -578,7 +578,9 @@ def convert_grid_container(
         )
 
     base_col_count = len(col_tracks) if col_tracks else (
-        1 if row_tracks and "column" in auto_flow.lower() else max(1, len(flow_children))
+        1
+        if (resp_cond_order or (row_tracks and "column" in auto_flow.lower()))
+        else max(1, len(flow_children))
     )
     base_placements = _compute_grid_placements(
         flow_children,
@@ -920,7 +922,12 @@ def convert_grid_with_non_ir_children(
         if styles.get("grid-template-columns")
         else []
     )
-    num_cols = max(1, len(col_tracks)) if col_tracks else max(1, len(grid_items))
+    auto_flow_col = "column" in styles.get("grid-auto-flow", "").lower()
+    num_cols = (
+        max(1, len(col_tracks))
+        if col_tracks
+        else (max(1, len(grid_items)) if auto_flow_col else 1)
+    )
     placed_grid: list[SlintNode | SlintComment | SlintSlot] = []
     for g_idx, g_item in enumerate(grid_items):
         if isinstance(g_item, SlintNode):
@@ -939,6 +946,15 @@ def convert_grid_with_non_ir_children(
                         g_item.properties.append(
                             SlintProperty(tp_k, tp_v, "raw")
                         )
+            elif num_cols == 1 and _get_prop_value(g_item, "width") is None:
+                if _get_prop_value(g_item, "horizontal-stretch") is None:
+                    g_item.properties.append(
+                        SlintProperty("horizontal-stretch", "1", "raw")
+                    )
+                if _get_prop_value(g_item, "min-width") is None:
+                    g_item.properties.append(
+                        SlintProperty("min-width", "0px", "raw")
+                    )
             _sanitize_layout_child_sizing(g_item, "GridLayout")
             _reconcile_dimension_constraints(g_item)
         placed_grid.append(g_item)

@@ -1330,6 +1330,8 @@ def _load_react_module_graph(
     public_dir: Path | None,
     model: ReactAppModel,
     visited: set[Path],
+    *,
+    base_url: str = "/",
 ) -> _ParsedModule | None:
     resolved = entry_path.resolve()
     if resolved in visited:
@@ -1348,7 +1350,11 @@ def _load_react_module_graph(
         ext = Path(src.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
         if ext in _CSS_EXTS:
             css_path, err = resolve_web_asset(
-                src, web_root=web_root, current_dir=resolved.parent, public_dir=public_dir
+                src,
+                web_root=web_root,
+                current_dir=resolved.parent,
+                public_dir=public_dir,
+                base_url=base_url,
             )
             if css_path is not None and css_path not in model.css_files:
                 model.css_files.append(css_path)
@@ -1365,7 +1371,11 @@ def _load_react_module_graph(
             continue
         if ext in _ASSET_EXTS:
             asset_path, err = resolve_web_asset(
-                src, web_root=web_root, current_dir=resolved.parent, public_dir=public_dir
+                src,
+                web_root=web_root,
+                current_dir=resolved.parent,
+                public_dir=public_dir,
+                base_url=base_url,
             )
             if asset_path is not None and imp.default_local:
                 model.asset_bindings[imp.default_local] = asset_path
@@ -1392,7 +1402,9 @@ def _load_react_module_graph(
                 )
             )
             continue
-        sub = _load_react_module_graph(target, web_root, public_dir, model, visited)
+        sub = _load_react_module_graph(
+            target, web_root, public_dir, model, visited, base_url=base_url
+        )
         if sub is not None:
             # Handle default/named import aliasing for components & constants.
             if imp.default_local and sub.default_export_name:
@@ -1414,14 +1426,20 @@ def _load_react_module_graph(
     return mod
 
 
-def parse_react_entry_file(entry_path: str | Path) -> ReactAppModel:
+def parse_react_entry_file(
+    entry_path: str | Path,
+    *,
+    base_url: str = "/",
+) -> ReactAppModel:
     """Parse a .tsx/.jsx/.ts/.js React entry file into a shared ReactAppModel."""
     path = Path(entry_path).resolve()
     web_root = path.parent.parent if path.parent.name == "src" else path.parent
     pub = web_root / "public"
     public_dir = pub if pub.is_dir() else None
     model = ReactAppModel(title=path.stem, web_root=web_root, public_dir=public_dir)
-    entry_mod = _load_react_module_graph(path, web_root, public_dir, model, set())
+    entry_mod = _load_react_module_graph(
+        path, web_root, public_dir, model, set(), base_url=base_url
+    )
     if entry_mod is None:
         return model
     rendered = _find_create_root_render(entry_mod.statements)
@@ -1441,6 +1459,7 @@ def parse_react_html(
     base_dir: Path,
     *,
     public_dir: Path | None = None,
+    base_url: str = "/",
 ) -> ReactAppModel:
     """Parse a React index.html referencing a local TSX/JSX/JS module entry."""
     web_root = base_dir.resolve()
@@ -1456,7 +1475,11 @@ def parse_react_html(
             href = tag.get("href")
             if href and not is_remote_url(str(href)):
                 css_path, err = resolve_web_asset(
-                    str(href), web_root=web_root, current_dir=web_root, public_dir=public_dir
+                    str(href),
+                    web_root=web_root,
+                    current_dir=web_root,
+                    public_dir=public_dir,
+                    base_url=base_url,
                 )
                 if css_path is not None and css_path not in model.css_files:
                     model.css_files.append(css_path)
@@ -1471,7 +1494,11 @@ def parse_react_html(
         if not src or is_remote_url(str(src)):
             continue
         resolved, err = resolve_web_asset(
-            str(src), web_root=web_root, current_dir=web_root, public_dir=public_dir
+            str(src),
+            web_root=web_root,
+            current_dir=web_root,
+            public_dir=public_dir,
+            base_url=base_url,
         )
         if resolved is not None:
             entry_scripts.append(resolved)
@@ -1484,7 +1511,9 @@ def parse_react_html(
         )
         return model
 
-    entry_mod = _load_react_module_graph(entry_scripts[0], web_root, public_dir, model, set())
+    entry_mod = _load_react_module_graph(
+        entry_scripts[0], web_root, public_dir, model, set(), base_url=base_url
+    )
     if entry_mod is not None:
         rendered = _find_create_root_render(entry_mod.statements)
         if isinstance(rendered, ReactElementNode) and rendered.is_component:

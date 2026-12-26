@@ -435,15 +435,23 @@ class TestNpmTestingSourceVsBundleEquivalence(unittest.TestCase):
         src_res = compile_file(NPMTESTING / "index.html", enable_react=True)
         dist_res = compile_file(NPMTESTING / "dist" / "index.html", enable_react=True)
 
-        # Both compile cleanly with only the 3 unsupported <svg> warnings + Phase 5 Tailwind info.
+        # Both compile cleanly with 0 warnings, compiled Tailwind v4 styles, and native SVG Path nodes.
         src_warns = [d for d in src_res.diagnostics if d.level == "warning"]
         dist_warns = [d for d in dist_res.diagnostics if d.level == "warning"]
-        self.assertEqual(len(src_warns), 3, src_warns)
-        self.assertEqual(len(dist_warns), 3, dist_warns)
-        self.assertTrue(all("<svg>" in d.message for d in src_warns))
-        self.assertTrue(all("<svg>" in d.message for d in dist_warns))
-        self.assertTrue(any("Tailwind v4" in d.message for d in src_res.diagnostics))
-        self.assertTrue(any("Tailwind v4" in d.message for d in dist_res.diagnostics))
+        self.assertEqual(len(src_warns), 0, src_warns)
+        self.assertEqual(len(dist_warns), 0, dist_warns)
+        self.assertTrue(
+            any("using compiled Tailwind stylesheet:" in d.message for d in src_res.diagnostics),
+            src_res.diagnostics,
+        )
+        for label, code in (("src", src_res.code), ("dist", dist_res.code)):
+            self.assertIn("#020618", code, label)
+            self.assertEqual(code.count("Path {"), 6, label)
+            self.assertEqual(code.count("fill-rule: evenodd"), 2, label)
+            self.assertNotIn("oklch(", code, label)
+            self.assertNotIn("color-mix(", code, label)
+            self.assertNotIn("calc(", code, label)
+            self.assertIn("transform-rotation: -12deg;", code, label)
 
         # Equivalent state shape.
         self.assertEqual(len(src_res.ir.state), 1)

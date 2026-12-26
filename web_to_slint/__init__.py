@@ -55,6 +55,29 @@ def compile_ir(
     )
 
 
+def _load_extra_css_texts(
+    extra_css: list[str | Path] | None,
+    diagnostics: list[Diagnostic],
+) -> list[str]:
+    texts: list[str] = []
+    if not extra_css:
+        return texts
+    for raw_p in extra_css:
+        css_path = Path(raw_p).resolve()
+        if css_path.is_file():
+            try:
+                texts.append(css_path.read_text(encoding="utf-8"))
+            except OSError as exc:
+                diagnostics.append(
+                    Diagnostic(level="warning", message=f"failed to read --css file {css_path}: {exc}")
+                )
+        else:
+            diagnostics.append(
+                Diagnostic(level="warning", message=f"--css file not found: {css_path}")
+            )
+    return texts
+
+
 def compile_html(
     html: str,
     base_dir: Path | None = None,
@@ -64,18 +87,48 @@ def compile_html(
     enable_js: bool = False,
     enable_react: bool = False,
     output_dir: Path | None = None,
+    extra_css: list[str | Path] | None = None,
+    base_url: str | None = None,
+    assume_hover: bool = True,
 ) -> CompileResult:
     reg = registry or Registry()
+    resolved_base = base_url
+    vite_diags: list[Diagnostic] = []
+    if resolved_base is None and base_dir is not None and enable_react:
+        from .vite import extract_vite_base_url
+
+        resolved_base = extract_vite_base_url(base_dir, diagnostics=vite_diags)
+    eff_base = resolved_base or "/"
+
     if enable_react:
         if base_dir is None:
             raise ValueError("React compilation from HTML requires base_dir to resolve local modules and assets.")
         from .react import lower_react_into_ir
 
         ir_doc = lower_react_into_ir(
-            html, base_dir, registry=reg, output_dir=output_dir
+            html,
+            base_dir,
+            registry=reg,
+            output_dir=output_dir,
+            extra_css=extra_css,
+            base_url=eff_base,
+            assume_hover=assume_hover,
         )
+        if vite_diags:
+            ir_doc.diagnostics[:0] = vite_diags
         return compile_ir(ir_doc, registry=reg, window_constraints=window_constraints)
-    ir_doc = parse_html(html, base_dir=base_dir, registry=reg)
+
+    extra_css_diags: list[Diagnostic] = []
+    extra_css_texts = _load_extra_css_texts(extra_css, extra_css_diags) if extra_css else None
+    ir_doc = parse_html(
+        html,
+        base_dir=base_dir,
+        registry=reg,
+        assume_hover=assume_hover,
+        extra_css_texts=extra_css_texts,
+    )
+    if extra_css_diags:
+        ir_doc.diagnostics.extend(extra_css_diags)
     if enable_js:
         from .javascript import lower_javascript_into_ir
 
@@ -100,6 +153,9 @@ def compile_file(
     enable_js: bool = False,
     enable_react: bool = False,
     output_dir: Path | None = None,
+    extra_css: list[str | Path] | None = None,
+    base_url: str | None = None,
+    assume_hover: bool = True,
 ) -> CompileResult:
     reg = registry or Registry()
     path = Path(html_path).resolve()
@@ -108,7 +164,12 @@ def compile_file(
             from .react import lower_react_file_into_ir
 
             ir_doc = lower_react_file_into_ir(
-                path, registry=reg, output_dir=output_dir
+                path,
+                registry=reg,
+                output_dir=output_dir,
+                extra_css=extra_css,
+                base_url=base_url or "/",
+                assume_hover=assume_hover,
             )
             return compile_ir(
                 ir_doc, registry=reg, window_constraints=window_constraints
@@ -121,6 +182,9 @@ def compile_file(
             window_constraints=window_constraints,
             enable_react=True,
             output_dir=output_dir,
+            extra_css=extra_css,
+            base_url=base_url,
+            assume_hover=assume_hover,
         )
     if enable_js:
         html = path.read_text(encoding="utf-8")
@@ -131,8 +195,20 @@ def compile_file(
             window_constraints=window_constraints,
             enable_js=True,
             output_dir=output_dir,
+            extra_css=extra_css,
+            base_url=base_url,
+            assume_hover=assume_hover,
         )
-    ir_doc = parse_file(path, registry=reg)
+    extra_css_diags: list[Diagnostic] = []
+    extra_css_texts = _load_extra_css_texts(extra_css, extra_css_diags) if extra_css else None
+    ir_doc = parse_file(
+        path,
+        registry=reg,
+        assume_hover=assume_hover,
+        extra_css_texts=extra_css_texts,
+    )
+    if extra_css_diags:
+        ir_doc.diagnostics.extend(extra_css_diags)
     slint_doc = SlintConverter(
         registry=reg, window_constraints=window_constraints
     ).convert(ir_doc)
@@ -152,6 +228,9 @@ def translate(
     *,
     enable_js: bool = False,
     enable_react: bool = False,
+    extra_css: list[str | Path] | None = None,
+    base_url: str | None = None,
+    assume_hover: bool = True,
 ) -> str:
     out_dir = Path(output_path).resolve().parent if output_path is not None else None
     result = compile_file(
@@ -160,6 +239,9 @@ def translate(
         enable_js=enable_js,
         enable_react=enable_react,
         output_dir=out_dir,
+        extra_css=extra_css,
+        base_url=base_url,
+        assume_hover=assume_hover,
     )
     for diag in result.diagnostics:
         print(f"{diag.level.capitalize()}: {diag.message}")

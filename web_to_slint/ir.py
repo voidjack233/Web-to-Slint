@@ -380,3 +380,6 @@ class IRDocument:
     callbacks: list[IRCallbackDecl] = field(default_factory=list)
     constants: list[IRConstDecl] = field(default_factory=list)
     init_actions: list[IRAction] = field(default_factory=list)
+    web_root: object | None = None
+    public_dir: object | None = None
+    base_url: str = "/"

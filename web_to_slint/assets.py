@@ -24,13 +24,14 @@ def resolve_web_asset(
     web_root: Path,
     current_dir: Path | None = None,
     public_dir: Path | None = None,
+    base_url: str = "/",
 ) -> tuple[Path | None, str | None]:
     """Resolve a local web URL strictly within the application web root (or public_dir).
 
     Returns (resolved_path, error_reason).
     - Remote URLs return (None, "remote").
-    - Root-relative URLs (leading "/") resolve against web_root (never host filesystem "/"),
-      with optional fallback to public_dir (for Vite source projects).
+    - Root-relative URLs (leading "/") strip any non-root base_url prefix and resolve against
+      web_root (never host filesystem "/"), with optional fallback to public_dir.
     - Relative URLs resolve against current_dir (defaulting to web_root) and must remain
       within web_root (or public_dir when applicable).
     - Missing files or path-traversal escapes return (None, reason).
@@ -48,6 +49,16 @@ def resolve_web_asset(
     path_part = unquote(parts.path)
     if not path_part:
         return None, "empty asset path"
+
+    # Strip non-root Vite base_url prefix (e.g. "/my-app/assets/logo.svg" -> "/assets/logo.svg").
+    norm_base = (base_url or "/").strip()
+    if norm_base and norm_base != "/":
+        if not norm_base.startswith("/"):
+            norm_base = "/" + norm_base
+        if not norm_base.endswith("/"):
+            norm_base = norm_base + "/"
+        if path_part.startswith(norm_base):
+            path_part = "/" + path_part[len(norm_base) :]
 
     root_resolved = web_root.resolve()
 

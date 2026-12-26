@@ -65,6 +65,28 @@ def main():
         action="store_true",
         help="Opt in to translating React JSX/TSX source or React production bundles into reactive IR",
     )
+    parser.add_argument(
+        "--css",
+        dest="extra_css",
+        action="append",
+        type=Path,
+        default=None,
+        help="Additional compiled stylesheet path (repeatable; overrides Tailwind auto-discovery)",
+    )
+    parser.add_argument(
+        "--base-url",
+        dest="base_url",
+        type=str,
+        default=None,
+        help="Override Vite base URL prefix for root-relative asset resolution (e.g. /my-app/)",
+    )
+    parser.add_argument(
+        "--no-hover",
+        dest="assume_hover",
+        action="store_false",
+        default=True,
+        help="Treat @media (hover: hover) as false instead of assuming a desktop hover target",
+    )
     args = parser.parse_args()
 
     html_path: Path = args.input
@@ -87,6 +109,9 @@ def main():
         window_constraints=wc,
         enable_js=args.enable_js,
         enable_react=args.enable_react,
+        extra_css=args.extra_css,
+        base_url=args.base_url,
+        assume_hover=args.assume_hover,
     )
     print(f"Translated {html_path.name} -> {output_path}")
 

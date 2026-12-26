@@ -5,6 +5,7 @@ from pathlib import Path
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from .css import (
+    CSSPropertyDef,
     INHERITED_PROPERTIES,
     IRStyleNode,
     MediaRule,
@@ -29,6 +30,7 @@ from .ir import (
     IRNode,
     IRRepeatNode,
 )
+from .css_color import is_transparent_color, normalize_css_colors
 from .registry import Registry, strategy_for_role
 
 _SHORTHAND_LONGHANDS: dict[str, tuple[str, ...]] = {
@@ -153,6 +155,52 @@ def _resolve_node_styles(
         parent_font_size=parent_font_size,
     )
     final_styles = apply_box_sizing(normalized)
+    parent_color = (parent_styles or {}).get("color") or inherited_styles.get("color")
+    final_styles = normalize_css_colors(final_styles, current_color=parent_color)
+
+    # Fallback for background-clip: text + color: transparent so headlines remain visible.
+    clip_val = (
+        final_styles.get("background-clip")
+        or final_styles.get("-webkit-background-clip")
+        or ""
+    ).strip().lower()
+    if clip_val == "text" and "color" in final_styles and is_transparent_color(final_styles["color"]):
+        bg_val = final_styles.get("background", "")
+        stop_color: str | None = None
+        if bg_val.startswith("@linear-gradient(") or bg_val.startswith("@radial-gradient("):
+            inner = bg_val[bg_val.index("(") + 1 : -1]
+            parts = [p.strip() for p in inner.split(",")]
+            for part in parts[1:]:
+                tok = part.split()[0].strip() if part.split() else ""
+                if tok and not is_transparent_color(tok):
+                    stop_color = tok
+                    break
+        if stop_color:
+            final_styles["color"] = stop_color
+            final_styles.pop("background", None)
+            final_styles.pop("background-image", None)
+            diagnostics.append(
+                Diagnostic(
+                    level="info",
+                    message=(
+                        f"background-clip: text with transparent color on <{tag_name}> "
+                        f"approximated using solid gradient stop {stop_color}"
+                    ),
+                    tag=tag_name,
+                )
+            )
+        else:
+            final_styles.pop("color", None)
+            diagnostics.append(
+                Diagnostic(
+                    level="info",
+                    message=(
+                        f"background-clip: text with transparent color on <{tag_name}> "
+                        "dropped transparent color to keep text visible"
+                    ),
+                    tag=tag_name,
+                )
+            )
 
     # Propagate resolved inherited values (for relative lengths like font-size in em).
     next_inherited = dict(merged_inherited)
@@ -191,6 +239,10 @@ def _resolve_media_styles(
             parent_font_size=parent_font_size,
         )
         final_media = apply_box_sizing(normalized, base_styles=base_styles)
+        final_media = normalize_css_colors(
+            final_media,
+            current_color=(base_styles or {}).get("color"),
+        )
         if final_media:
             resolved_list.append((condition, final_media))
     return resolved_list
@@ -219,8 +271,38 @@ def _resolve_state_styles(
             parent_font_size=parent_font_size,
         )
         if normalized:
+            normalized = normalize_css_colors(normalized)
             resolved_states[state_key] = normalized
     return resolved_states
+
+
+def _seed_property_vars(
+    base_vars: dict[str, str],
+    property_defs: dict[str, CSSPropertyDef] | None,
+) -> dict[str, str]:
+    if not property_defs:
+        return base_vars
+    out = dict(base_vars)
+    for name, pdef in property_defs.items():
+        if pdef.initial_value is not None and pdef.initial_value.strip().lower() != "initial":
+            out.setdefault(name, pdef.initial_value)
+    return out
+
+
+def _child_vars_for_property_defs(
+    node_vars: dict[str, str],
+    property_defs: dict[str, CSSPropertyDef] | None,
+) -> dict[str, str]:
+    if not property_defs:
+        return node_vars
+    child_vars = dict(node_vars)
+    for name, pdef in property_defs.items():
+        if not pdef.inherits:
+            if pdef.initial_value is not None and pdef.initial_value.strip().lower() != "initial":
+                child_vars[name] = pdef.initial_value
+            else:
+                child_vars.pop(name, None)
+    return child_vars
 
 
 def _build_node(
@@ -234,6 +316,7 @@ def _build_node(
     parent_font_size: float,
     diagnostics: list[Diagnostic],
     parent_styles: dict[str, str] | None = None,
+    property_defs: dict[str, CSSPropertyDef] | None = None,
 ) -> IRNode:
     spec = registry.get_element(tag.name)
     role = spec["role"] if spec else None
@@ -290,6 +373,7 @@ def _build_node(
         has_tag_children and (role in _MIXED_CONTENT_ROLES or role == "text")
     )
 
+    child_vars = _child_vars_for_property_defs(node_vars, property_defs)
     children: list[IRNode] = []
     for child in tag.children:
         if isinstance(child, Tag):
@@ -300,11 +384,12 @@ def _build_node(
                     media_rules,
                     registry,
                     next_inherited,
-                    node_vars,
+                    child_vars,
                     root_font_size,
                     current_fs,
                     diagnostics,
                     parent_styles=styles,
+                    property_defs=property_defs,
                 )
             )
         elif (
@@ -321,6 +406,18 @@ def _build_node(
                     for k, v in styles.items()
                     if k in INHERITED_PROPERTIES or k == "text-transform"
                 }
+                text_node_resp = [
+                    (
+                        cond,
+                        {
+                            k: v
+                            for k, v in rstyles.items()
+                            if k in INHERITED_PROPERTIES or k == "text-transform"
+                        },
+                    )
+                    for cond, rstyles in responsive_styles
+                    if any(k in INHERITED_PROPERTIES or k == "text-transform" for k in rstyles)
+                ]
                 children.append(
                     IRNode(
                         tag="#text",
@@ -330,6 +427,7 @@ def _build_node(
                         styles=text_node_styles,
                         text=chunk,
                         children=[],
+                        responsive_styles=text_node_resp,
                     )
                 )
 
@@ -350,17 +448,33 @@ def parse_html(
     html: str,
     base_dir: Path | None = None,
     registry: Registry | None = None,
+    *,
+    assume_hover: bool = True,
+    extra_css_texts: list[str] | None = None,
 ) -> IRDocument:
     reg = registry or Registry()
     soup = BeautifulSoup(html, "html.parser")
 
     css_warnings: list[str] = []
-    rules, media_rules = load_all_styles_with_media(soup, base_dir, warnings=css_warnings)
+    css_infos: list[str] = []
+    property_defs: dict[str, CSSPropertyDef] = {}
+    rules, media_rules = load_all_styles_with_media(
+        soup,
+        base_dir,
+        warnings=css_warnings,
+        assume_hover=assume_hover,
+        info_messages=css_infos,
+        property_defs=property_defs,
+        extra_css_texts=extra_css_texts,
+    )
     diagnostics = [
         Diagnostic(level="warning", message=msg, tag=None) for msg in css_warnings
     ]
+    diagnostics.extend(
+        Diagnostic(level="info", message=msg, tag=None) for msg in css_infos
+    )
 
-    root_vars = extract_root_vars(rules)
+    root_vars = _seed_property_vars(extract_root_vars(rules), property_defs)
     root_font_size = 16.0
     root_inherited: dict[str, str] = {}
     html_window_constraints: dict[str, str] = {}
@@ -400,16 +514,29 @@ def parse_html(
             root_font_size,
             root_font_size,
             diagnostics,
+            property_defs=property_defs,
         )
     else:
         body_spec = reg.get_element("body") or {}
-        body_defaults = expand_shorthands(body_spec.get("defaults", {}))
+        body_defaults = body_spec.get("defaults", {})
+        synthetic_body = Tag(name="body")
+        body_raw = compute_raw_styles(synthetic_body, rules)
+        body_styles, body_inherited, body_fs = _resolve_node_styles(
+            defaults=body_defaults,
+            raw_own=body_raw,
+            inherited_styles=root_inherited,
+            custom_vars=root_vars,
+            root_font_size=root_font_size,
+            parent_font_size=root_font_size,
+            diagnostics=diagnostics,
+            tag_name="body",
+        )
         root = IRNode(
             tag="body",
             role="container",
             strategy=ConversionStrategy.COMPOSITE,
             attributes={},
-            styles=body_defaults,
+            styles=body_styles,
             text="",
             children=[
                 _build_node(
@@ -417,11 +544,13 @@ def parse_html(
                     rules,
                     media_rules,
                     reg,
-                    root_inherited,
+                    body_inherited,
                     root_vars,
                     root_font_size,
-                    root_font_size,
+                    body_fs,
                     diagnostics,
+                    parent_styles=body_styles,
+                    property_defs=property_defs,
                 )
                 for child in soup.children
                 if isinstance(child, Tag)
@@ -431,19 +560,59 @@ def parse_html(
     for prop, val in html_window_constraints.items():
         root.styles.setdefault(prop, val)
 
-    return IRDocument(title=title, root=root, diagnostics=diagnostics)
+    return IRDocument(
+        title=title,
+        root=root,
+        diagnostics=diagnostics,
+        web_root=base_dir.resolve() if base_dir is not None else None,
+    )
 
 
 def parse_file(
     html_path: str | Path,
     registry: Registry | None = None,
+    *,
+    assume_hover: bool = True,
+    extra_css_texts: list[str] | None = None,
 ) -> IRDocument:
     path = Path(html_path).resolve()
     return parse_html(
         path.read_text(encoding="utf-8"),
         base_dir=path.parent,
         registry=registry,
+        assume_hover=assume_hover,
+        extra_css_texts=extra_css_texts,
     )
+
+
+def _sync_text_node_inheritance(
+    child: IRNode,
+    parent_styles: dict[str, str] | None,
+    inherited_styles: dict[str, str],
+    parent_responsive: list[tuple[str, dict[str, str]]] | None,
+) -> None:
+    """Propagate inherited CSS properties (and responsive overrides) onto a #text leaf."""
+    merged: dict[str, str] = {}
+    if inherited_styles:
+        for k, v in inherited_styles.items():
+            if k in INHERITED_PROPERTIES or k == "text-transform":
+                merged[k] = v
+    if parent_styles:
+        for k, v in parent_styles.items():
+            if k in INHERITED_PROPERTIES or k == "text-transform":
+                merged[k] = v
+    child.styles = merged
+    resp_out: list[tuple[str, dict[str, str]]] = []
+    if parent_responsive:
+        for cond, rstyles in parent_responsive:
+            r_inh = {
+                k: v
+                for k, v in rstyles.items()
+                if k in INHERITED_PROPERTIES or k == "text-transform"
+            }
+            if r_inh:
+                resp_out.append((cond, r_inh))
+    child.responsive_styles = resp_out
 
 
 def _style_ir_children(
@@ -458,10 +627,15 @@ def _style_ir_children(
     parent_font_size: float,
     diagnostics: list[Diagnostic],
     parent_styles: dict[str, str] | None = None,
+    property_defs: dict[str, CSSPropertyDef] | None = None,
+    parent_responsive: list[tuple[str, dict[str, str]]] | None = None,
 ) -> None:
     for child in children:
         if isinstance(child, IRNode):
             if child.role == "text_node":
+                _sync_text_node_inheritance(
+                    child, parent_styles, inherited_styles, parent_responsive
+                )
                 continue
             s_node = style_children_map.get(id(child))
             if s_node is None:
@@ -478,6 +652,7 @@ def _style_ir_children(
                 parent_font_size,
                 diagnostics,
                 parent_styles=parent_styles,
+                property_defs=property_defs,
             )
         elif isinstance(child, IRConditionalNode):
             _style_ir_children(
@@ -492,6 +667,8 @@ def _style_ir_children(
                 parent_font_size,
                 diagnostics,
                 parent_styles=parent_styles,
+                property_defs=property_defs,
+                parent_responsive=parent_responsive,
             )
             _style_ir_children(
                 child.else_children,
@@ -505,6 +682,8 @@ def _style_ir_children(
                 parent_font_size,
                 diagnostics,
                 parent_styles=parent_styles,
+                property_defs=property_defs,
+                parent_responsive=parent_responsive,
             )
         elif isinstance(child, IRRepeatNode):
             _style_ir_children(
@@ -519,6 +698,8 @@ def _style_ir_children(
                 parent_font_size,
                 diagnostics,
                 parent_styles=parent_styles,
+                property_defs=property_defs,
+                parent_responsive=parent_responsive,
             )
         elif hasattr(child, "children") and child.__class__.__name__ == "IRComponentInstance":
             _style_ir_children(
@@ -533,6 +714,8 @@ def _style_ir_children(
                 parent_font_size,
                 diagnostics,
                 parent_styles=parent_styles,
+                property_defs=property_defs,
+                parent_responsive=parent_responsive,
             )
 
 
@@ -557,6 +740,7 @@ def _style_ir_subtree(
     parent_font_size: float,
     diagnostics: list[Diagnostic],
     parent_styles: dict[str, str] | None = None,
+    property_defs: dict[str, CSSPropertyDef] | None = None,
 ) -> None:
     node = style_node.node
     spec = registry.get_element(node.tag)
@@ -631,6 +815,7 @@ def _style_ir_subtree(
                 conditional.append((cond_expr, diff))
         node.conditional_styles = conditional
 
+    child_vars = _child_vars_for_property_defs(node_vars, property_defs)
     _style_ir_children(
         node.children,
         style_children_map,
@@ -638,11 +823,13 @@ def _style_ir_subtree(
         media_rules,
         registry,
         next_inherited,
-        node_vars,
+        child_vars,
         root_font_size,
         current_fs,
         diagnostics,
         parent_styles=styles,
+        property_defs=property_defs,
+        parent_responsive=node.responsive_styles,
     )
 
 
@@ -661,17 +848,30 @@ def resolve_dynamic_classes_on_ir(
     base_dir: Path | None = None,
     registry: Registry | None = None,
     extra_css_text: str | None = None,
+    *,
+    assume_hover: bool = True,
 ) -> IRDocument:
     """Re-resolve IRNode styles and conditional_styles with exact CSS cascade for dynamic_classes."""
     reg = registry or Registry()
     rules: list[tuple[str, dict[str, str]]] = []
     media_rules: list[MediaRule] = []
+    property_defs: dict[str, CSSPropertyDef] = {}
     if soup is not None:
-        r, m = load_all_styles_with_media(soup, base_dir, warnings=[])
+        r, m = load_all_styles_with_media(
+            soup,
+            base_dir,
+            warnings=[],
+            assume_hover=assume_hover,
+            property_defs=property_defs,
+        )
         rules.extend(r)
         media_rules.extend(m)
     if extra_css_text:
-        r, m = parse_css_with_media(extra_css_text)
+        r, m = parse_css_with_media(
+            extra_css_text,
+            assume_hover=assume_hover,
+            property_defs=property_defs,
+        )
         rules.extend(r)
         media_rules.extend(m)
 
@@ -680,7 +880,7 @@ def resolve_dynamic_classes_on_ir(
 
     from .ir import IRUnaryExpr
 
-    root_vars = extract_root_vars(rules)
+    root_vars = _seed_property_vars(extract_root_vars(rules), property_defs)
     root_font_size = 16.0
     if "font-size" in root_vars:
         parsed_fs = parse_px(root_vars["font-size"], 16.0, 16.0)
@@ -971,9 +1171,10 @@ def resolve_dynamic_classes_on_ir(
                 if d_cls:
                     next_anc.append((node, d_cond, list(d_cls)))
 
+        child_vars = _child_vars_for_property_defs(node_vars, property_defs)
         for child_s in s_node.child_elements:
             if isinstance(child_s, IRStyleNode):
-                _walk(child_s, next_inherited, node_vars, current_fs, cur_styles, next_anc)
+                _walk(child_s, next_inherited, child_vars, current_fs, cur_styles, next_anc)
 
     _walk(style_root, {}, dict(root_vars), root_font_size, None)
     for comp in ir_doc.components:
@@ -986,11 +1187,22 @@ def apply_css_to_ir(
     ir_doc: IRDocument,
     css_text: str,
     registry: Registry | None = None,
+    *,
+    assume_hover: bool = True,
 ) -> IRDocument:
     """Resolve CSS rules onto an IRDocument (and its components) using IRStyleNode."""
     reg = registry or Registry()
-    rules, media_rules = parse_css_with_media(css_text)
-    root_vars = extract_root_vars(rules)
+    css_infos: list[str] = []
+    property_defs: dict[str, CSSPropertyDef] = {}
+    rules, media_rules = parse_css_with_media(
+        css_text,
+        assume_hover=assume_hover,
+        info_messages=css_infos,
+        property_defs=property_defs,
+    )
+    for msg in css_infos:
+        ir_doc.diagnostics.append(Diagnostic(level="info", message=msg, tag=None))
+    root_vars = _seed_property_vars(extract_root_vars(rules), property_defs)
     root_font_size = 16.0
     if "font-size" in root_vars:
         parsed_fs = parse_px(root_vars["font-size"], 16.0, 16.0)
@@ -1015,5 +1227,6 @@ def apply_css_to_ir(
             root_font_size=root_font_size,
             parent_font_size=root_font_size,
             diagnostics=ir_doc.diagnostics,
+            property_defs=property_defs,
         )
     return ir_doc

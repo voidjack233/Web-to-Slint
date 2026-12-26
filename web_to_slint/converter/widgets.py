@@ -145,6 +145,7 @@ def convert_text_node(
     node: IRNode,
     ctx: _ConvertContext,
 ) -> list[SlintNode]:
+    resp = translate_responsive(node, ctx)
     if node.dynamic_text is not None:
         props: list[SlintProperty] = [
             SlintProperty("text", lower_expr_as_string(node.dynamic_text, ctx), "raw")
@@ -156,8 +157,13 @@ def convert_text_node(
         primary_font = _extract_primary_font(node.styles["font-family"])
         if primary_font:
             props.append(SlintProperty("font-family", primary_font, "string"))
-    text_css = collect_css_props(converter.registry, 
-        node.styles, "text", ctx=ctx, tag_name=node.tag
+    text_css = collect_css_props(
+        converter.registry,
+        node.styles,
+        "text",
+        responsive=resp,
+        ctx=ctx,
+        tag_name=node.tag,
     )
     props, text_css = _merge_text_wrap_props(props, text_css)
     props.extend(text_css)
@@ -376,11 +382,32 @@ def convert_simple_element(
             if p.name in _PADDING_PROPS
             and not (isinstance(p.value, str) and p.value.strip() in _ZERO_VALUES)
         ]
-        row_node = SlintNode(
-            element="HorizontalLayout",
-            properties=[SlintProperty("alignment", "start", "raw"), *padding_props],
-            children=inner_children,
-        )
+        ta_raw = node.styles.get("text-align", "").strip().lower()
+        row_align = "center" if ta_raw == "center" else ("end" if ta_raw == "right" else "start")
+        should_wrap = "max-width" in node.styles or len(inner_children) > 3
+        if should_wrap:
+            row_props: list[SlintProperty] = [
+                SlintProperty("flex-direction", "row", "raw"),
+                SlintProperty("flex-wrap", "wrap", "raw"),
+                SlintProperty("alignment", row_align, "raw"),
+                SlintProperty("cross-axis-alignment", "center", "raw"),
+                *padding_props,
+            ]
+            row_node = SlintNode(
+                element="FlexboxLayout",
+                properties=row_props,
+                children=inner_children,
+            )
+        else:
+            row_node = SlintNode(
+                element="HorizontalLayout",
+                properties=[
+                    SlintProperty("alignment", row_align, "raw"),
+                    SlintProperty("cross-axis-alignment", "center", "raw"),
+                    *padding_props,
+                ],
+                children=inner_children,
+            )
         if has_surface:
             wrapper_props, _ = _partition_surface_props(paint_props)
             return [
@@ -421,6 +448,7 @@ def convert_simple_element(
         if "font-family" in node.styles:
             primary_font = _extract_primary_font(node.styles["font-family"])
             if primary_font:
+                text_props = [p for p in text_props if p.name != "font-family"]
                 text_props.append(
                     SlintProperty("font-family", primary_font, "string")
                 )
@@ -491,6 +519,19 @@ def convert_simple_element(
         img_props.extend(remaining_paint)
 
         image_node = SlintNode(element="Image", properties=img_props)
+        rotate_val = node.styles.get("rotate", "").strip()
+        if rotate_val and rotate_val.lower() != "none":
+            m_rot = re.match(r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:deg|rad|grad|turn))$", rotate_val, flags=re.IGNORECASE)
+            if m_rot:
+                img_props.append(SlintProperty("transform-rotation", m_rot.group(1), "raw"))
+        if node.state_styles.get("hover", {}).get("rotate"):
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="info",
+                    message=f"hover rotate transform on <{node.tag}> is not animated (static rotation used)",
+                    tag=node.tag,
+                )
+            )
         return [
             SlintNode(
                 element="Rectangle",
@@ -545,12 +586,26 @@ def convert_simple_element(
                 props.append(
                     SlintProperty(attr_dim, f"{node.attributes[attr_dim].strip()}px", "raw")
                 )
+        rotate_val = node.styles.get("rotate", "").strip()
+        if rotate_val and rotate_val.lower() != "none":
+            m_rot = re.match(r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:deg|rad|grad|turn))$", rotate_val, flags=re.IGNORECASE)
+            if m_rot:
+                props.append(SlintProperty("transform-rotation", m_rot.group(1), "raw"))
+        if node.state_styles.get("hover", {}).get("rotate"):
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="info",
+                    message=f"hover rotate transform on <{node.tag}> is not animated (static rotation used)",
+                    tag=node.tag,
+                )
+            )
     props.extend(paint_props)
 
     if role == "text":
         if "font-family" in node.styles:
             primary_font = _extract_primary_font(node.styles["font-family"])
             if primary_font:
+                props = [p for p in props if p.name != "font-family"]
                 props.append(SlintProperty("font-family", primary_font, "string"))
         text_css = collect_css_props(converter.registry, 
             node.styles, "text", responsive=resp, ctx=ctx, tag_name=node.tag
@@ -570,6 +625,18 @@ def convert_simple_element(
                 props.insert(insert_at, SlintProperty("wrap", "word-wrap", "raw"))
         props, text_css = _merge_text_wrap_props(props, text_css)
         props.extend(text_css)
+        gh_color = node.state_styles.get("group-hover", {}).get("color")
+        if ctx.group_hover_ta_id and gh_color:
+            base_c = node.styles.get("color", "#0f172a")
+            gh_expr = f"{ctx.group_hover_ta_id}.has-hover ? {gh_color} : {base_c}"
+            replaced_c = False
+            for i_p, p_item in enumerate(props):
+                if p_item.name == "color":
+                    props[i_p] = SlintProperty("color", gh_expr, "raw")
+                    replaced_c = True
+                    break
+            if not replaced_c:
+                props.append(SlintProperty("color", gh_expr, "raw"))
 
     text_node = SlintNode(element=element, properties=props)
 
@@ -635,6 +702,14 @@ def apply_hover_color(
             apply_hover_color(item.children, ta_id, hover_color, base_color)
 
 
+def _has_group_hover_descendant(node: IRNode) -> bool:
+    for child in node.children:
+        if isinstance(child, IRNode):
+            if "group-hover" in child.state_styles or _has_group_hover_descendant(child):
+                return True
+    return False
+
+
 def convert_link(
     converter: ConverterProtocol,
     node: IRNode,
@@ -651,9 +726,15 @@ def convert_link(
     paint_props = collect_css_props(converter.registry, node.styles, "paint", responsive=resp)
     hover_styles = node.state_styles.get("hover", {})
     hover_bg = hover_styles.get("background")
+    hover_border = hover_styles.get("border-color")
     hover_color = hover_styles.get("color")
     base_color = node.styles.get("color", "#0f172a")
-    ta_id = ctx.next_id("link-ta") if (hover_bg or hover_color) else None
+    needs_group_hover = _has_group_hover_descendant(node)
+    ta_id = (
+        ctx.next_id("link-ta")
+        if (hover_bg or hover_border or hover_color or needs_group_hover)
+        else None
+    )
 
     _dyn_surface_keys = frozenset(
         {"background", "background-color", "border-color", "border-width", "border-radius"}
@@ -661,14 +742,21 @@ def convert_link(
     has_surface = (
         any(p.name in RECTANGLE_ONLY_PROPS for p in paint_props)
         or bool(hover_bg)
+        or bool(hover_border)
         or any(k.strip().lower() in _dyn_surface_keys for k in node.dynamic_styles)
     )
 
     # Build interior content: either nested flex/container children or a text leaf.
     if node.children:
-        content_nodes = converter._convert_container(
-            node, ctx, skip_paint=True, responsive=resp, attach_events=False
-        )
+        prev_gh = ctx.group_hover_ta_id
+        if ta_id and needs_group_hover:
+            ctx.group_hover_ta_id = ta_id
+        try:
+            content_nodes = converter._convert_container(
+                node, ctx, skip_paint=True, responsive=resp, attach_events=False
+            )
+        finally:
+            ctx.group_hover_ta_id = prev_gh
         if ta_id and hover_color:
             apply_hover_color(content_nodes, ta_id, hover_color, base_color)
     else:
@@ -688,6 +776,7 @@ def convert_link(
         if "font-family" in node.styles:
             primary_font = _extract_primary_font(node.styles["font-family"])
             if primary_font:
+                text_props = [p for p in text_props if p.name != "font-family"]
                 text_props.append(
                     SlintProperty("font-family", primary_font, "string")
                 )
@@ -730,6 +819,19 @@ def convert_link(
                 wrapper_props[bg_idx] = SlintProperty("background", hover_expr, "raw")
             else:
                 wrapper_props.insert(0, SlintProperty("background", hover_expr, "raw"))
+        if ta_id and hover_border:
+            base_bd = "transparent"
+            bd_idx: int | None = None
+            for i, p in enumerate(wrapper_props):
+                if p.name == "border-color":
+                    base_bd = str(p.value)
+                    bd_idx = i
+                    break
+            hover_bd_expr = f"{ta_id}.has-hover ? {hover_border} : {base_bd}"
+            if bd_idx is not None:
+                wrapper_props[bd_idx] = SlintProperty("border-color", hover_bd_expr, "raw")
+            else:
+                wrapper_props.append(SlintProperty("border-color", hover_bd_expr, "raw"))
 
         touch_node = SlintNode(
             element="TouchArea",
@@ -925,6 +1027,135 @@ def convert_select(
                 SlintProperty("model", options, "string_list"),
                 *paint_props,
             ],
+        )
+    ]
+
+
+def _resolve_static_use_href(node: IRNode, ctx: _ConvertContext) -> str | None:
+    """Resolve dynamic <use href={`/icons.svg#${item.iconId}`}> inside unrolled const loops."""
+    from ..ir import IRLiteralExpr, IRTemplateExpr, IRVarRefExpr
+
+    def _eval_static_str(expr: object) -> str | None:
+        if isinstance(expr, IRLiteralExpr):
+            return "" if expr.value is None else str(expr.value)
+        if isinstance(expr, IRVarRefExpr) and expr.scope == "loop_item" and ctx.scope is not None:
+            loop_entry = ctx.scope.resolve_const_loop_item(expr.name)
+            if loop_entry is None:
+                return None
+            cur_expr, _ = loop_entry
+            for f in expr.field_path:
+                fields = getattr(cur_expr, "fields", None)
+                if not isinstance(fields, dict) or f not in fields:
+                    return None
+                cur_expr = fields[f]
+            if isinstance(cur_expr, IRLiteralExpr) and cur_expr.value is not None:
+                return str(cur_expr.value)
+            return None
+        if isinstance(expr, IRTemplateExpr):
+            parts: list[str] = []
+            for p in expr.parts:
+                if isinstance(p, str):
+                    parts.append(p)
+                else:
+                    sv = _eval_static_str(p)
+                    if sv is None:
+                        return None
+                    parts.append(sv)
+            return "".join(parts)
+        return None
+
+    for child in node.children:
+        if not isinstance(child, IRNode) or child.tag.lower() != "use":
+            continue
+        for key in ("href", "xlink:href"):
+            if key in child.dynamic_attributes:
+                return _eval_static_str(child.dynamic_attributes[key])
+    return None
+
+
+def convert_svg(
+    node: IRNode,
+    ctx: _ConvertContext,
+    responsive: list[tuple[str, dict[str, str]]] | None = None,
+) -> list[SlintNode | SlintComment] | None:
+    """Lower inline <svg> or local <use href="...#id"> sprite into native Slint Path node(s)."""
+    from pathlib import Path
+    from ..svg import extract_svg_paths_from_ir
+
+    use_href_override = _resolve_static_use_href(node, ctx)
+    web_root = ctx.web_root if isinstance(ctx.web_root, Path) else None
+    public_dir = ctx.public_dir if isinstance(ctx.public_dir, Path) else None
+
+    specs = extract_svg_paths_from_ir(
+        node,
+        web_root=web_root,
+        public_dir=public_dir,
+        base_url=ctx.base_url or "/",
+        diagnostics=ctx.diagnostics,
+        use_href_override=use_href_override,
+    )
+    if not specs:
+        return None
+
+    w_val = node.styles.get("width")
+    h_val = node.styles.get("height")
+    if not w_val and "width" in node.attributes and re.match(r"^\d+(?:\.\d+)?$", node.attributes["width"].strip()):
+        w_val = f"{node.attributes['width'].strip()}px"
+    if not h_val and "height" in node.attributes and re.match(r"^\d+(?:\.\d+)?$", node.attributes["height"].strip()):
+        h_val = f"{node.attributes['height'].strip()}px"
+    if not w_val:
+        w_val = f"{specs[0].viewbox_width:g}px"
+    if not h_val:
+        h_val = f"{specs[0].viewbox_height:g}px"
+
+    gh_color = node.state_styles.get("group-hover", {}).get("color")
+
+    def _build_path_node(spec_item, fill_parent: bool) -> SlintNode:
+        p_props: list[SlintProperty] = []
+        if fill_parent:
+            p_props.append(SlintProperty("width", "100%", "raw"))
+            p_props.append(SlintProperty("height", "100%", "raw"))
+        else:
+            p_props.append(SlintProperty("width", w_val, "raw"))
+            p_props.append(SlintProperty("height", h_val, "raw"))
+        if spec_item.viewbox_x != 0:
+            p_props.append(SlintProperty("viewbox-x", f"{spec_item.viewbox_x:g}", "raw"))
+        if spec_item.viewbox_y != 0:
+            p_props.append(SlintProperty("viewbox-y", f"{spec_item.viewbox_y:g}", "raw"))
+        p_props.append(SlintProperty("viewbox-width", f"{spec_item.viewbox_width:g}", "raw"))
+        p_props.append(SlintProperty("viewbox-height", f"{spec_item.viewbox_height:g}", "raw"))
+        p_props.append(SlintProperty("commands", spec_item.commands, "string"))
+        if spec_item.fill:
+            fill_expr = (
+                f"{ctx.group_hover_ta_id}.has-hover ? {gh_color} : {spec_item.fill}"
+                if (spec_item.fill_uses_current_color and ctx.group_hover_ta_id and gh_color)
+                else spec_item.fill
+            )
+            p_props.append(SlintProperty("fill", fill_expr, "raw"))
+        if spec_item.fill_rule == "evenodd":
+            p_props.append(SlintProperty("fill-rule", "evenodd", "raw"))
+        if spec_item.stroke:
+            stroke_expr = (
+                f"{ctx.group_hover_ta_id}.has-hover ? {gh_color} : {spec_item.stroke}"
+                if (spec_item.stroke_uses_current_color and ctx.group_hover_ta_id and gh_color)
+                else spec_item.stroke
+            )
+            p_props.append(SlintProperty("stroke", stroke_expr, "raw"))
+        if spec_item.stroke_width:
+            p_props.append(SlintProperty("stroke-width", spec_item.stroke_width, "raw"))
+        return SlintNode(element="Path", properties=p_props)
+
+    if len(specs) == 1:
+        return [_build_path_node(specs[0], fill_parent=False)]
+
+    return [
+        SlintNode(
+            element="Rectangle",
+            properties=[
+                SlintProperty("width", w_val, "raw"),
+                SlintProperty("height", h_val, "raw"),
+            ],
+            children=[_build_path_node(s, fill_parent=True) for s in specs],
         )
     ]
 

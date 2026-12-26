@@ -1165,6 +1165,28 @@ export component App inherits Window {
                                     min-width: 0px;
                                     preferred-width: 0px;
                                     horizontal-stretch: 1;
+                                    Rectangle {
+                                        border-radius: 999px;
+                                        background: #ffffff2e;
+                                        x: parent.width - self.width - 14px;
+                                        y: 14px;
+                                        width: self.preferred-width;
+                                        height: self.preferred-height;
+                                        HorizontalLayout {
+                                            padding-top: 3px;
+                                            padding-bottom: 3px;
+                                            padding-left: 8px;
+                                            padding-right: 8px;
+                                            Text {
+                                                text: "LIVE";
+                                                font-family: "Inter";
+                                                font-size: 10.4px;
+                                                font-weight: 700;
+                                                letter-spacing: 0.62px;
+                                                color: #ffffff;
+                                            }
+                                        }
+                                    }
                                     VerticalLayout {
                                         spacing: 8px;
                                         alignment: space-between;
@@ -1219,28 +1241,6 @@ export component App inherits Window {
                                                     font-size: 12px;
                                                     color: #dbeafe;
                                                 }
-                                            }
-                                        }
-                                    }
-                                    Rectangle {
-                                        border-radius: 999px;
-                                        background: #ffffff2e;
-                                        x: parent.width - self.width - 14px;
-                                        y: 14px;
-                                        width: self.preferred-width;
-                                        height: self.preferred-height;
-                                        HorizontalLayout {
-                                            padding-top: 3px;
-                                            padding-bottom: 3px;
-                                            padding-left: 8px;
-                                            padding-right: 8px;
-                                            Text {
-                                                text: "LIVE";
-                                                font-family: "Inter";
-                                                font-size: 10.4px;
-                                                font-weight: 700;
-                                                letter-spacing: 0.62px;
-                                                color: #ffffff;
                                             }
                                         }
                                     }
@@ -2131,9 +2131,9 @@ export component App inherits Window {
                                                         text: "Northwind Labs";
                                                         wrap: word-wrap;
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -2193,10 +2193,10 @@ export component App inherits Window {
                                                     Text {
                                                         text: "$2,800";
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
-                                                        horizontal-alignment: right;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: right;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -2214,9 +2214,9 @@ export component App inherits Window {
                                                         text: "Acme Cloud";
                                                         wrap: word-wrap;
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -2276,10 +2276,10 @@ export component App inherits Window {
                                                     Text {
                                                         text: "$940";
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
-                                                        horizontal-alignment: right;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: right;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -2297,9 +2297,9 @@ export component App inherits Window {
                                                         text: "Kestrel Systems";
                                                         wrap: word-wrap;
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -2356,10 +2356,10 @@ export component App inherits Window {
                                                     Text {
                                                         text: "$420";
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
-                                                        horizontal-alignment: right;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: right;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -2820,9 +2820,9 @@ export component App inherits Window {
                                                     Text {
                                                         text: "INV-2048";
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -2883,10 +2883,10 @@ export component App inherits Window {
                                                     Text {
                                                         text: "$2,800";
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
-                                                        horizontal-alignment: right;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: right;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -2903,9 +2903,9 @@ export component App inherits Window {
                                                     Text {
                                                         text: "INV-2047";
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -2966,10 +2966,10 @@ export component App inherits Window {
                                                     Text {
                                                         text: "$3,600";
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
-                                                        horizontal-alignment: right;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: right;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -2986,9 +2986,9 @@ export component App inherits Window {
                                                     Text {
                                                         text: "INV-2046";
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -3046,10 +3046,10 @@ export component App inherits Window {
                                                     Text {
                                                         text: "$420";
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
-                                                        horizontal-alignment: right;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: right;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -3225,9 +3225,9 @@ export component App inherits Window {
                                                         text: "Northwind Labs";
                                                         wrap: word-wrap;
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -3287,10 +3287,10 @@ export component App inherits Window {
                                                     Text {
                                                         text: "$2,800";
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
-                                                        horizontal-alignment: right;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: right;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -3308,9 +3308,9 @@ export component App inherits Window {
                                                         text: "Helios Robotics";
                                                         wrap: word-wrap;
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -3370,10 +3370,10 @@ export component App inherits Window {
                                                     Text {
                                                         text: "$3,600";
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
-                                                        horizontal-alignment: right;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: right;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -3391,9 +3391,9 @@ export component App inherits Window {
                                                         text: "Acme Cloud";
                                                         wrap: word-wrap;
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -3453,10 +3453,10 @@ export component App inherits Window {
                                                     Text {
                                                         text: "$940";
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
-                                                        horizontal-alignment: right;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: right;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -3474,9 +3474,9 @@ export component App inherits Window {
                                                         text: "Kestrel Systems";
                                                         wrap: word-wrap;
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -3536,10 +3536,10 @@ export component App inherits Window {
                                                     Text {
                                                         text: "$420";
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
-                                                        horizontal-alignment: right;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: right;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -3557,9 +3557,9 @@ export component App inherits Window {
                                                         text: "Boreal Data";
                                                         wrap: word-wrap;
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -3616,10 +3616,10 @@ export component App inherits Window {
                                                     Text {
                                                         text: "$940";
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
-                                                        horizontal-alignment: right;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
+                                                        horizontal-alignment: right;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -4193,9 +4193,9 @@ export component App inherits Window {
                                                         text: root.id-rep-custom-name-text;
                                                         wrap: word-wrap;
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -4277,9 +4277,9 @@ export component App inherits Window {
                                                         text: "Monthly Revenue Summary";
                                                         wrap: word-wrap;
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
                                                         vertical-alignment: center;
                                                     }
                                                 }
@@ -4360,9 +4360,9 @@ export component App inherits Window {
                                                         text: "Customer Churn Export";
                                                         wrap: word-wrap;
                                                         font-family: "Inter";
-                                                        font-weight: 600;
-                                                        color: #475569;
                                                         font-size: 13.12px;
+                                                        color: #475569;
+                                                        font-weight: 600;
                                                         vertical-alignment: center;
                                                     }
                                                 }

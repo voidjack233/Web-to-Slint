@@ -1324,12 +1324,13 @@ class _ComponentLowerer:
             dyn_text_val: IRExpr | None = None
             final_children: list[IRChild] = lowered_kids
             if len(lowered_kids) == 1 and isinstance(lowered_kids[0], IRNode) and lowered_kids[0].role == "text_node":
-                leaf = lowered_kids[0]
-                if leaf.dynamic_text is not None:
-                    dyn_text_val = leaf.dynamic_text
-                else:
-                    text_val = leaf.text
-                final_children = []
+                if role != "container":
+                    leaf = lowered_kids[0]
+                    if leaf.dynamic_text is not None:
+                        dyn_text_val = leaf.dynamic_text
+                    else:
+                        text_val = leaf.text
+                    final_children = []
             elif lowered_kids and all(
                 isinstance(k, IRNode) and k.role == "text_node" for k in lowered_kids
             ):
@@ -1343,11 +1344,22 @@ class _ComponentLowerer:
                         any_dyn = True
                     elif k.text:
                         parts.append(k.text)
-                if any_dyn:
-                    dyn_text_val = IRTemplateExpr(parts)
+                if role == "container":
+                    final_children = [
+                        IRNode(
+                            tag="#text",
+                            role="text_node",
+                            strategy=ConversionStrategy.DIRECT,
+                            text="" if any_dyn else "".join(str(p) for p in parts),
+                            dynamic_text=IRTemplateExpr(parts) if any_dyn else None,
+                        )
+                    ]
                 else:
-                    text_val = "".join(str(p) for p in parts)
-                final_children = []
+                    if any_dyn:
+                        dyn_text_val = IRTemplateExpr(parts)
+                    else:
+                        text_val = "".join(str(p) for p in parts)
+                    final_children = []
 
             return [
                 IRNode(
@@ -1419,6 +1431,9 @@ def lower_react_app_to_ir(
     *,
     registry: Registry | None = None,
     output_dir: Path | None = None,
+    extra_css: list[str | Path] | None = None,
+    assume_hover: bool = True,
+    base_url: str = "/",
 ) -> IRDocument:
     """Lower a shared ReactAppModel into a framework-agnostic Reactive IRDocument."""
     reg = registry or Registry()
@@ -1494,9 +1509,15 @@ def lower_react_app_to_ir(
         derived=r_d,
         callbacks=r_cb,
         constants=r_co,
+        web_root=model.web_root,
+        public_dir=model.public_dir,
+        base_url=base_url,
     )
 
-    # Combine CSS from HTML links, inline <style>, and JS/TS CSS imports.
+    # Combine CSS from HTML links, inline <style>, JS/TS CSS imports, explicit --css,
+    # and auto-discovered compiled Tailwind CSS when @import "tailwindcss" is present.
+    from ..vite import discover_compiled_tailwind_css, has_tailwind_import
+
     css_chunks: list[str] = list(model.inline_css)
     for css_path in model.css_files:
         try:
@@ -1505,24 +1526,49 @@ def lower_react_app_to_ir(
             ir_doc.diagnostics.append(
                 Diagnostic(level="warning", message=f"failed to read CSS file {css_path}: {exc}")
             )
+
+    if extra_css:
+        for raw_p in extra_css:
+            ep = Path(raw_p).resolve()
+            if ep.is_file():
+                try:
+                    css_chunks.append(ep.read_text(encoding="utf-8"))
+                    ir_doc.diagnostics.append(
+                        Diagnostic(
+                            level="info",
+                            message=f"using explicit stylesheet override: {ep}",
+                            source=str(ep),
+                        )
+                    )
+                except OSError as exc:
+                    ir_doc.diagnostics.append(
+                        Diagnostic(level="warning", message=f"failed to read --css file {ep}: {exc}")
+                    )
+            else:
+                ir_doc.diagnostics.append(
+                    Diagnostic(level="warning", message=f"--css file not found: {ep}")
+                )
+    elif any(has_tailwind_import(chunk) for chunk in css_chunks):
+        discovered, disc_diags = discover_compiled_tailwind_css(
+            model.web_root,
+            source_files=list(model.css_files),
+            base_url=base_url,
+        )
+        ir_doc.diagnostics.extend(disc_diags)
+        for dp in discovered:
+            try:
+                css_chunks.append(dp.read_text(encoding="utf-8"))
+            except OSError as exc:
+                ir_doc.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=f"failed to read compiled Tailwind stylesheet {dp}: {exc}",
+                    )
+                )
+
     combined_css = "\n".join(css_chunks)
     if combined_css.strip():
-        if (
-            "@layer " in combined_css
-            or "@property " in combined_css
-            or '@import "tailwindcss"' in combined_css
-            or "@import 'tailwindcss'" in combined_css
-        ):
-            ir_doc.diagnostics.append(
-                Diagnostic(
-                    level="info",
-                    message=(
-                        "Tailwind v4 / CSS @layer/@property rules detected; "
-                        "full Tailwind expansion is deferred to Phase 4"
-                    ),
-                )
-            )
-        apply_css_to_ir(ir_doc, combined_css, registry=reg)
+        apply_css_to_ir(ir_doc, combined_css, registry=reg, assume_hover=assume_hover)
 
         def _clear_cond_styles(n: Any) -> None:
             if hasattr(n, "conditional_styles"):
@@ -1540,6 +1586,11 @@ def lower_react_app_to_ir(
         _clear_cond_styles(ir_doc.root)
         for comp in ir_doc.components:
             _clear_cond_styles(comp.root)
-        resolve_dynamic_classes_on_ir(ir_doc, extra_css_text=combined_css, registry=reg)
+        resolve_dynamic_classes_on_ir(
+            ir_doc,
+            extra_css_text=combined_css,
+            registry=reg,
+            assume_hover=assume_hover,
+        )
 
     return ir_doc

@@ -52,6 +52,16 @@ def _merge_text_wrap_props(
     return props, text_props
 
 
+_LEADING_DOT_NUM_RE = re.compile(r"(?<![0-9A-Za-z_])([+-]?)\.(\d+)")
+
+
+def _normalize_leading_dot(val: str) -> str:
+    """Slint requires leading zero before decimal point (e.g. .25 -> 0.25)."""
+    if "." not in val or val.startswith(('"', "'")):
+        return val
+    return _LEADING_DOT_NUM_RE.sub(r"\g<1>0.\2", val)
+
+
 def _apply_text_transform(text: str, transform: str | None) -> str:
     if not transform:
         return text
@@ -241,6 +251,23 @@ def collect_css_props(
                 ):
                     overrides.append((cond, rmapped))
 
+        if (
+            slint_name in ("min-width", "max-width", "min-height", "max-height")
+            and _is_percent(mapped)
+            and not overrides
+        ):
+            if mapped.strip() != "100%" and ctx is not None:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="info",
+                        message=(
+                            f"percentage {slint_name} '{mapped}' has no direct Slint "
+                            f"equivalent on <{tag_name or 'element'}>"
+                        ),
+                        tag=tag_name,
+                    )
+                )
+            continue
         if overrides and slint_name in _LENGTH_LIKE_SLINT_PROPS:
             all_vals = [mapped, *(v for _, v in overrides)]
             has_pct = any(_is_percent(v) for v in all_vals)
@@ -253,6 +280,8 @@ def collect_css_props(
                 ]
 
         final_val = _build_ternary(mapped, overrides) if overrides else mapped
+        if isinstance(final_val, str) and slint_name != "font-family":
+            final_val = _normalize_leading_dot(final_val)
         props.append(SlintProperty(slint_name, final_val, "raw"))
         emitted_slint_names.add(slint_name)
 
@@ -391,6 +420,56 @@ def emit_style_diagnostics( node: IRNode, ctx: _ConvertContext) -> None:
                     tag=node.tag,
                 )
             )
+    if styles.get("pointer-events", "").strip().lower() == "none":
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="info",
+                message=f"pointer-events: none has no direct Slint equivalent on <{node.tag}>",
+                tag=node.tag,
+            )
+        )
+    if "backdrop-filter" in styles or "-webkit-backdrop-filter" in styles:
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="info",
+                message=f"backdrop-filter is not natively supported in Slint on <{node.tag}>",
+                tag=node.tag,
+            )
+        )
+    filt = styles.get("filter", "").lower()
+    if "blur(" in filt:
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="info",
+                message=f"filter: blur() approximated as soft radial gradient fade on <{node.tag}>",
+                tag=node.tag,
+            )
+        )
+    if "scale" in styles and styles["scale"].strip().lower() not in ("none", "1", "1 1"):
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="info",
+                message=f"CSS scale transform on <{node.tag}> has no direct Slint equivalent",
+                tag=node.tag,
+            )
+        )
+    if "transition" in styles or "transition-property" in styles:
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="info",
+                message=f"CSS transitions on <{node.tag}> are ignored (static state used)",
+                tag=node.tag,
+            )
+        )
+    if "animation" in styles or "animation-name" in styles:
+        if styles.get("animation-name", "").strip().lower() != "none":
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="info",
+                    message=f"CSS animation on <{node.tag}> is not natively translated",
+                    tag=node.tag,
+                )
+            )
 
 
 def build_side_borders( styles: dict[str, str]) -> list[SlintNode]:
@@ -399,7 +478,7 @@ def build_side_borders( styles: dict[str, str]) -> list[SlintNode]:
         width = styles.get(f"border-{side}-width")
         if not width or not _is_nonzero_length(width):
             continue
-        color = styles.get(f"border-{side}-color", "#e5e7eb")
+        color = styles.get(f"border-{side}-color") or styles.get("border-color") or "#e5e7eb"
         if side == "top":
             props = [
                 SlintProperty("y", "0px", "raw"),
@@ -445,6 +524,18 @@ def apply_margin_wrapper(
 
     # Horizontal centering via margin: 0 auto.
     if ml == "auto" and mr == "auto":
+        display_low = styles.get("display", "").strip().lower()
+        if (
+            not display_low.startswith("inline")
+            and _get_prop_value(inner, "width") is None
+        ):
+            max_w = _get_prop_value(inner, "max-width")
+            if max_w is not None and parse_px(max_w) is not None:
+                inner.properties = [p for p in inner.properties if p.name != "max-width"]
+                _set_or_replace_prop(
+                    inner,
+                    SlintProperty("width", f"min(parent.width, {max_w})", "raw"),
+                )
         wrapper = SlintNode(
             element="HorizontalLayout",
             properties=[SlintProperty("alignment", "center", "raw")],
@@ -504,6 +595,51 @@ def apply_relative_offset(
     return [_wrap_preserving_hoisted(wrapper, inner)]
 
 
+_BLUR_FUNC_RE = re.compile(r"blur\(\s*([^)]+)\s*\)", flags=re.IGNORECASE)
+
+
+def _soften_blurred_ambient_bg(node: IRNode, target: SlintNode) -> None:
+    """Replace sharp blurred ambient decorative backgrounds with a soft edge-fading radial gradient."""
+    if node.text.strip() or node.children:
+        return
+    filt = node.styles.get("filter", "")
+    m_blur = _BLUR_FUNC_RE.search(filt)
+    if not m_blur:
+        return
+    blur_px = parse_px(m_blur.group(1).strip())
+    if blur_px is None or blur_px < 16.0:
+        return
+    bg_val = _get_prop_value(target, "background")
+    if not bg_val or not isinstance(bg_val, str):
+        return
+
+    from ..css import _split_spaces_respecting_parens, _split_top_level
+    from ..css_color import parse_css_color, rgba_to_hex
+
+    raw_colors: list[str] = []
+    if bg_val.startswith("@linear-gradient(") or bg_val.startswith("@radial-gradient("):
+        inner = bg_val[bg_val.index("(") + 1 : -1]
+        parts = [p.strip() for p in _split_top_level(inner, ",") if p.strip()]
+        for part in parts[1:]:
+            toks = _split_spaces_respecting_parens(part)
+            if toks:
+                raw_colors.append(toks[0])
+    else:
+        raw_colors.append(bg_val.strip())
+
+    parsed_rgbas = [c for c in (parse_css_color(rc) for rc in raw_colors) if c is not None and c[3] > 1e-4]
+    if not parsed_rgbas:
+        return
+
+    scale = max(0.28, min(0.60, 20.0 / blur_px))
+    c0 = parsed_rgbas[0]
+    c1 = parsed_rgbas[1] if len(parsed_rgbas) >= 2 else c0
+    c0_soft = rgba_to_hex((c0[0], c0[1], c0[2], c0[3] * scale))
+    c1_soft = rgba_to_hex((c1[0], c1[1], c1[2], c1[3] * scale * 0.65))
+    fade = f"@radial-gradient(circle, {c0_soft} 0%, {c1_soft} 38%, #00000000 72%)"
+    _set_or_replace_prop(target, SlintProperty("background", fade, "raw"))
+
+
 def convert_positioned_overlay(
     converter: ConverterProtocol,
     node: IRNode, ctx: _ConvertContext
@@ -534,6 +670,37 @@ def convert_positioned_overlay(
     has_both_x = left is not None and right is not None
     has_both_y = top is not None and bottom is not None
 
+    from ..css import _split_spaces_respecting_parens
+    from ..css_math import evaluate_css_math
+
+    def _eval_translate_pct(tok: str) -> float | None:
+        t = tok.strip()
+        if not t:
+            return None
+        if t.endswith("%"):
+            try:
+                return float(t[:-1])
+            except ValueError:
+                return None
+        if "%" in t:
+            # Evaluate nested calc(calc(1 / 2 * 100%) * -1) by treating 100% as 100px.
+            folded = evaluate_css_math(t.replace("%", "px"))
+            if folded and folded.endswith("px"):
+                try:
+                    return float(folded[:-2])
+                except ValueError:
+                    return None
+        return None
+
+    translate_raw = styles.get("translate", "").strip()
+    translate_toks = (
+        _split_spaces_respecting_parens(translate_raw)
+        if translate_raw and translate_raw.lower() != "none"
+        else []
+    )
+    tx_pct = _eval_translate_pct(translate_toks[0]) if len(translate_toks) >= 1 else None
+    ty_pct = _eval_translate_pct(translate_toks[1]) if len(translate_toks) >= 2 else None
+
     if has_both_x:
         _set_or_replace_prop(target, SlintProperty("x", str(left), "raw"))
         if _get_prop_value(target, "width") is None:
@@ -542,7 +709,16 @@ def convert_positioned_overlay(
                 SlintProperty("width", f"parent.width - {left} - {right}", "raw"),
             )
     elif left is not None:
-        _set_or_replace_prop(target, SlintProperty("x", str(left), "raw"))
+        if left.strip() == "50%" and tx_pct is not None and abs(tx_pct + 50.0) < 0.01:
+            _set_or_replace_prop(
+                target, SlintProperty("x", "(parent.width - self.width) / 2", "raw")
+            )
+        elif _is_percent(left):
+            _set_or_replace_prop(
+                target, SlintProperty("x", _resolve_percent_for_length(left, "x"), "raw")
+            )
+        else:
+            _set_or_replace_prop(target, SlintProperty("x", str(left), "raw"))
     elif right is not None:
         _set_or_replace_prop(
             target,
@@ -557,7 +733,16 @@ def convert_positioned_overlay(
                 SlintProperty("height", f"parent.height - {top} - {bottom}", "raw"),
             )
     elif top is not None:
-        _set_or_replace_prop(target, SlintProperty("y", str(top), "raw"))
+        if top.strip() == "50%" and ty_pct is not None and abs(ty_pct + 50.0) < 0.01:
+            _set_or_replace_prop(
+                target, SlintProperty("y", "(parent.height - self.height) / 2", "raw")
+            )
+        elif _is_percent(top):
+            _set_or_replace_prop(
+                target, SlintProperty("y", _resolve_percent_for_length(top, "y"), "raw")
+            )
+        else:
+            _set_or_replace_prop(target, SlintProperty("y", str(top), "raw"))
     elif bottom is not None:
         _set_or_replace_prop(
             target,
@@ -583,6 +768,7 @@ def convert_positioned_overlay(
             target, SlintProperty("height", "self.preferred-height", "raw")
         )
 
+    _soften_blurred_ambient_bg(node, target)
     return rendered
 
 
