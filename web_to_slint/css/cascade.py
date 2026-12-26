@@ -79,7 +79,9 @@ def extract_root_vars(rules: list[tuple[str, dict[str, str]]]) -> dict[str, str]
         for prop, val in decls.items():
             if not prop.startswith("--"):
                 continue
-            rank = _cascade_rank(prop in imp, False, layer_idx, spec, index)
+            src_ord = getattr(rule, "source_order", None)
+            order = src_ord if src_ord is not None else index
+            rank = _cascade_rank(prop in imp, False, layer_idx, spec, order)
             prev = best.get(prop)
             if prev is None or rank >= prev[0]:
                 best[prop] = (rank, val)
@@ -143,20 +145,25 @@ def compute_ranked_entries(
     """Collect all matched CSS declarations with Cascade Level 5 ranks & within-rule order."""
     node = _as_style_node(tag)
     entries: list[tuple[CascadeRank, int, str, str]] = []
+    max_order = len(rules) - 1
     for index, rule in enumerate(rules):
         selector, decls = rule[0], rule[1]
+        src_ord = getattr(rule, "source_order", None)
+        order = src_ord if src_ord is not None else index
+        if order > max_order:
+            max_order = order
         spec = _specificity(node, selector)
         if spec is None:
             continue
         layer_idx = getattr(rule, "layer_index", None)
         imp = getattr(rule, "important", frozenset())
         for sub_idx, (prop, val) in enumerate(decls.items()):
-            rank = _cascade_rank(prop in imp, False, layer_idx, spec, index)
+            rank = _cascade_rank(prop in imp, False, layer_idx, spec, order)
             entries.append((rank, sub_idx, prop, val))
 
     if node.inline_style:
         inline_decls, inline_imp = parse_declarations_with_important(node.inline_style)
-        order = len(rules)
+        order = max_order + 1
         for sub_idx, (prop, val) in enumerate(inline_decls.items()):
             rank = _cascade_rank(prop in inline_imp, True, None, (0, 0, 0), order)
             entries.append((rank, sub_idx, prop, val))
@@ -347,6 +354,8 @@ def compute_ranked_state_entries(
     grouped: dict[str, list[tuple[CascadeRank, int, str, str]]] = {}
     for index, rule in enumerate(rules):
         selector, decls = rule[0], rule[1]
+        src_ord = getattr(rule, "source_order", None)
+        order = src_ord if src_ord is not None else index
         layer_idx = getattr(rule, "layer_index", None)
         imp = getattr(rule, "important", frozenset())
         stripped = selector.strip()
@@ -354,7 +363,7 @@ def compute_ranked_state_entries(
         if gh is not None:
             eff_spec, _ = gh
             for sub_idx, (prop, val) in enumerate(decls.items()):
-                rank = _cascade_rank(prop in imp, False, layer_idx, eff_spec, index)
+                rank = _cascade_rank(prop in imp, False, layer_idx, eff_spec, order)
                 grouped.setdefault("group-hover", []).append((rank, sub_idx, prop, val))
             continue
         for suffix, state_key in _STATE_PSEUDO_SUFFIXES:
@@ -370,7 +379,7 @@ def compute_ranked_state_entries(
                         else spec
                     )
                     for sub_idx, (prop, val) in enumerate(decls.items()):
-                        rank = _cascade_rank(prop in imp, False, layer_idx, eff_spec, index)
+                        rank = _cascade_rank(prop in imp, False, layer_idx, eff_spec, order)
                         grouped.setdefault(state_key, []).append((rank, sub_idx, prop, val))
                 break
     return grouped
@@ -388,8 +397,9 @@ def compute_ranked_media_entries(
         spec = _specificity(node, mrule.selector)
         if spec is None:
             continue
+        order = mrule.source_order if mrule.source_order is not None else index
         for sub_idx, (prop, val) in enumerate(mrule.declarations.items()):
-            rank = _cascade_rank(prop in mrule.important, False, mrule.layer_index, spec, index)
+            rank = _cascade_rank(prop in mrule.important, False, mrule.layer_index, spec, order)
             out.append((mrule.condition, rank, sub_idx, prop, val))
     return out
 
@@ -404,11 +414,12 @@ def compute_ranked_media_state_entries(
     out: list[tuple[str, str, CascadeRank, int, str, str]] = []
     for index, mrule in enumerate(media_rules):
         stripped = mrule.selector.strip()
+        order = mrule.source_order if mrule.source_order is not None else index
         gh = _match_group_hover_selector(node, stripped)
         if gh is not None:
             eff_spec, _ = gh
             for sub_idx, (prop, val) in enumerate(mrule.declarations.items()):
-                rank = _cascade_rank(prop in mrule.important, False, mrule.layer_index, eff_spec, index)
+                rank = _cascade_rank(prop in mrule.important, False, mrule.layer_index, eff_spec, order)
                 out.append((mrule.condition, "group-hover", rank, sub_idx, prop, val))
             continue
         for suffix, state_key in _STATE_PSEUDO_SUFFIXES:
@@ -424,7 +435,7 @@ def compute_ranked_media_state_entries(
                         else spec
                     )
                     for sub_idx, (prop, val) in enumerate(mrule.declarations.items()):
-                        rank = _cascade_rank(prop in mrule.important, False, mrule.layer_index, eff_spec, index)
+                        rank = _cascade_rank(prop in mrule.important, False, mrule.layer_index, eff_spec, order)
                         out.append((mrule.condition, state_key, rank, sub_idx, prop, val))
                 break
     return out

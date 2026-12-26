@@ -430,6 +430,10 @@ class TestBundleExtractorAndImmutability(unittest.TestCase):
             )
 
 
+@unittest.skipUnless(
+    (NPMTESTING / "index.html").is_file() and (NPMTESTING / "dist" / "index.html").is_file(),
+    "untracked example/npmtesting fixture not present",
+)
 class TestNpmTestingSourceVsBundleEquivalence(unittest.TestCase):
     def test_source_tsx_and_vite_bundle_produce_equivalent_ir_and_ui(self):
         src_res = compile_file(NPMTESTING / "index.html", enable_react=True)

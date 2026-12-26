@@ -15,6 +15,7 @@ class CSSRule(tuple):
 
     layer_index: int | None
     important: frozenset[str]
+    source_order: int | None
 
     def __new__(
         cls,
@@ -22,10 +23,12 @@ class CSSRule(tuple):
         declarations: dict[str, str],
         layer_index: int | None = None,
         important: frozenset[str] = frozenset(),
+        source_order: int | None = None,
     ) -> CSSRule:
         inst = super().__new__(cls, (selector, declarations))
         inst.layer_index = layer_index
         inst.important = frozenset(important) if important else frozenset()
+        inst.source_order = source_order
         return inst
 
     @property
@@ -53,6 +56,8 @@ class MediaRule:
     declarations: dict[str, str]
     layer_index: int | None = None
     important: frozenset[str] = frozenset()
+    source_order: int | None = None
+
 
 
 def parse_declarations_with_important(block: str) -> tuple[dict[str, str], frozenset[str]]:
@@ -444,6 +449,7 @@ def _parse_css_recursive(
     assume_hover: bool,
     info_messages: list[str] | None,
     hover_diag_emitted: list[bool],
+    order_counter: list[int],
 ) -> None:
     def _register_layer(full_name: str) -> int:
         if full_name not in layer_order:
@@ -462,13 +468,15 @@ def _parse_css_recursive(
         for sel in selectors:
             if not sel:
                 continue
+            src_ord = order_counter[0]
+            order_counter[0] += 1
             if mcond:
                 media_rules.append(
-                    MediaRule(mcond, sel, decls, layer_index=l_idx, important=imp)
+                    MediaRule(mcond, sel, decls, layer_index=l_idx, important=imp, source_order=src_ord)
                 )
             else:
                 rules.append(
-                    CSSRule(sel, decls, layer_index=l_idx, important=imp)
+                    CSSRule(sel, decls, layer_index=l_idx, important=imp, source_order=src_ord)
                 )
 
     if parent_selectors:
@@ -514,6 +522,7 @@ def _parse_css_recursive(
                 assume_hover,
                 info_messages,
                 hover_diag_emitted,
+                order_counter,
             )
         elif low.startswith("@property"):
             if property_defs is not None:
@@ -542,6 +551,7 @@ def _parse_css_recursive(
                     assume_hover,
                     info_messages,
                     hover_diag_emitted,
+                    order_counter,
                 )
         elif low.startswith("@media"):
             raw_cond = prelude[len("@media") :].strip()
@@ -574,6 +584,7 @@ def _parse_css_recursive(
                 assume_hover,
                 info_messages,
                 hover_diag_emitted,
+                order_counter,
             )
         elif prelude.startswith("@"):
             continue
@@ -593,6 +604,7 @@ def _parse_css_recursive(
                 assume_hover,
                 info_messages,
                 hover_diag_emitted,
+                order_counter,
             )
 
 
@@ -603,12 +615,14 @@ def parse_css_with_media(
     info_messages: list[str] | None = None,
     property_defs: dict[str, CSSPropertyDef] | None = None,
     layer_order: dict[str, int] | None = None,
+    order_counter: list[int] | None = None,
 ) -> tuple[list[tuple[str, dict[str, str]]], list[MediaRule]]:
     cleaned = re.sub(r"/\*.*?\*/", "", css_text, flags=re.DOTALL)
     rules: list[tuple[str, dict[str, str]]] = []
     media_rules: list[MediaRule] = []
     layers = layer_order if layer_order is not None else {}
     hover_diag_emitted = [False]
+    counter = order_counter if order_counter is not None else [0]
     _parse_css_recursive(
         cleaned,
         rules,
@@ -621,6 +635,7 @@ def parse_css_with_media(
         assume_hover,
         info_messages,
         hover_diag_emitted,
+        counter,
     )
     return rules, media_rules
 
@@ -647,6 +662,7 @@ def load_all_styles_with_media(
     rules: list[tuple[str, dict[str, str]]] = []
     media_rules: list[MediaRule] = []
     layer_order: dict[str, int] = {}
+    order_counter = [0]
     for tag in soup.find_all(["link", "style"]):
         if tag.name == "link" and "stylesheet" in (tag.get("rel") or []):
             href = tag.get("href")
@@ -675,6 +691,7 @@ def load_all_styles_with_media(
                         info_messages=info_messages,
                         property_defs=property_defs,
                         layer_order=layer_order,
+                        order_counter=order_counter,
                     )
                     rules.extend(r)
                     media_rules.extend(m)
@@ -691,6 +708,7 @@ def load_all_styles_with_media(
                 info_messages=info_messages,
                 property_defs=property_defs,
                 layer_order=layer_order,
+                order_counter=order_counter,
             )
             rules.extend(r)
             media_rules.extend(m)
@@ -702,6 +720,7 @@ def load_all_styles_with_media(
                 info_messages=info_messages,
                 property_defs=property_defs,
                 layer_order=layer_order,
+                order_counter=order_counter,
             )
             rules.extend(r)
             media_rules.extend(m)

@@ -591,12 +591,26 @@ class TestVisualPolishAndSpecificityFixes(unittest.TestCase):
         self.assertNotIn("WebScrollView {", fixed_body.code)
 
     def test_text_only_container_and_border_color_fallback(self) -> None:
-        # 1. Both React source and production bundle must emit footer text & border-color divider.
-        for label, path in (
-            ("src", "example/npmtesting/index.html"),
-            ("dist", "example/npmtesting/dist/index.html"),
-        ):
-            res = compile_file(path, enable_react=True)
+        # 1. Self-contained React TSX project emits footer text & border-color divider.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "index.html").write_text(
+                '<!doctype html><html><head><link rel="stylesheet" href="./styles.css"></head>'
+                '<body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                encoding="utf-8",
+            )
+            (root / "styles.css").write_text(
+                "footer { border-top-style: solid; border-top-width: 1px; border-color: #ffffff0d; "
+                "color: #62748e; text-align: center; padding: 24px 0; }",
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            (root / "src" / "main.tsx").write_text(
+                "export function App() { return <footer>Built with Vite, React, and Tailwind CSS.</footer>; }\n"
+                "export default App;\n",
+                encoding="utf-8",
+            )
+            res = compile_file(root / "index.html", enable_react=True)
             footer_nodes = []
 
             def walk(node: object) -> None:
@@ -608,15 +622,11 @@ class TestVisualPolishAndSpecificityFixes(unittest.TestCase):
                     walk(ch)
 
             walk(res.slint_doc)
-            self.assertEqual(len(footer_nodes), 1, f"{label}: expected 1 footer Text node")
-            self.assertEqual(footer_nodes[0].get("color"), "#62748e", f"{label}: footer color")
-            self.assertEqual(
-                footer_nodes[0].get("horizontal-alignment"),
-                "center",
-                f"{label}: footer text-align",
-            )
-            self.assertIn("background: #ffffff0d;", res.code, f"{label}: border-t divider color")
-            self.assertNotIn("background: #e5e7eb;", res.code, f"{label}: stale gray divider")
+            self.assertEqual(len(footer_nodes), 1, "expected 1 footer Text node")
+            self.assertEqual(footer_nodes[0].get("color"), "#62748e")
+            self.assertEqual(footer_nodes[0].get("horizontal-alignment"), "center")
+            self.assertIn("background: #ffffff0d;", res.code)
+            self.assertNotIn("background: #e5e7eb;", res.code)
 
         # 2. Directly constructed IR container carrying bare text must also emit Text.
         direct_ir = IRDocument(
@@ -790,58 +800,66 @@ class TestShorthandCascadeSurfaceAndWindowSizing(unittest.TestCase):
         )
         self.assertLess(r_behind.code.index("#6366f1"), r_behind.code.index('"Front"'))
 
-    def test_npmtesting_wrappers_hover_aspect_ratio_and_preferred_window(self) -> None:
+    def test_wrappers_hover_aspect_ratio_and_preferred_window(self) -> None:
         from web_to_slint import WindowConstraints
 
-        res = compile_file("example/npmtesting/dist/index.html", enable_react=True)
-        # Preferred window size fallback for decoupled responsive document.
+        html = """
+        <style>
+        @layer base { *, :before, :after { box-sizing: border-box; border: 0 solid; margin: 0; padding: 0; } }
+        .page { min-height: 100vh; position: relative; }
+        .dots { position: absolute; inset: 0; background-image: radial-gradient(#334155 1px, transparent 1px); background-size: 24px 24px; opacity: 0.25; }
+        .hero-img { height: 144px; width: auto; filter: drop-shadow(0 0 35px #6366f159); }
+        .rot-img { width: 40px; height: 40px; rotate: -12deg; filter: drop-shadow(0 4px 4px #00000026); }
+        h1 { max-width: 768px; font-size: 48px; }
+        @media (width >= 640px) { h1 { font-size: 60px; } }
+        .lead { max-width: 576px; }
+        .cta-inner { display: flex; align-items: center; gap: 8px; background: #020618e6; padding: 12px 24px; }
+        :is(:where(.group):hover .gh-bg) { background: #02061899; }
+        :is(:where(.group):hover .gh-txt) { color: #a4b3ff; }
+        .card-link { display: flex; border-width: 1px; border-color: #ffffff0d; background: #0f172b99; color: #f1f5f9; }
+        .card-link:hover { border-color: #625fff66; background: #0f172b; color: #ffffff; }
+        .reset-btn { border-width: 1px; border-color: #ffffff1a; background: #ffffff0d; color: #cad5e2; padding: 12px 20px; }
+        .reset-btn:hover { border-color: #ffffff33; background: #ffffff1a; color: #ffffff; }
+        </style>
+        <div class="page">
+          <div class="dots"></div>
+          <img class="hero-img" src="hero.png" width="170" height="179" />
+          <img class="rot-img" src="logo.svg" />
+          <h1>Build faster, ship sharper.</h1>
+          <p class="lead">Edit <code>src/App.tsx</code> and save to see instant updates.</p>
+          <button class="group"><span class="cta-inner gh-bg"><span>Count</span></span></button>
+          <button class="reset-btn">Reset</button>
+          <a class="group card-link" href="https://vite.dev/"><span class="gh-txt">Explore Vite</span><span>Social</span></a>
+        </div>
+        """
+        res = compile_html(html)
         wp = {p.name: str(p.value) for p in res.slint_doc.properties}
         self.assertEqual(wp.get("preferred-width"), "1280px")
         self.assertEqual(wp.get("preferred-height"), "800px")
         self.assertEqual(wp.get("min-width"), "320px")
         self.assertEqual(wp.get("min-height"), "240px")
 
-        # Significant wrapper elimination (was 69 Rectangles / 46 HorizontalLayouts).
-        counts: dict[str, int] = {}
-        def count_nodes(n: object) -> None:
-            el = getattr(n, "element", None)
-            if el:
-                counts[el] = counts.get(el, 0) + 1
-            for ch in getattr(n, "children", []):
-                count_nodes(ch)
-        count_nodes(res.slint_doc)
-        self.assertLessEqual(counts.get("Rectangle", 999), 35)
-        self.assertLessEqual(counts.get("HorizontalLayout", 999), 32)
-
-        # Hover & group-hover bindings restored on links, CTA span, Reset button, cards.
-        self.assertIn("color: link-ta-6.has-hover ? #a4b3ff : #f1f5f9;", res.code)
-        self.assertIn("color: link-ta-6.has-hover ? #7d87ff : #62748e;", res.code)
-        self.assertIn("color: link-ta-7.has-hover ? #fff : #e2e8f0;", res.code)
-        self.assertIn("background: btn-ta-4.has-hover ? #02061899 : #020618e6;", res.code)
+        # Preflight border: 0 solid must NOT wrap plain <h1> or <span> in Rectangle wrappers.
+        self.assertIn("color: link-ta-2.has-hover ? #a4b3ff : #f1f5f9;", res.code)
+        self.assertIn("color: link-ta-2.has-hover ? #ffffff : #f1f5f9;", res.code)
+        self.assertIn("background: btn-ta-1.has-hover ? #02061899 : #020618e6;", res.code)
+        self.assertIn("spacing: 8px;", res.code)
         self.assertIn("border-color: self.hovered ? #ffffff33 : #ffffff1a;", res.code)
-        self.assertIn("text-color: self.hovered ? #fff : #cad5e2;", res.code)
-        # Hero image preserves aspect ratio; h1 clamps width and wraps; repeating bg diagnosed.
+        self.assertIn("text-color: self.hovered ? #ffffff : #cad5e2;", res.code)
         self.assertIn("width: 136.76px;", res.code)
+        self.assertNotIn("clip: true;\n        Image {\n            source: @image-url(\"logo.svg\")", res.code)
         self.assertIn("max-width: 768px;", res.code)
         self.assertIn("max-width: 576px;", res.code)
         self.assertIn("wrap: word-wrap;", res.code)
         self.assertTrue(any("background-image pattern" in d.message for d in res.diagnostics))
 
         # Explicit preferred_width / preferred_height overrides and None disable work.
-        r_pref = compile_file(
-            "example/npmtesting/dist/index.html",
-            enable_react=True,
-            window_constraints=WindowConstraints(preferred_width=1024, preferred_height=720),
-        )
+        r_pref = compile_html(html, window_constraints=WindowConstraints(preferred_width=1024, preferred_height=720))
         wp_pref = {p.name: str(p.value) for p in r_pref.slint_doc.properties}
         self.assertEqual(wp_pref.get("preferred-width"), "1024px")
         self.assertEqual(wp_pref.get("preferred-height"), "720px")
 
-        r_none = compile_file(
-            "example/npmtesting/dist/index.html",
-            enable_react=True,
-            window_constraints=WindowConstraints(preferred_width=None, preferred_height=None),
-        )
+        r_none = compile_html(html, window_constraints=WindowConstraints(preferred_width=None, preferred_height=None))
         wp_none = {p.name: str(p.value) for p in r_none.slint_doc.properties}
         self.assertNotIn("preferred-width", wp_none)
         self.assertNotIn("preferred-height", wp_none)
@@ -851,6 +869,79 @@ class TestShorthandCascadeSurfaceAndWindowSizing(unittest.TestCase):
         wp_compact = {p.name: str(p.value) for p in r_compact.slint_doc.properties}
         self.assertNotIn("preferred-width", wp_compact)
         self.assertNotIn("preferred-height", wp_compact)
+
+    @unittest.skipUnless(
+        Path("example/npmtesting/index.html").is_file()
+        and Path("example/npmtesting/dist/index.html").is_file(),
+        "untracked example/npmtesting fixture not present",
+    )
+    def test_npmtesting_optional_integration_checks(self) -> None:
+        res = compile_file("example/npmtesting/dist/index.html", enable_react=True)
+        counts: dict[str, int] = {}
+
+        def count_nodes(n: object) -> None:
+            el = getattr(n, "element", None)
+            if el:
+                counts[el] = counts.get(el, 0) + 1
+            for ch in getattr(n, "children", []):
+                count_nodes(ch)
+
+        count_nodes(res.slint_doc)
+        self.assertLessEqual(counts.get("Rectangle", 999), 35)
+        self.assertLessEqual(counts.get("HorizontalLayout", 999), 32)
+        self.assertIn("Built with Vite, React, and Tailwind CSS.", res.code)
+        self.assertIn("width: 136.76px;", res.code)
+
+    def test_global_source_order_between_base_and_media_rules(self) -> None:
+        # 1. Equal-specificity base rule AFTER @media rule in same stylesheet wins.
+        r_base_after = compile_html(
+            """
+            <style>
+            @media (width >= 768px) { .box { color: #00ff00; } }
+            .box { color: #ff0000; }
+            </style>
+            <p class="box">Hi</p>
+            """
+        )
+        self.assertIn("color: #ff0000;", r_base_after.code)
+        self.assertNotIn("#00ff00", r_base_after.code)
+
+        # 2. Equal-specificity @media rule AFTER base rule in same stylesheet wins.
+        r_media_after = compile_html(
+            """
+            <style>
+            .box { color: #ff0000; }
+            @media (width >= 768px) { .box { color: #00ff00; } }
+            </style>
+            <p class="box">Hi</p>
+            """
+        )
+        self.assertIn("color: root.width >= 768px ? #00ff00 : #ff0000;", r_media_after.code)
+
+        # 3. Across two <style> tags: later stylesheet's base rule beats earlier @media rule.
+        r_cross = compile_html(
+            """
+            <style>@media (width >= 768px) { .box { color: #00ff00; } }</style>
+            <style>.box { color: #ff0000; }</style>
+            <p class="box">Hi</p>
+            """
+        )
+        self.assertIn("color: #ff0000;", r_cross.code)
+        self.assertNotIn("#00ff00", r_cross.code)
+
+        # 4. Global source order governs state_guards when @media base rule beats earlier :hover
+        #    vs loses to later :hover (equal specificity/layer/importance).
+        r_guard_on = compile_html(
+            """
+            <style>
+            a { color: #111111; }
+            a:hover { color: #ff0000; }
+            @media (width >= 768px) { a.active { color: #00ff00; } }
+            </style>
+            <a class="active" href="#">Go</a>
+            """
+        )
+        self.assertIn("!(root.width >= 768px) && link-ta-1.has-hover ? #ff0000 :", r_guard_on.code)
 
     def test_combined_responsive_hover_and_dynamic_class_guards(self) -> None:
         # 1. @media-scoped :hover rule produces combined ((cond) && self.hovered) binding.

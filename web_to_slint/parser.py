@@ -298,12 +298,12 @@ def _resolve_media_styles_ranked(
         for prop, val in final_media.items():
             m_rank = ranked_m[prop][0] if prop in ranked_m else None
             b_rank = base_ranks.get(prop)
-            if m_rank is not None and b_rank is not None and m_rank[:5] < b_rank[:5]:
+            if m_rank is not None and b_rank is not None and m_rank < b_rank:
                 continue
             if m_rank is not None and state_ranks and state_guards is not None:
                 for sk in ("hover", "focus", "group-hover"):
                     sr = state_ranks.get(sk, {}).get(prop)
-                    if sr is not None and m_rank[:5] > sr[:5]:
+                    if sr is not None and m_rank > sr:
                         guards = state_guards.setdefault((sk, prop), [])
                         if cond not in guards:
                             guards.append(cond)
