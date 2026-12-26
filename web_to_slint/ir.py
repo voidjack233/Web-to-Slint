@@ -33,6 +33,9 @@ IRTypeKind = Literal[
     "image",
     "list",
     "struct",
+    "nullable",
+    "null",
+    "undefined",
     "void",
     "unknown",
 ]
@@ -45,6 +48,24 @@ class IRType:
     kind: IRTypeKind
     element_type: IRType | None = None
     struct_name: str | None = None
+    absence: frozenset[str] = frozenset()
+
+    def __str__(self) -> str:
+        if self.kind == "struct":
+            return self.struct_name or "unresolved struct"
+        if self.kind == "list":
+            return f"[{self.element_type}]"
+        if self.kind == "nullable":
+            return " | ".join([str(self.element_type), *sorted(self.absence)])
+        return self.kind
+
+    @classmethod
+    def nullable(cls, value_type: IRType, *absence: str) -> IRType:
+        tags = frozenset(absence)
+        if value_type.kind == "nullable" and value_type.element_type is not None:
+            tags |= value_type.absence
+            value_type = value_type.element_type
+        return cls("nullable", element_type=value_type, absence=tags)
 
     @classmethod
     def int(cls) -> IRType:
@@ -233,6 +254,12 @@ class IRLetAction:
     name: str
     value_type: IRType
     value: IRExpr
+    explicit_type: bool = False
+
+
+@dataclass
+class IRReturnAction:
+    value: IRExpr
 
 
 @dataclass
@@ -273,12 +300,21 @@ class IRUnsupportedAction:
 IRAction = (
     IRSetStateAction
     | IRLetAction
+    | IRReturnAction
     | IRSetFieldAction
     | IRCollectionMutateAction
     | IREmitCallbackAction
     | IRIfAction
     | IRUnsupportedAction
 )
+
+
+@dataclass
+class IRFunctionDecl:
+    name: str
+    params: list[tuple[str, IRType]]
+    return_type: IRType
+    body: list[IRAction]
 
 
 @dataclass
@@ -407,6 +443,7 @@ class IRComponent:
     constants: list[IRConstDecl] = field(default_factory=list)
     init_actions: list[IRAction] = field(default_factory=list)
     exported: bool = False
+    functions: list[IRFunctionDecl] = field(default_factory=list)
 
 
 @dataclass
@@ -425,3 +462,4 @@ class IRDocument:
     web_root: object | None = None
     public_dir: object | None = None
     base_url: str = "/"
+    functions: list[IRFunctionDecl] = field(default_factory=list)

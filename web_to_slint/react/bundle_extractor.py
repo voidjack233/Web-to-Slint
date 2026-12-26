@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from bs4 import BeautifulSoup
 
 from ..assets import is_remote_url, resolve_web_asset
 from ..ir import Diagnostic
+from ..javascript.function_reads import literal_data, scalar_reader
+from ..javascript.module_scope import ModuleScope
 from ..javascript.script_ast import (
     JSArrayLiteral,
     JSArrayPattern,
@@ -18,9 +20,12 @@ from ..javascript.script_ast import (
     JSDestructVarDecl,
     JSExpr,
     JSExprStmt,
+    JSExportDecl,
     JSFuncDecl,
     JSIdent,
+    JSImportDecl,
     JSIfStmt,
+    JSLetExpr,
     JSLiteral,
     JSMemberExpr,
     JSObjectLiteral,
@@ -28,6 +33,8 @@ from ..javascript.script_ast import (
     JSReturnStmt,
     JSSpreadElement,
     JSStmt,
+    JSSwitchCase,
+    JSSwitchStmt,
     JSTemplateLiteral,
     JSTernaryExpr,
     JSUnaryExpr,
@@ -37,6 +44,7 @@ from ..javascript.script_ast import (
     _node_text,
     _span_of,
 )
+from .bundle_temporaries import _descendants, fold_inlined_temporaries
 from .react_ast import (
     ReactAppModel,
     ReactChild,
@@ -566,6 +574,9 @@ def _collect_idents_in_expr(expr: Any, out: set[str]) -> None:
     elif isinstance(expr, JSBinaryExpr):
         _collect_idents_in_expr(expr.left, out)
         _collect_idents_in_expr(expr.right, out)
+    elif isinstance(expr, JSLetExpr):
+        _collect_idents_in_expr(expr.value, out)
+        _collect_idents_in_expr(expr.body, out)
     elif isinstance(expr, JSUnaryExpr):
         _collect_idents_in_expr(expr.arg, out)
     elif isinstance(expr, JSUpdateExpr):
@@ -644,6 +655,9 @@ def _root_ident_of(expr: Any) -> str | None:
 def _analyze_immutability(
     target_names: set[str],
     app_nodes: list[Any],
+    *,
+    literal_origins: set[str] | None = None,
+    read_only_call: Callable[[JSCallExpr], bool] | None = None,
 ) -> dict[str, str]:
     """Return {var_name: violation_reason} for any mutated, aliased, or escaping binding.
 
@@ -717,7 +731,13 @@ def _analyze_immutability(
                 _visit_expr(expr.callee)
             for a in expr.args:
                 if isinstance(a, JSIdent) and _origin(a.name) is not None:
-                    _flag(a.name, "reference escapes via function argument")
+                    if not (literal_origins and _origin(a.name) in literal_origins
+                            and read_only_call is not None and read_only_call(expr)
+                            and all(
+                                literal_data(arg) or isinstance(arg, JSIdent) and _origin(arg.name) in literal_origins
+                                for arg in expr.args
+                            )):
+                        _flag(a.name, "reference escapes via function argument")
                 else:
                     _visit_expr(a)
             return
@@ -729,6 +749,9 @@ def _analyze_immutability(
         if isinstance(expr, JSBinaryExpr):
             _visit_expr(expr.left)
             _visit_expr(expr.right)
+        elif isinstance(expr, JSLetExpr):
+            _visit_expr(expr.value)
+            _visit_expr(expr.body)
         elif isinstance(expr, JSUnaryExpr):
             _visit_expr(expr.arg)
         elif isinstance(expr, JSTernaryExpr):
@@ -884,6 +907,8 @@ class _BundleNormalizer:
                 self._rewrite_hook_expr(expr.callee),
                 [self._rewrite_hook_expr(a) for a in expr.args],
                 expr.span,
+                optional=expr.optional,
+                chain_boundary=expr.chain_boundary,
             )
         if isinstance(expr, JSArrowFunc):
             body: JSExpr | list[JSStmt]
@@ -891,7 +916,7 @@ class _BundleNormalizer:
                 body = [self._rewrite_stmt(s) for s in expr.body]
             else:
                 body = self._rewrite_expr_with_jsx(expr.body)
-            return JSArrowFunc(expr.params, body, expr.span, param_patterns=expr.param_patterns)
+            return replace(expr, body=body)
         if isinstance(expr, JSMemberExpr):
             return JSMemberExpr(
                 self._rewrite_hook_expr(expr.obj),
@@ -903,6 +928,8 @@ class _BundleNormalizer:
                     if expr.index_expr is not None
                     else None
                 ),
+                optional=expr.optional,
+                chain_boundary=expr.chain_boundary,
             )
         if isinstance(expr, JSSpreadElement):
             return JSSpreadElement(self._rewrite_hook_expr(expr.argument), expr.span)
@@ -923,6 +950,9 @@ class _BundleNormalizer:
             res = self.normalize_jsx_call(expr)
             if res is not None:
                 return res
+        if isinstance(expr, JSLetExpr):
+            return replace(expr, value=self._rewrite_expr_with_jsx(expr.value),
+                           body=self._rewrite_expr_with_jsx(expr.body))
         if isinstance(expr, JSCallExpr):
             hk = self._is_ns_member(expr.callee, self.rt.react_ns, _REACT_HOOK_NAMES)
             if hk is not None:
@@ -935,6 +965,8 @@ class _BundleNormalizer:
                 self._rewrite_expr_with_jsx(expr.callee),  # type: ignore[arg-type]
                 [self._rewrite_expr_with_jsx(a) for a in expr.args],  # type: ignore[arg-type]
                 expr.span,
+                optional=expr.optional,
+                chain_boundary=expr.chain_boundary,
             )
         if isinstance(expr, JSTernaryExpr):
             return JSTernaryExpr(
@@ -956,7 +988,7 @@ class _BundleNormalizer:
                 body = [self._rewrite_stmt(s) for s in expr.body]
             else:
                 body = self._rewrite_expr_with_jsx(expr.body)
-            return JSArrowFunc(expr.params, body, expr.span, param_patterns=expr.param_patterns)  # type: ignore[arg-type]
+            return replace(expr, body=body)  # type: ignore[arg-type]
         if isinstance(expr, JSMemberExpr):
             return JSMemberExpr(
                 self._rewrite_expr_with_jsx(expr.obj),  # type: ignore[arg-type]
@@ -968,6 +1000,8 @@ class _BundleNormalizer:
                     if expr.index_expr is not None
                     else None
                 ),
+                optional=expr.optional,
+                chain_boundary=expr.chain_boundary,
             )
         if isinstance(expr, JSSpreadElement):
             return JSSpreadElement(self._rewrite_expr_with_jsx(expr.argument), expr.span)  # type: ignore[arg-type]
@@ -999,14 +1033,20 @@ class _BundleNormalizer:
                 [self._rewrite_stmt(s) for s in st.alternate],
                 st.span,
             )
-        if isinstance(st, JSFuncDecl):
-            return JSFuncDecl(
-                st.name,
-                st.params,
-                [self._rewrite_stmt(s) for s in st.body],
+        if isinstance(st, JSSwitchStmt):
+            return JSSwitchStmt(
+                self._rewrite_expr_with_jsx(st.discriminant),  # type: ignore[arg-type]
+                [
+                    JSSwitchCase(
+                        self._rewrite_expr_with_jsx(c.test) if c.test is not None else None,  # type: ignore[arg-type]
+                        [self._rewrite_stmt(s) for s in c.body],
+                    )
+                    for c in st.cases
+                ],
                 st.span,
-                param_patterns=st.param_patterns,
             )
+        if isinstance(st, JSFuncDecl):
+            return replace(st, body=[self._rewrite_stmt(s) for s in st.body])
         return st
 
     def _extract_component_from_fn(
@@ -1015,7 +1055,7 @@ class _BundleNormalizer:
         fn: JSFuncDecl | JSArrowFunc,
     ) -> ReactComponentDef:
         raw_body = fn.body if isinstance(fn.body, list) else [JSReturnStmt(fn.body, fn.span)]
-        rewritten_body = [self._rewrite_stmt(s) for s in raw_body]
+        rewritten_body = [self._rewrite_stmt(s) for s in fold_inlined_temporaries(raw_body)]
         prop_params: list[ReactPropParam] = []
         props_obj_name: str | None = fn.params[0] if fn.params else None
         if fn.param_patterns:
@@ -1210,6 +1250,9 @@ def _extract_bundle_js_into_model(
     declarator_spans: dict[str, SourceSpan] = {}
     wrapper_helpers: set[str] = set()
     entry_stmts: list[tuple[Any, _TSXConverter, Path]] = []
+    chunk_declarators: list[tuple[str, Any, _TSXConverter]] = []
+    module_links: list[tuple[Any, _TSXConverter, Path]] = []
+    model.entry_module = str(js_path.resolve())
 
     visited: set[Path] = set()
     queue: list[Path] = [js_path.resolve()]
@@ -1249,6 +1292,7 @@ def _extract_bundle_js_into_model(
         tree = parser.parse(src_bytes)
         root = tree.root_node
         chunk_conv = _TSXConverter(str(cur_path), model.diagnostics)
+        model.function_modules[str(cur_path)] = ModuleScope()
         _warn_dynamic_imports(root, cur_path, model.diagnostics)
 
         for stmt in root.named_children:
@@ -1257,6 +1301,7 @@ def _extract_bundle_js_into_model(
                 continue
 
             if stmt.type == "import_statement":
+                module_links.append((stmt, chunk_conv, cur_path))
                 src_node = stmt.child_by_field_name("source")
                 if src_node is not None:
                     spec = _node_text(src_node).strip().strip("'\"")
@@ -1287,6 +1332,7 @@ def _extract_bundle_js_into_model(
                 continue
 
             if stmt.type == "export_statement":
+                module_links.append((stmt, chunk_conv, cur_path))
                 src_node = stmt.child_by_field_name("source")
                 if src_node is not None:
                     spec = _node_text(src_node).strip().strip("'\"")
@@ -1336,6 +1382,8 @@ def _extract_bundle_js_into_model(
                         continue
                     nm = _node_text(nm_node)
                     top_declarators[nm] = val_node
+                    if val_node is not None:
+                        chunk_declarators.append((nm, val_node, chunk_conv))
                     v_txt = _node_text(val_node) if val_node is not None else ""
                     declarator_texts[nm] = v_txt
                     declarator_spans[nm] = _span_of(ch, str(cur_path))
@@ -1363,13 +1411,16 @@ def _extract_bundle_js_into_model(
     # Collect non-runtime top-level functions (named components/helpers) and candidate constants.
     top_funcs: dict[str, JSFuncDecl | JSArrowFunc] = {}
     candidate_vars: dict[str, tuple[JSExpr, SourceSpan]] = {}
-    for nm, val_node in top_declarators.items():
-        if nm in rt.all_runtime_vars or val_node is None:
+    for nm, val_node, owner in chunk_declarators:
+        if nm in rt.all_runtime_vars:
             continue
-        expr = conv.convert_expr(val_node)
+        expr = owner.convert_expr(val_node)
+        scope = model.function_modules[owner.filename]
         if isinstance(expr, JSArrowFunc):
+            scope.functions[nm] = expr
             top_funcs[nm] = expr
         else:
+            scope.constants[nm] = expr
             candidate_vars[nm] = (expr, declarator_spans[nm])  # type: ignore[assignment]
 
     # Parse entry statements and locate `<react_dom_ns>.createRoot(...).render(...)`.
@@ -1380,6 +1431,7 @@ def _extract_bundle_js_into_model(
             converted = st_conv.convert_stmt(stmt)
             for s in converted:
                 if isinstance(s, JSFuncDecl):
+                    model.function_modules[str(st_path)].functions[s.name] = s
                     top_funcs[s.name] = s
             continue
         converted = st_conv.convert_stmt(stmt)
@@ -1429,6 +1481,32 @@ def _extract_bundle_js_into_model(
         return
 
     normalizer = _BundleNormalizer(rt, top_funcs, conv, model.diagnostics)
+    for node, owner, path in module_links:
+        scope = model.function_modules[str(path)]
+        for stmt in owner.convert_stmt(node):
+            source = stmt.source if isinstance(stmt, (JSImportDecl, JSExportDecl)) else None
+            target = None
+            if source is not None:
+                resolved, _ = resolve_web_asset(source, web_root=web_root, current_dir=path.parent, base_url=base_url)
+                if resolved is not None and str(resolved.resolve()) in model.function_modules:
+                    target = str(resolved.resolve())
+            if isinstance(stmt, JSImportDecl) and target is not None:
+                if stmt.default_local is not None:
+                    scope.imports[stmt.default_local] = (target, "default")
+                for original, local in stmt.specifiers:
+                    scope.imports[local] = (target, original)
+            elif isinstance(stmt, JSExportDecl):
+                if target is None and source is not None:
+                    continue
+                for original, name in stmt.named_exports:
+                    scope.exports[name] = (target or str(path), original)
+                if stmt.export_all and target is not None:
+                    scope.export_stars.append(target)
+                if isinstance(stmt.declaration, (JSFuncDecl, JSVarDecl)):
+                    name = stmt.declaration.name
+                    scope.exports["default" if stmt.default else name] = (str(path), name)
+                elif stmt.default and isinstance(stmt.declaration, JSIdent):
+                    scope.exports["default"] = (str(path), stmt.declaration.name)
     root_arg = render_calls[0].args[0] if render_calls[0].args else None
     if root_arg is None or not isinstance(root_arg, JSCallExpr):
         model.diagnostics.append(
@@ -1440,6 +1518,7 @@ def _extract_bundle_js_into_model(
     model.components = normalizer.components
     if isinstance(normalized_root, ReactElementNode) and normalized_root.is_component:
         model.root_component = normalized_root.tag
+        model.root_tree = normalized_root
     elif normalized_root is not None:
         model.root_tree = normalized_root
 
@@ -1483,7 +1562,43 @@ def _extract_bundle_js_into_model(
                     changed = True
 
     used_candidates = {nm for nm in referenced if nm in candidate_vars}
-    violations = _analyze_immutability(used_candidates, app_nodes)
+    local_names: set[str] = set()
+    for value, _ in _descendants(app_nodes):
+        if isinstance(value, (JSVarDecl, JSFuncDecl)):
+            local_names.add(value.name)
+        if isinstance(value, (JSArrowFunc, JSFuncDecl)):
+            local_names.update(value.params)
+        if isinstance(value, ReactComponentDef):
+            local_names.update(p.local_name for p in value.params)
+            local_names.update(value.helpers)
+            for state in value.state_hooks:
+                local_names.update((state.state_name, state.setter_name))
+            for reducer in value.reducer_hooks:
+                local_names.update((reducer.state_name, reducer.dispatch_name))
+        if isinstance(value, JSObjectPattern):
+            local_names.update(entry.local_name for entry in value.entries)
+            if value.rest_name is not None:
+                local_names.add(value.rest_name)
+        if isinstance(value, JSArrayPattern):
+            local_names.update(element for element in value.elements if isinstance(element, str))
+            if value.rest_name is not None:
+                local_names.add(value.rest_name)
+    readers = {
+        (fn.span.file, name)
+        for name, fn in top_funcs.items()
+        if name in referenced and name not in local_names and scalar_reader(fn)
+    }
+    violations = _analyze_immutability(
+        used_candidates, app_nodes,
+        literal_origins={name for name in used_candidates if literal_data(candidate_vars[name][0])},
+        read_only_call=lambda call: (
+            isinstance(call.callee, JSIdent) and (call.callee.span.file, call.callee.name) in readers
+        ),
+    )
+    for scope in model.function_modules.values():
+        for name in scope.constants.keys() & violations.keys():
+            scope.mutable.add(name)
+            del scope.constants[name]
 
     for nm in sorted(used_candidates):
         expr, sp = candidate_vars[nm]

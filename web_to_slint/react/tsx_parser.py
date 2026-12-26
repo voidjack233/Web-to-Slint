@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -8,12 +8,14 @@ from bs4 import BeautifulSoup
 
 from ..assets import is_remote_url, resolve_web_asset
 from ..ir import Diagnostic, IRStruct, IRStructField, IRType
+from ..javascript.module_scope import ModuleScope
 from ..javascript.script_ast import (
     JSArrayLiteral,
     JSArrayPattern,
     JSArrowFunc,
     JSAssignExpr,
     JSBinaryExpr,
+    JSBreakStmt,
     JSCallExpr,
     JSDestructVarDecl,
     JSExportDecl,
@@ -32,6 +34,8 @@ from ..javascript.script_ast import (
     JSReturnStmt,
     JSSpreadElement,
     JSStmt,
+    JSSwitchCase,
+    JSSwitchStmt,
     JSTemplateLiteral,
     JSTernaryExpr,
     JSUnaryExpr,
@@ -43,6 +47,9 @@ from ..javascript.script_ast import (
     _node_text,
     _parse_number,
     _span_of,
+    has_optional_chain,
+    combine_js_surrogates,
+    decode_js_escapes,
     _unquote_js_string,
     parse_destructuring_pattern,
 )
@@ -56,6 +63,7 @@ from .react_ast import (
     ReactFragmentNode,
     ReactPropParam,
     ReactReturnBranch,
+    ReactReducerHook,
     ReactStateHook,
     ReactTextNode,
 )
@@ -173,13 +181,24 @@ def _parse_ts_type_node(
             return IRType.float(), None
         if txt == "boolean":
             return IRType.bool(), None
-        if txt in ("void", "null", "undefined"):
+        if txt == "void":
             return IRType.void(), None
+        if txt == "undefined":
+            return IRType("undefined"), None
         return IRType.unknown(), None
+    if t == "literal_type" and node.named_children:
+        kind = node.named_children[0].type
+        return {
+            "string": IRType.string(), "number": IRType.float(),
+            "true": IRType.bool(), "false": IRType.bool(),
+            "null": IRType("null"), "undefined": IRType("undefined"),
+        }.get(kind, IRType.unknown()), None
     if t == "type_identifier":
         name = _node_text(node).strip()
         if type_value_aliases is not None and name in type_value_aliases:
-            return type_value_aliases[name], None
+            resolved = type_value_aliases[name]
+            callback = cb_aliases.get(name, {}).get("#call") if resolved.kind == "void" else None
+            return resolved, callback
         if name in type_aliases:
             return IRType.struct_ref(name), None
         return IRType.unknown(), None
@@ -215,7 +234,7 @@ def _parse_ts_type_node(
         name_node = node.child_by_field_name("name")
         args_node = node.child_by_field_name("type_arguments")
         gname = _node_text(name_node).strip() if name_node is not None else ""
-        if gname in ("Array", "ReadonlyArray") and args_node is not None and args_node.named_children:
+        if gname in ("Array", "ReadonlyArray", "Partial") and args_node is not None and args_node.named_children:
             elem_t, _ = _parse_ts_type_node(
                 args_node.named_children[0],
                 type_aliases,
@@ -223,7 +242,14 @@ def _parse_ts_type_node(
                 inline_counter=inline_counter,
                 type_value_aliases=type_value_aliases,
             )
-            return IRType.list_of(elem_t), None
+            if gname != "Partial":
+                return IRType.list_of(elem_t), None
+            if elem_t.struct_name in type_aliases:
+                name = f"#Partial_{elem_t.struct_name}"
+                type_aliases.setdefault(name, {
+                    k: IRType.nullable(ft, "undefined") for k, ft in type_aliases[elem_t.struct_name].items()
+                })
+                return IRType.struct_ref(name), None
         return IRType.unknown(), None
     if t == "function_type":
         params_node = node.child_by_field_name("parameters")
@@ -232,6 +258,10 @@ def _parse_ts_type_node(
         if params_node is not None:
             for p in params_node.named_children:
                 if p.type in ("required_parameter", "optional_parameter"):
+                    pattern = p.child_by_field_name("pattern")
+                    if pattern is not None and pattern.type == "rest_pattern":
+                        p_types.append(IRType.void())
+                        continue
                     ann = p.child_by_field_name("type")
                     pt, _ = _parse_ts_type_node(
                         ann,
@@ -240,7 +270,7 @@ def _parse_ts_type_node(
                         inline_counter=inline_counter,
                         type_value_aliases=type_value_aliases,
                     )
-                    p_types.append(pt)
+                    p_types.append(IRType.nullable(pt, "undefined") if p.type == "optional_parameter" else pt)
         ret_t, _ = _parse_ts_type_node(
             ret_node,
             type_aliases,
@@ -250,24 +280,27 @@ def _parse_ts_type_node(
         )
         return IRType.void(), (p_types, ret_t if ret_t.kind != "void" else None)
     if t == "union_type":
-        # Support `T | null | undefined` unwrapping.
         members = [c for c in node.named_children if c.type != "comment"]
-        non_null: list[tuple[IRType, tuple[list[IRType], IRType | None] | None]] = []
+        payloads: list[IRType] = []
+        absence: set[str] = set()
+        callback = None
         for m in members:
             txt = _node_text(m).strip()
             if txt in ("null", "undefined"):
+                absence.add(txt)
                 continue
-            non_null.append(
-                _parse_ts_type_node(
-                    m,
-                    type_aliases,
-                    cb_aliases,
-                    inline_counter=inline_counter,
-                    type_value_aliases=type_value_aliases,
-                )
+            member, cb = _parse_ts_type_node(
+                m, type_aliases, cb_aliases, inline_counter=inline_counter,
+                type_value_aliases=type_value_aliases,
             )
-        if len(non_null) == 1:
-            return non_null[0]
+            if member.kind == "nullable" and member.element_type is not None:
+                absence.update(member.absence)
+                member = member.element_type
+            payloads.append(member)
+            callback = cb or callback
+        if payloads and all(p == payloads[0] for p in payloads):
+            payload = payloads[0]
+            return (IRType.nullable(payload, *absence) if absence and callback is None else payload), callback
         return IRType.unknown(), None
     if t == "parenthesized_type" and node.named_children:
         return _parse_ts_type_node(
@@ -303,6 +336,10 @@ def _extract_object_type_members(
             p_types: list[IRType] = []
             if params_node is not None:
                 for p in params_node.named_children:
+                    pattern = p.child_by_field_name("pattern")
+                    if pattern is not None and pattern.type == "rest_pattern":
+                        p_types.append(IRType.void())
+                        continue
                     ann = p.child_by_field_name("type")
                     pt, _ = _parse_ts_type_node(
                         ann,
@@ -311,7 +348,7 @@ def _extract_object_type_members(
                         inline_counter=inline_counter,
                         type_value_aliases=type_value_aliases,
                     )
-                    p_types.append(pt)
+                    p_types.append(IRType.nullable(pt, "undefined") if p.type == "optional_parameter" else pt)
             ret_t, _ = _parse_ts_type_node(
                 type_node,
                 type_aliases,
@@ -329,7 +366,11 @@ def _extract_object_type_members(
                 inline_counter=inline_counter,
                 type_value_aliases=type_value_aliases,
             )
-            fields[prop_name] = ft
+            fields[prop_name] = (
+                IRType.nullable(ft, "undefined")
+                if cb_sig is None and any(c.type == "?" for c in ch.children)
+                else ft
+            )
             if cb_sig is not None:
                 callbacks[prop_name] = cb_sig
     return fields, callbacks
@@ -373,6 +414,7 @@ class _TSXConverter:
         self.type_value_aliases: dict[str, IRType] = {}
         self.cb_aliases: dict[str, dict[str, tuple[list[IRType], IRType | None]]] = {}
         self.inline_counter: list[int] = [0]
+        self.local_schema_names: dict[str, str] = {}
         self.components: dict[str, ReactComponentDef] = {}
         self.call_type_hints: dict[int, IRType] = {}
         self.arrow_prop_params: dict[int, tuple[list[ReactPropParam], str | None, dict[str, IRType], dict[str, tuple[list[IRType], IRType | None]]]] = {}
@@ -558,6 +600,9 @@ class _TSXConverter:
                     cb_hints.update(c_hints)
                 elif inner_ann is not None and inner_ann.type == "type_identifier":
                     alias_name = _node_text(inner_ann).strip()
+                    binding = self.type_value_aliases.get(alias_name)
+                    if binding is not None and binding.struct_name is not None:
+                        alias_name = binding.struct_name
                     if alias_name in self.type_aliases:
                         prop_hints.update(self.type_aliases[alias_name])
                     if alias_name in self.cb_aliases:
@@ -658,6 +703,37 @@ class _TSXConverter:
     def _parse_destructuring_pattern(self, node: Any) -> JSArrayPattern | JSObjectPattern | None:
         return parse_destructuring_pattern(node, self.filename, self.diagnostics, self.convert_expr)
 
+    def _function_annotations(self, node: Any, params: Any) -> dict[str, Any]:
+        types = []
+        defaults = []
+        variadic = False
+        if params is not None and params.type != "identifier":
+            for param in params.named_children:
+                if param.type == "comment":
+                    continue
+                pattern = param.child_by_field_name("pattern") or param.child_by_field_name("left") or param
+                if pattern.type == "rest_pattern":
+                    variadic = True
+                value = param.child_by_field_name("value")
+                if param.type == "assignment_pattern":
+                    value = param.child_by_field_name("right")
+                if value is not None:
+                    defaults.append((len(types), self.convert_expr(value)))
+                t, _ = _parse_ts_type_node(
+                    param.child_by_field_name("type"), self.type_aliases, self.cb_aliases,
+                    inline_counter=self.inline_counter, type_value_aliases=self.type_value_aliases,
+                )
+                types.append(IRType.nullable(t, "undefined") if param.type == "optional_parameter" else t)
+        ret_node = node.child_by_field_name("return_type")
+        ret_type = None
+        if ret_node is not None:
+            ret_type, _ = _parse_ts_type_node(
+                ret_node, self.type_aliases, self.cb_aliases,
+                inline_counter=self.inline_counter, type_value_aliases=self.type_value_aliases,
+            )
+        return {"param_types": tuple(types), "param_defaults": tuple(defaults),
+                "return_type": ret_type, "variadic": variadic}
+
     def convert_expr(self, node: Any) -> ReactExpr:
         span = self._span(node)
         t = node.type
@@ -687,8 +763,17 @@ class _TSXConverter:
         if t == "parenthesized_expression":
             named = [c for c in node.named_children if c.type != "comment"]
             if len(named) == 1:
-                return self.convert_expr(named[0])
+                inner = self.convert_expr(named[0])
+                return replace(inner, chain_boundary=True) if isinstance(inner, (JSMemberExpr, JSCallExpr)) else inner
             return JSUnsupportedExpr(_node_text(node)[:80], "unsupported parenthesized expression", span)
+
+        if t == "sequence_expression":
+            items = [self.convert_expr(ch) for ch in node.named_children if ch.type != "comment"]
+            if items:
+                result = items[0]
+                for item in items[1:]:
+                    result = JSBinaryExpr(",", result, item, span)
+                return result
 
         if t == "identifier":
             return JSIdent(_node_text(node), span)
@@ -710,8 +795,10 @@ class _TSXConverter:
             for child in node.children:
                 if child.type in ("`", "comment"):
                     continue
-                if child.type in ("string_fragment", "escape_sequence"):
-                    parts.append(_unquote_js_string(_node_text(child)))
+                if child.type == "string_fragment":
+                    parts.append(_node_text(child))
+                elif child.type == "escape_sequence":
+                    parts.append(decode_js_escapes(_node_text(child)))
                 elif child.type == "template_substitution":
                     sub_named = [c for c in child.named_children if c.type != "comment"]
                     if sub_named:
@@ -719,7 +806,7 @@ class _TSXConverter:
             if not parts:
                 return JSLiteral("", "string", span)
             if all(isinstance(p, str) for p in parts):
-                return JSLiteral("".join(parts), "string", span)
+                return JSLiteral(combine_js_surrogates("".join(parts)), "string", span)
             return JSTemplateLiteral(parts, span)
 
         if t == "member_expression":
@@ -727,7 +814,7 @@ class _TSXConverter:
             prop = node.child_by_field_name("property")
             if obj is not None and prop is not None:
                 return JSMemberExpr(
-                    self.convert_expr(obj), _node_text(prop), False, span
+                    self.convert_expr(obj), _node_text(prop), False, span, optional=has_optional_chain(node)
                 )
             return JSUnsupportedExpr(_node_text(node)[:80], "unsupported member expression", span)
 
@@ -738,7 +825,8 @@ class _TSXConverter:
                 idx_expr = self.convert_expr(idx)
                 prop_str = str(idx_expr.value) if isinstance(idx_expr, JSLiteral) else ""
                 return JSMemberExpr(
-                    self.convert_expr(obj), prop_str, True, span, index_expr=idx_expr
+                    self.convert_expr(obj), prop_str, True, span, index_expr=idx_expr,
+                    optional=has_optional_chain(node),
                 )
 
         if t == "object":
@@ -791,7 +879,7 @@ class _TSXConverter:
                     if a.type == "spread_element":
                         return JSUnsupportedExpr(_node_text(node)[:80], "spread call argument is not supported", span)
                     args.append(self.convert_expr(a))
-            call_expr = JSCallExpr(callee, args, span)
+            call_expr = JSCallExpr(callee, args, span, optional=has_optional_chain(node))
             if type_args_node is not None and type_args_node.named_children:
                 hint_t, _ = _parse_ts_type_node(
                     type_args_node.named_children[0],
@@ -867,7 +955,8 @@ class _TSXConverter:
                 body = self.convert_expr(body_node)
             else:
                 body = []
-            arrow = JSArrowFunc(simple_params, body, span, param_patterns=param_patterns)
+            arrow = JSArrowFunc(simple_params, body, span, param_patterns=param_patterns,
+                                **self._function_annotations(node, params_node))
             self.arrow_prop_params[id(arrow)] = (prop_params, props_obj_name, prop_hints, cb_hints)
             return arrow
 
@@ -880,7 +969,8 @@ class _TSXConverter:
             simple_params, _, _, _, _, param_patterns = self._parse_params_full(
                 params_node, allow_rest_pattern=True
             )
-            return JSArrowFunc(simple_params, self.convert_block(body_node), span, param_patterns=param_patterns)
+            return JSArrowFunc(simple_params, self.convert_block(body_node), span, param_patterns=param_patterns,
+                               **self._function_annotations(node, params_node))
 
         if t == "await_expression":
             return JSUnsupportedExpr(_node_text(node)[:80], "await/async is not supported", span)
@@ -919,8 +1009,10 @@ class _TSXConverter:
                     inline_counter=self.inline_counter,
                     type_value_aliases=self.type_value_aliases,
                 )
-                self.type_aliases[_node_text(name_node).strip()] = f_hints
-                self.cb_aliases[_node_text(name_node).strip()] = c_hints
+                name = _node_text(name_node).strip()
+                schema = self.local_schema_names.get(name, name)
+                self.type_aliases[schema] = f_hints
+                self.cb_aliases[schema] = c_hints
             return []
 
         if t == "type_alias_declaration":
@@ -936,10 +1028,11 @@ class _TSXConverter:
                         inline_counter=self.inline_counter,
                         type_value_aliases=self.type_value_aliases,
                     )
-                    self.type_aliases[nm] = f_hints
-                    self.cb_aliases[nm] = c_hints
+                    schema = self.local_schema_names.get(nm, nm)
+                    self.type_aliases[schema] = f_hints
+                    self.cb_aliases[schema] = c_hints
                 else:
-                    vt, _ = _parse_ts_type_node(
+                    vt, callback = _parse_ts_type_node(
                         val_node,
                         self.type_aliases,
                         self.cb_aliases,
@@ -948,6 +1041,8 @@ class _TSXConverter:
                     )
                     if vt.kind != "unknown":
                         self.type_value_aliases[nm] = vt
+                        if callback is not None:
+                            self.cb_aliases[nm] = {"#call": callback}
             return []
 
         if t == "ERROR" or node.is_missing:
@@ -995,12 +1090,11 @@ class _TSXConverter:
             name_node = node.child_by_field_name("name")
             params_node = node.child_by_field_name("parameters")
             body_node = node.child_by_field_name("body")
-            if name_node is None:
-                return [JSUnsupportedStmt(_node_text(node)[:80], "anonymous function declaration unsupported", span)]
-            fn_name = _node_text(name_node)
+            fn_name = _node_text(name_node) if name_node is not None else "#default"
             simple_params, prop_params, props_obj_name, prop_hints, cb_hints, param_patterns = self._parse_params_full(params_node)
             body_stmts = self.convert_block(body_node)
-            fn_decl = JSFuncDecl(fn_name, simple_params, body_stmts, span, param_patterns=param_patterns)
+            fn_decl = JSFuncDecl(fn_name, simple_params, body_stmts, span, param_patterns=param_patterns,
+                                 **self._function_annotations(node, params_node))
             comp = _try_extract_component_def(
                 fn_name,
                 prop_params,
@@ -1036,6 +1130,39 @@ class _TSXConverter:
                 else:
                     alt_stmts = self.convert_block(alt)
             return [JSIfStmt(self.convert_expr(cond), self.convert_block(cons), alt_stmts, span)]
+
+        if t == "switch_statement":
+            val = node.child_by_field_name("value")
+            body = node.child_by_field_name("body")
+            if val is None or body is None:
+                return [JSUnsupportedStmt(_node_text(node)[:80], "malformed switch statement", span)]
+            cases: list[JSSwitchCase] = []
+            for child in body.named_children:
+                if child.type == "comment":
+                    continue
+                if child.type == "switch_case":
+                    test_node = child.child_by_field_name("value")
+                    if test_node is None:
+                        return [JSUnsupportedStmt(_node_text(child)[:80], "malformed switch case", span)]
+                    case_body: list[JSStmt] = []
+                    for stmt_node in child.children_by_field_name("body"):
+                        if stmt_node.type != "comment":
+                            case_body.extend(self.convert_stmt(stmt_node))
+                    cases.append(JSSwitchCase(self.convert_expr(test_node), case_body))
+                elif child.type == "switch_default":
+                    case_body = []
+                    for stmt_node in child.children_by_field_name("body"):
+                        if stmt_node.type != "comment":
+                            case_body.extend(self.convert_stmt(stmt_node))
+                    cases.append(JSSwitchCase(None, case_body))
+                else:
+                    return [JSUnsupportedStmt(_node_text(child)[:80], f"unsupported switch clause '{child.type}'", span)]
+            return [JSSwitchStmt(self.convert_expr(val), cases, span)]
+
+        if t == "break_statement":
+            if node.child_by_field_name("label") is not None:
+                return [JSUnsupportedStmt(_node_text(node)[:80], "labeled break is not supported", span)]
+            return [JSBreakStmt(span)]
 
         if t == "return_statement":
             named = [c for c in node.named_children if c.type != "comment"]
@@ -1101,6 +1228,8 @@ class _TSXConverter:
             decl_node = node.child_by_field_name("declaration")
             val_node = node.child_by_field_name("value")
             clause = next((c for c in node.named_children if c.type == "export_clause"), None)
+            src_node = node.child_by_field_name("source")
+            source = _unquote_js_string(_node_text(src_node)) if src_node is not None else None
             if clause is not None:
                 named_exports: list[tuple[str, str]] = []
                 for spec in clause.named_children:
@@ -1112,7 +1241,9 @@ class _TSXConverter:
                         orig_name = _node_text(orig)
                         exp_name = _node_text(alias) if alias is not None else orig_name
                         named_exports.append((orig_name, exp_name))
-                return [JSExportDecl(None, False, named_exports, span)]
+                return [JSExportDecl(None, False, named_exports, span, source=source)]
+            if source is not None and any(c.type == "*" for c in node.children):
+                return [JSExportDecl(None, False, span=span, source=source, export_all=True)]
             if decl_node is not None:
                 if decl_node.type in ("interface_declaration", "type_alias_declaration"):
                     self.convert_stmt(decl_node)
@@ -1196,6 +1327,7 @@ def _try_extract_component_def(
             return None
 
     state_hooks: list[ReactStateHook] = []
+    reducer_hooks: list[ReactReducerHook] = []
     unsupported_hooks: list[tuple[str, SourceSpan | None]] = []
     local_stmts: list[JSStmt] = []
     helpers: dict[str, JSFuncDecl | JSArrowFunc] = {}
@@ -1222,6 +1354,34 @@ def _try_extract_component_def(
                                     setter_name=set_nm or f"__no_setter_{s_nm}",
                                     initial_expr=init_e,
                                     type_hint=call_type_hints.get(id(st.init)),
+                                    span=h_span,
+                                )
+                            )
+                            continue
+                    if h_name == "useReducer" and len(st.pattern.elements) >= 1 and len(h_args) >= 2:
+                        s_nm = st.pattern.elements[0] if isinstance(st.pattern.elements[0], str) else None
+                        disp_nm = (
+                            st.pattern.elements[1]
+                            if len(st.pattern.elements) >= 2 and isinstance(st.pattern.elements[1], str)
+                            else None
+                        )
+                        if s_nm:
+                            has_init_fn = len(h_args) >= 3 and not (
+                                (isinstance(h_args[2], JSIdent) and h_args[2].name == "undefined")
+                                or (isinstance(h_args[2], JSLiteral) and h_args[2].kind == "undefined")
+                                or (isinstance(h_args[2], JSUnaryExpr) and h_args[2].op == "void")
+                            )
+                            init_e = (
+                                JSCallExpr(h_args[2], [h_args[1]], h_span)
+                                if has_init_fn
+                                else h_args[1]
+                            )
+                            reducer_hooks.append(
+                                ReactReducerHook(
+                                    state_name=s_nm,
+                                    dispatch_name=disp_nm or f"__no_dispatch_{s_nm}",
+                                    reducer=h_args[0],
+                                    initial_expr=init_e,
                                     span=h_span,
                                 )
                             )
@@ -1276,6 +1436,7 @@ def _try_extract_component_def(
         params=prop_params,
         props_object_name=props_obj_name,
         state_hooks=state_hooks,
+        reducer_hooks=reducer_hooks,
         local_stmts=local_stmts,
         helpers=helpers,
         returns=returns,
@@ -1315,7 +1476,7 @@ def _resolve_module_path(
     return None
 
 
-def _prescan_module_types(root_node: Any, conv: _TSXConverter) -> None:
+def _prescan_module_types(root_node: Any, conv: _TSXConverter, occupied: set[str]) -> None:
     """Two-pass pre-scan for TS interfaces/type aliases (supports forward refs & exports)."""
     type_nodes: list[Any] = []
     for child in root_node.named_children:
@@ -1334,22 +1495,29 @@ def _prescan_module_types(root_node: Any, conv: _TSXConverter) -> None:
         if name_node is None:
             continue
         nm = _node_text(name_node).strip()
-        if node.type == "interface_declaration":
-            conv.type_aliases.setdefault(nm, {})
-        elif node.type == "type_alias_declaration":
-            val_node = node.child_by_field_name("value")
-            if val_node is not None and val_node.type == "object_type":
-                conv.type_aliases.setdefault(nm, {})
+        value = node.child_by_field_name("value")
+        if node.type != "interface_declaration" and (value is None or value.type != "object_type"):
+            continue
+        if nm not in conv.local_schema_names:
+            schema = nm
+            suffix = 2
+            while schema in occupied:
+                schema = f"{nm}_{suffix}"
+                suffix += 1
+            occupied.add(schema)
+            conv.local_schema_names[nm] = schema
+            conv.type_aliases[schema] = {}
+            conv.type_value_aliases[nm] = IRType.struct_ref(schema)
     # Pass 2: populate bodies using full set of names.
     for node in type_nodes:
         conv.convert_stmt(node)
 
 
-def _scan_raw_import_sources(path: Path) -> list[str]:
+def _scan_raw_type_imports(path: Path) -> list[tuple[str, list[tuple[str, str]]]]:
     """Quickly extract local module import specifiers from raw source so TS types load first."""
     parser = _load_parser_for_suffix(path.suffix)
     tree = parser.parse(path.read_bytes())
-    sources: list[str] = []
+    sources: list[tuple[str, list[tuple[str, str]]]] = []
     for child in tree.root_node.named_children:
         if child.type != "import_statement":
             continue
@@ -1362,7 +1530,16 @@ def _scan_raw_import_sources(path: Path) -> list[str]:
         ext = Path(src.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
         if ext in _CSS_EXTS or ext in _ASSET_EXTS:
             continue
-        sources.append(src)
+        specifiers = []
+        clause = next((n for n in child.named_children if n.type == "import_clause"), None)
+        imports = next((n for n in clause.named_children if n.type == "named_imports"), None) if clause else None
+        if imports is not None:
+            for spec in imports.named_children:
+                original = spec.child_by_field_name("name")
+                alias = spec.child_by_field_name("alias")
+                if original is not None:
+                    specifiers.append((_node_text(original), _node_text(alias or original)))
+        sources.append((src, specifiers))
     return sources
 
 
@@ -1371,6 +1548,8 @@ def _parse_single_module(
     extra_type_aliases: dict[str, dict[str, IRType]] | None = None,
     extra_type_value_aliases: dict[str, IRType] | None = None,
     extra_cb_aliases: dict[str, dict[str, tuple[list[IRType], IRType | None]]] | None = None,
+    *,
+    occupied_schemas: set[str] | None = None,
 ) -> _ParsedModule:
     parser = _load_parser_for_suffix(path.suffix)
     src = path.read_bytes()
@@ -1383,7 +1562,13 @@ def _parse_single_module(
         conv.type_value_aliases.update(extra_type_value_aliases)
     if extra_cb_aliases:
         conv.cb_aliases.update(extra_cb_aliases)
-    _prescan_module_types(tree.root_node, conv)
+    occupied = set(occupied_schemas or ()) | conv.type_aliases.keys()
+    conv.inline_counter[0] = max(
+        (int(n.removeprefix("InlineStruct")) for n in occupied
+         if n.startswith("InlineStruct") and n.removeprefix("InlineStruct").isdigit()),
+        default=0,
+    )
+    _prescan_module_types(tree.root_node, conv, occupied)
     mod = _ParsedModule(path=path.resolve(), diagnostics=diags)
 
     for child in tree.root_node.named_children:
@@ -1402,7 +1587,7 @@ def _parse_single_module(
                     if st.default:
                         mod.default_export_name = st.declaration.name
                     if st.declaration.init is not None:
-                        if isinstance(st.declaration.init, JSArrowFunc) and st.declaration.name[0:1].isupper():
+                        if isinstance(st.declaration.init, JSArrowFunc):
                             mod.functions[st.declaration.name] = st.declaration.init
                         else:
                             mod.constants[st.declaration.name] = (st.declaration.init, st.declaration.span)
@@ -1518,7 +1703,7 @@ def _load_react_module_graph(
     extra_tva: dict[str, IRType] = {}
     extra_cba: dict[str, dict[str, tuple[list[IRType], IRType | None]]] = {}
     if resolved.suffix.lower() in (".ts", ".tsx"):
-        for pre_src in _scan_raw_import_sources(resolved):
+        for pre_src, specifiers in _scan_raw_type_imports(resolved):
             pre_target = _resolve_module_path(pre_src, resolved.parent, web_root)
             if pre_target is None:
                 continue
@@ -1533,13 +1718,56 @@ def _load_react_module_graph(
             )
             if pre_sub is not None:
                 extra_ta.update(pre_sub.type_aliases)
-                extra_tva.update(pre_sub.type_value_aliases)
-                extra_cba.update(pre_sub.cb_aliases)
+                extra_cba.update({k: v for k, v in pre_sub.cb_aliases.items() if "#call" not in v})
+                for original, local in specifiers:
+                    typ = pre_sub.type_value_aliases.get(original)
+                    if typ is not None:
+                        extra_tva[local] = typ
+                        callback = pre_sub.cb_aliases.get(original, {}).get("#call")
+                        if callback is not None:
+                            extra_cba[local] = {"#call": callback}
 
-    mod = _parse_single_module(resolved, extra_ta, extra_tva, extra_cba)
+    mod = _parse_single_module(
+        resolved, extra_ta, extra_tva, extra_cba, occupied_schemas=set(model.type_aliases)
+    )
     loaded_mods[resolved] = mod
     model.diagnostics.extend(mod.diagnostics)
     model.type_aliases.update(mod.type_aliases)
+
+    module_id = str(resolved)
+    scope = ModuleScope(functions=dict(mod.functions))
+    model.function_modules[module_id] = scope
+    for statement in mod.statements:
+        decl = statement.declaration if isinstance(statement, JSExportDecl) else statement
+        if isinstance(decl, JSVarDecl):
+            if decl.kind != "const":
+                scope.mutable.add(decl.name)
+                scope.functions.pop(decl.name, None)
+            elif decl.init is not None and not isinstance(decl.init, JSArrowFunc):
+                scope.constants[decl.name] = decl.init
+    for export in mod.exports:
+        if export.source is not None:
+            target = _resolve_module_path(export.source, resolved.parent, web_root)
+            if target is None:
+                continue
+            if export.export_all:
+                scope.export_stars.append(str(target.resolve()))
+            for original, name in export.named_exports:
+                scope.exports[name] = (str(target.resolve()), original)
+            _load_react_module_graph(
+                target, web_root, public_dir, model, visited, base_url=base_url, loaded_mods=loaded_mods
+            )
+            continue
+        for original, name in export.named_exports:
+            scope.exports[name] = (module_id, original)
+        decl = export.declaration
+        if isinstance(decl, (JSVarDecl, JSFuncDecl)):
+            scope.exports["default" if export.default else decl.name] = (module_id, decl.name)
+        elif export.default and isinstance(decl, JSIdent):
+            scope.exports["default"] = (module_id, decl.name)
+        elif export.default and isinstance(decl, JSArrowFunc):
+            scope.functions["#default"] = decl
+            scope.exports["default"] = (module_id, "#default")
 
     for imp in mod.imports:
         src = imp.source.strip()
@@ -1605,15 +1833,20 @@ def _load_react_module_graph(
             target, web_root, public_dir, model, visited, base_url=base_url, loaded_mods=loaded_mods
         )
         if sub is not None:
+            target_id = str(target.resolve())
+            if imp.default_local:
+                scope.imports[imp.default_local] = (target_id, "default")
+            for original, local in imp.specifiers:
+                scope.imports[local] = (target_id, original)
             # Handle default/named import aliasing for components & constants.
             if imp.default_local and sub.default_export_name:
                 orig = sub.default_export_name
                 if orig in sub.components and imp.default_local != orig:
-                    model.components[imp.default_local] = sub.components[orig]
+                    model.components[imp.default_local] = replace(sub.components[orig], name=imp.default_local)
             for orig_name, local_name in imp.specifiers:
                 mapped_orig = sub.exported_names.get(orig_name, orig_name)
                 if mapped_orig in sub.components and local_name != mapped_orig:
-                    model.components[local_name] = sub.components[mapped_orig]
+                    model.components[local_name] = replace(sub.components[mapped_orig], name=local_name)
 
     for c_name, c_def in mod.components.items():
         model.components[c_name] = c_def
@@ -1635,7 +1868,7 @@ def parse_react_entry_file(
     web_root = path.parent.parent if path.parent.name == "src" else path.parent
     pub = web_root / "public"
     public_dir = pub if pub.is_dir() else None
-    model = ReactAppModel(title=path.stem, web_root=web_root, public_dir=public_dir)
+    model = ReactAppModel(title=path.stem, web_root=web_root, public_dir=public_dir, entry_module=str(path))
     entry_mod = _load_react_module_graph(
         path, web_root, public_dir, model, set(), base_url=base_url
     )
@@ -1644,6 +1877,7 @@ def parse_react_entry_file(
     rendered = _find_create_root_render(entry_mod.statements)
     if isinstance(rendered, ReactElementNode) and rendered.is_component:
         model.root_component = rendered.tag
+        model.root_tree = rendered
     elif rendered is not None:
         model.root_tree = rendered
     elif entry_mod.default_export_name and entry_mod.default_export_name in model.components:
@@ -1713,10 +1947,12 @@ def parse_react_html(
     entry_mod = _load_react_module_graph(
         entry_scripts[0], web_root, public_dir, model, set(), base_url=base_url
     )
+    model.entry_module = str(entry_scripts[0].resolve())
     if entry_mod is not None:
         rendered = _find_create_root_render(entry_mod.statements)
         if isinstance(rendered, ReactElementNode) and rendered.is_component:
             model.root_component = rendered.tag
+            model.root_tree = rendered
         elif rendered is not None:
             model.root_tree = rendered
         elif entry_mod.default_export_name and entry_mod.default_export_name in model.components:

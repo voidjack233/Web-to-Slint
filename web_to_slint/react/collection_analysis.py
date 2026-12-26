@@ -32,6 +32,8 @@ from ..javascript.script_ast import (
     JSUnaryExpr,
     JSVarDecl,
     SourceSpan,
+    normalize_handler_statements,
+    static_member_key,
 )
 from ..javascript.struct_types import StructRegistry
 from .react_ast import (
@@ -152,6 +154,8 @@ def type_contains_list(
     """Return True if `t` is a list or a struct containing any nested list field."""
     if t.kind == "list":
         return True
+    if t.kind == "nullable" and t.element_type is not None:
+        return type_contains_list(t.element_type, reg, seen)
     if t.kind == "struct" and t.struct_name and reg is not None:
         visited = seen if seen is not None else set()
         if t.struct_name in visited:
@@ -623,7 +627,7 @@ def analyze_component_collection_ownership(
 
     def _scan_handler_stmts(stmts: list[JSStmt], local_aliases: dict[str, set[str]]) -> dict[str, set[str]]:
         cur_aliases = {k: set(v) for k, v in local_aliases.items()}
-        for st in stmts:
+        for st in normalize_handler_statements(stmts):
             if isinstance(st, JSVarDecl) and st.init is not None:
                 if isinstance(st.init, JSArrowFunc):
                     b = st.init.body if isinstance(st.init.body, list) else [JSExprStmt(st.init.body, st.init.span)]
@@ -714,13 +718,13 @@ def analyze_component_collection_ownership(
                                         s_nm,
                                         f"collection state '{s_nm}' escapes into call '{cname}()'",
                                     )
-                    elif isinstance(e.callee, JSMemberExpr) and not e.callee.computed:
+                    elif isinstance(e.callee, JSMemberExpr):
                         # props.onCb(items)
                         if (
                             comp.props_object_name
                             and isinstance(e.callee.obj, JSIdent)
                             and e.callee.obj.name == comp.props_object_name
-                            and e.callee.prop in callback_names
+                            and static_member_key(e.callee) in callback_names
                         ):
                             for a in e.args:
                                 for s_nm in _collect_escaped_states(a, candidates, cur_aliases):

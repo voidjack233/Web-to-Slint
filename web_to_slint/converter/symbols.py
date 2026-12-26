@@ -205,7 +205,7 @@ class _ComponentScope:
     def __init__(self, *, is_window: bool, component_name: str) -> None:
         self.component_name = component_name
         self.is_window = is_window
-        builtins = _WINDOW_BUILTIN_PROPS if is_window else _COMPONENT_BUILTIN_PROPS
+        builtins = _WINDOW_BUILTIN_PROPS | _COMPONENT_BUILTIN_PROPS if is_window else _COMPONENT_BUILTIN_PROPS
         self._reserved: set[str] = {
             _norm_ident_key(k) for k in (_SLINT_KEYWORDS | builtins)
         }
@@ -428,5 +428,7 @@ class _DocSymbols:
             scope.register("const", c.name, c.value_type, "const", const_value=c.value)
         for cb in ir_comp.callbacks:
             scope.register("callback", cb.name, IRType.void(), "cb")
+        for fn in ir_comp.functions:
+            scope.register("function", fn.name, fn.return_type, "fn")
         self.component_scopes[ir_comp.name] = scope
         return slint_name

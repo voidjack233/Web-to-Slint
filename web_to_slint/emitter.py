@@ -11,6 +11,7 @@ from .converter import (
     SlintSlot,
     SlintStruct,
 )
+from .converter.ast import SlintFunction
 
 INDENT = "    "
 
@@ -97,6 +98,14 @@ def _emit_item(item: SlintNode | SlintComment | SlintSlot, level: int) -> list[s
     return lines
 
 
+def _emit_function(fn: SlintFunction) -> list[str]:
+    params = ", ".join(f"{name}: {t}" for name, t in fn.params)
+    lines = [f"{INDENT}pure function {fn.name}({params}) -> {fn.return_type} {{"]
+    lines.extend(f"{INDENT * 2}{line}" for line in fn.body.splitlines())
+    lines.append(f"{INDENT}}}")
+    return lines
+
+
 def _emit_component(comp: SlintComponent) -> list[str]:
     export_kw = "export " if comp.exported else ""
     inherit_clause = f" inherits {comp.inherits}" if comp.inherits else ""
@@ -105,11 +114,13 @@ def _emit_component(comp: SlintComponent) -> list[str]:
         lines.append(f"{INDENT}{_format_property_decl(decl)}")
     for cb in sorted(set(comp.callbacks)):
         lines.append(f"{INDENT}{cb}")
+    for fn in comp.functions:
+        lines.extend(_emit_function(fn))
     for prop in comp.properties:
         lines.append(f"{INDENT}{_format_property(prop)}")
     for handler in comp.handlers:
         lines.extend(_format_handler(handler, 1))
-    if (comp.property_decls or comp.callbacks or comp.properties or comp.handlers) and comp.children:
+    if (comp.property_decls or comp.callbacks or comp.functions or comp.properties or comp.handlers) and comp.children:
         lines.append("")
     for child in comp.children:
         lines.extend(_emit_item(child, level=1))
@@ -148,6 +159,8 @@ def emit_slint(doc: SlintDocument) -> str:
         output.extend(_format_handler(handler, 1))
     for cb in sorted(set(doc.callbacks)):
         output.append(f"{INDENT}{cb}")
+    for fn in doc.functions:
+        output.extend(_emit_function(fn))
     output.append("")
     for child in doc.children:
         output.extend(_emit_item(child, level=1))

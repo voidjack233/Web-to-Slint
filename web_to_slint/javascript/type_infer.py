@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from ..ir import Diagnostic, IRType
+from .struct_types import StructRegistry
 from .script_ast import (
     JSArrowFunc,
     JSAssignExpr,
@@ -25,6 +26,8 @@ def unify_types(
     diagnostics: list[Diagnostic] | None = None,
     span: SourceSpan | None = None,
     context: str = "expression",
+    *,
+    registry: StructRegistry | None = None,
 ) -> IRType:
     """Unify two inferred IRTypes, promoting int+float -> float."""
     if left.kind == "unknown":
@@ -35,6 +38,31 @@ def unify_types(
         return left
     if {left.kind, right.kind} == {"int", "float"}:
         return IRType.float()
+    absences = set()
+    payloads = []
+    for t in (left, right):
+        if t.kind == "nullable" and t.element_type is not None:
+            absences.update(t.absence)
+            payloads.append(t.element_type)
+        elif t.kind in ("null", "undefined"):
+            absences.add(t.kind)
+        else:
+            payloads.append(t)
+    if absences and payloads:
+        payload = payloads[0] if len(payloads) == 1 else unify_types(*payloads, registry=registry)
+        return IRType.nullable(payload, *absences)
+    if left.kind == right.kind == "list" and left.element_type and right.element_type:
+        elem = unify_types(left.element_type, right.element_type, registry=registry)
+        if elem.kind != "unknown":
+            return IRType.list_of(elem)
+    if registry is not None and left.kind == right.kind == "struct":
+        a, b = registry.get(left.struct_name), registry.get(right.struct_name)
+        if a is not None and b is not None:
+            b_fields = {f.name: f.field_type for f in b.fields}
+            if {f.name for f in a.fields} == b_fields.keys():
+                merged = {f.name: unify_types(f.field_type, b_fields[f.name], registry=registry) for f in a.fields}
+                if all(t.kind != "unknown" for t in merged.values()):
+                    return IRType.struct_ref(registry.register_inferred(a.name, merged))
     if diagnostics is not None:
         diagnostics.append(
             Diagnostic(
@@ -45,7 +73,7 @@ def unify_types(
                 column=span.column if span else None,
             )
         )
-    return left
+    return IRType.unknown()
 
 
 def infer_expr_type(

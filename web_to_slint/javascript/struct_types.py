@@ -4,6 +4,7 @@ import re
 from typing import Any, Callable
 
 from ..ir import (
+    IRBinaryExpr,
     IRExpr,
     IRFieldAccessExpr,
     IRIndexExpr,
@@ -11,6 +12,7 @@ from ..ir import (
     IRStruct,
     IRStructField,
     IRStructLiteralExpr,
+    IRTernaryExpr,
     IRType,
     IRVarRefExpr,
 )
@@ -25,7 +27,7 @@ from .script_ast import (
 def type_signature(t: IRType) -> tuple[Any, ...]:
     """Return a recursive hashable signature for structural/schema deduplication."""
     elem_sig = type_signature(t.element_type) if t.element_type is not None else None
-    return (t.kind, t.struct_name, elem_sig)
+    return (t.kind, t.struct_name, elem_sig, t.absence)
 
 
 def types_compatible(actual: IRType, expected: IRType) -> bool:
@@ -34,12 +36,20 @@ def types_compatible(actual: IRType, expected: IRType) -> bool:
         return True
     if actual.kind == "int" and expected.kind == "float":
         return True
+    if expected.kind == "nullable" and expected.element_type is not None:
+        if actual.kind in ("null", "undefined"):
+            return actual.kind in expected.absence
+        if actual.kind == "nullable" and actual.element_type is not None:
+            return actual.absence <= expected.absence and types_compatible(
+                actual.element_type, expected.element_type
+            )
+        return types_compatible(actual, expected.element_type)
     if actual.kind == "list" and expected.kind == "list":
         if actual.element_type is None or expected.element_type is None:
             return False
         if actual.element_type.kind == "unknown":
             return expected.element_type.kind != "unknown"
-        return types_compatible(actual.element_type, expected.element_type)
+        return actual.element_type == expected.element_type
     if actual.kind == "struct" and expected.kind == "struct":
         return bool(actual.struct_name and actual.struct_name == expected.struct_name)
     return False
@@ -55,16 +65,17 @@ def _clean_struct_name(hint: str) -> str:
 class StructRegistry:
     """Shared structured schema registry with lazy TypeScript interface materialization."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, share_equivalent_models: bool = False) -> None:
         self.ts_schemas: dict[str, dict[str, IRType]] = {}
         self.structs: dict[str, IRStruct] = {}
         self._materializing: set[str] = set()
+        self.share_equivalent_models = share_equivalent_models
 
     def add_named_schema(self, name: str, fields: dict[str, IRType]) -> None:
         self.ts_schemas[name] = dict(fields)
 
     def materialize_type(self, t: IRType) -> IRType:
-        if t.kind == "list" and t.element_type is not None:
+        if t.kind in ("list", "nullable") and t.element_type is not None:
             self.materialize_type(t.element_type)
             return t
         if t.kind == "struct" and t.struct_name:
@@ -150,9 +161,9 @@ class StructRegistry:
         clean = _clean_struct_name(hint)
         for ft in field_types.values():
             self.materialize_type(ft)
-        sig = tuple((k, type_signature(v)) for k, v in field_types.items())
+        sig = frozenset((k, type_signature(v)) for k, v in field_types.items())
         for nm, st in self.structs.items():
-            st_sig = tuple((f.name, type_signature(f.field_type)) for f in st.fields)
+            st_sig = frozenset((f.name, type_signature(f.field_type)) for f in st.fields)
             if st_sig == sig:
                 return nm
         cand = clean
@@ -183,7 +194,10 @@ class StructRegistry:
         if st is None:
             return f"unknown struct schema '{target_name}'"
         field_map = {f.name: f.field_type for f in st.fields}
-        missing = [f.name for f in st.fields if f.name not in provided]
+        missing = [
+            f.name for f in st.fields
+            if f.name not in provided and "undefined" not in f.field_type.absence
+        ]
         if missing:
             return (
                 f"missing required field(s) {', '.join(missing)} "
@@ -196,6 +210,8 @@ class StructRegistry:
                 f"for struct '{target_name}'"
             )
         for f in st.fields:
+            if f.name not in provided:
+                continue
             _, actual_t = provided[f.name]
             if not types_compatible(actual_t, f.field_type):
                 return (
@@ -206,6 +222,114 @@ class StructRegistry:
 
     def all_structs(self) -> list[IRStruct]:
         return list(self.structs.values())
+
+    def is_resolved(self, t: IRType, visiting: frozenset[str] = frozenset()) -> bool:
+        if t.kind in ("unknown", "null", "undefined", "void"):
+            return False
+        if t.kind in ("list", "nullable"):
+            return t.element_type is not None and self.is_resolved(t.element_type, visiting)
+        if t.kind == "struct":
+            st = self.get(t.struct_name)
+            return st is not None and st.name not in visiting and all(
+                self.is_resolved(f.field_type, visiting | {st.name}) for f in st.fields
+            ) and all(ft.kind != "void" for ft in self.ts_schemas.get(st.name, {}).values())
+        return True
+
+    def shape(self, t: IRType, visiting: frozenset[str] = frozenset()) -> tuple[Any, ...]:
+        if t.kind == "struct":
+            st = self.get(t.struct_name)
+            if st is not None and st.name not in visiting:
+                return ("struct", frozenset(
+                    (f.name, self.shape(f.field_type, visiting | {st.name})) for f in st.fields
+                ))
+        if t.element_type is not None:
+            return (t.kind, t.absence, self.shape(t.element_type, visiting))
+        return type_signature(t)
+
+
+def field_expr(base: IRExpr, name: str) -> IRExpr:
+    if isinstance(base, IRStructLiteralExpr) and name in base.fields:
+        return base.fields[name]
+    if isinstance(base, IRVarRefExpr):
+        return IRVarRefExpr(base.scope, base.name, base.field_path + (name,))
+    return IRFieldAccessExpr(base, name)
+
+
+# A native Slint struct with tag 0 for undefined, 1 for null, and 2 for a value.
+def nullable_value(value: IRExpr | None = None, *, null: bool = False) -> IRExpr:
+    tag = 2 if value is not None else int(null)
+    fields: dict[str, IRExpr] = {"tag": IRLiteralExpr(tag, IRType.int())}
+    if value is not None:
+        fields["value"] = value
+    return IRStructLiteralExpr("", fields)
+
+
+def has_value(expr: IRExpr) -> IRExpr:
+    return IRBinaryExpr("==", field_expr(expr, "tag"), IRLiteralExpr(2, IRType.int()))
+
+
+def select_present(expr: IRExpr, present: Callable[[IRExpr], IRExpr], absent: IRExpr) -> IRExpr:
+    """Branch on presence without reading an absent payload or reconstructing wrappers."""
+    if isinstance(expr, IRTernaryExpr):
+        return IRTernaryExpr(
+            expr.condition, select_present(expr.when_true, present, absent),
+            select_present(expr.when_false, present, absent),
+        )
+    if isinstance(expr, IRStructLiteralExpr) and expr.struct_name == "":
+        tag = expr.fields.get("tag")
+        if isinstance(tag, IRLiteralExpr):
+            return present(expr.fields["value"]) if tag.value == 2 else absent
+    return IRTernaryExpr(has_value(expr), present(field_expr(expr, "value")), absent)
+
+
+def coerce_value(
+    expr: IRExpr, actual: IRType, expected: IRType, reg: StructRegistry | None
+) -> IRExpr | None:
+    """Convert a value at a typed boundary, including nested structural fields."""
+    from ..ir import IRListLiteralExpr
+
+    if actual == expected or (actual.kind, expected.kind) == ("int", "float"):
+        return expr
+    if expected.kind == "nullable" and expected.element_type is not None:
+        if actual.kind in ("null", "undefined"):
+            return nullable_value(null=actual.kind == "null") if actual.kind in expected.absence else None
+        if actual.kind == "nullable" and actual.element_type is not None:
+            if not actual.absence <= expected.absence:
+                return None
+            if actual.element_type == expected.element_type:
+                return expr
+            inner = coerce_value(field_expr(expr, "value"), actual.element_type, expected.element_type, reg)
+            if inner is not None:
+                return IRTernaryExpr(has_value(expr), nullable_value(inner),
+                                     IRStructLiteralExpr("", {"tag": field_expr(expr, "tag")}))
+            return None
+        inner = coerce_value(expr, actual, expected.element_type, reg)
+        return nullable_value(inner) if inner is not None else None
+    if expected.kind == "list" and expected.element_type is not None and isinstance(expr, IRListLiteralExpr):
+        items = [coerce_value(item, expr.element_type, expected.element_type, reg) for item in expr.items]
+        if all(item is not None for item in items):
+            return IRListLiteralExpr([item for item in items if item is not None], expected.element_type)
+    if reg is not None and reg.share_equivalent_models and expected.kind == actual.kind == "list":
+        if reg.shape(expected) == reg.shape(actual):
+            return expr
+    if reg is not None and actual.kind == expected.kind == "struct":
+        src, dst = reg.get(actual.struct_name), reg.get(expected.struct_name)
+        if src is None or dst is None:
+            return None
+        fields = {f.name: f.field_type for f in src.fields}
+        values: dict[str, IRExpr] = {}
+        for field in dst.fields:
+            if field.name in fields:
+                value = coerce_value(field_expr(expr, field.name), fields[field.name], field.field_type, reg)
+            elif "undefined" in field.field_type.absence:
+                value = nullable_value()
+            else:
+                return None
+            if value is None:
+                return None
+            values[field.name] = value
+        return IRStructLiteralExpr(dst.name, values)
+    return None
 
 
 def promote_ir_int_literals_to_float(expr: IRExpr) -> IRExpr:

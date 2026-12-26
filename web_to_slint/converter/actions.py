@@ -7,13 +7,14 @@ from ..ir import (
     IREmitCallbackAction,
     IRIfAction,
     IRLetAction,
+    IRReturnAction,
     IRSetFieldAction,
     IRSetStateAction,
     IRType,
     IRUnsupportedAction,
 )
 from .context import _ConvertContext
-from .expressions import lower_assign_target, lower_expr, lower_expr_as_string
+from .expressions import ir_type_to_slint, lower_assign_target, lower_expr, lower_expr_as_string
 from .symbols import _to_kebab_ident
 
 
@@ -71,7 +72,11 @@ def lower_actions(
                     if scope is not None
                     else _to_kebab_ident(action.name, "local")
                 )
-                stmts.append(f"let {mapped_local} = {val_s};")
+                annotation = f": {ir_type_to_slint(inferred_t, ctx)}" if action.explicit_type else ""
+                stmts.append(f"let {mapped_local}{annotation} = {val_s};")
+            elif isinstance(action, IRReturnAction):
+                val_s, _ = lower_expr(action.value, ctx)
+                stmts.append(f"return {val_s};")
             elif isinstance(action, IRSetFieldAction):
                 resolved_target = lower_assign_target(
                     action.target, ctx, action.field_path

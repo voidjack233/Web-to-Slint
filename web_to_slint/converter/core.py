@@ -8,6 +8,7 @@ from ..ir import (
     IRComponentInstance,
     IRConditionalNode,
     IRDocument,
+    IRFunctionDecl,
     IRNode,
     IRRepeatNode,
     IRSlotNode,
@@ -21,6 +22,7 @@ from .ast import (
     SlintComment,
     SlintComponent,
     SlintDocument,
+    SlintFunction,
     SlintHandler,
     SlintNode,
     SlintProperty,
@@ -925,6 +927,7 @@ class SlintConverter:
             inherits=inherits,
             exported=ir_comp.exported,
             property_decls=prop_decls,
+            functions=_convert_functions(ir_comp.functions, comp_ctx),
             callbacks=comp_callbacks,
             properties=comp_props,
             handlers=comp_handlers,
@@ -950,6 +953,7 @@ class SlintConverter:
             or ir_doc.callbacks
             or ir_doc.constants
             or ir_doc.init_actions
+            or ir_doc.functions
         )
         symbols = _DocSymbols()
         for ir_struct in ir_doc.structs:
@@ -969,6 +973,8 @@ class SlintConverter:
                 app_scope.register("const", c.name, c.value_type, "const", const_value=c.value)
             for cb in ir_doc.callbacks:
                 app_scope.register("callback", cb.name, IRType.void(), "cb")
+            for fn in ir_doc.functions:
+                app_scope.register("function", fn.name, fn.return_type, "fn")
 
         root_height = ir_doc.root.styles.get("height")
         ctx = _ConvertContext(
@@ -1264,6 +1270,7 @@ class SlintConverter:
         ]
 
         protected_app_refs = _collect_referenced_node_props(body_children, window_handlers)
+        functions = _convert_functions(ir_doc.functions, ctx)
         grouped_diagnostics = _group_diagnostics(ctx.diagnostics)
         return SlintDocument(
             title=ir_doc.title,
@@ -1284,6 +1291,7 @@ class SlintConverter:
             structs=slint_structs,
             components=slint_components,
             property_decls=app_prop_decls,
+            functions=functions,
         )
 
 
@@ -1321,3 +1329,19 @@ def _group_diagnostics(diagnostics: list[Diagnostic]) -> list[Diagnostic]:
         else:
             result.append(diag)
     return result
+
+
+def _convert_functions(functions: list[IRFunctionDecl], ctx: _ConvertContext) -> list[SlintFunction]:
+    assert ctx.scope is not None
+    output = []
+    for fn in functions:
+        resolved = ctx.scope.resolve_member("function", fn.name)
+        assert resolved is not None
+        names = {raw: (f"argument-{i + 1}", t) for i, (raw, t) in enumerate(fn.params)}
+        output.append(SlintFunction(
+            name=resolved[0],
+            params=[(name, ir_type_to_slint(t, ctx)) for name, t in names.values()],
+            return_type=ir_type_to_slint(fn.return_type, ctx),
+            body=format_action_body(lower_actions(fn.body, ctx, event_params=names)),
+        ))
+    return output

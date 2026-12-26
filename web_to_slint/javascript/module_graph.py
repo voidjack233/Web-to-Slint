@@ -6,7 +6,10 @@ from pathlib import Path
 from bs4 import BeautifulSoup
 
 from ..ir import Diagnostic
+from .module_scope import ModuleScope
 from .script_ast import (
+    JSArrowFunc,
+    JSIdent,
     JSExportDecl,
     JSFuncDecl,
     JSImportDecl,
@@ -207,7 +210,7 @@ def _load_module_recursive(
 
     effective_base = unit.path.parent if unit.path is not None else base_dir
     for stmt in program.body:
-        if not isinstance(stmt, JSImportDecl):
+        if not isinstance(stmt, (JSImportDecl, JSExportDecl)) or stmt.source is None:
             continue
         spec = stmt.source
         if _is_remote_src(spec) or not _is_local_module_spec(spec):
@@ -291,3 +294,43 @@ def resolve_import_path(current_mod: LoadedModule, specifier: str, fallback_base
         return None
     resolved = _resolve_local_js_path(base, specifier)
     return str(resolved.resolve()) if resolved is not None else None
+
+
+def function_scopes(graph: ModuleGraph, base_dir: Path | None) -> dict[str, ModuleScope]:
+    scopes = {key: ModuleScope() for key in graph.modules}
+    for key, module in graph.modules.items():
+        scope = scopes[key]
+        for stmt in module.program.body:
+            if isinstance(stmt, JSImportDecl):
+                target = resolve_import_path(module, stmt.source, base_dir)
+                if target is not None and target in scopes:
+                    if stmt.default_local is not None:
+                        scope.imports[stmt.default_local] = (target, "default")
+                    scope.imports.update({local: (target, original) for original, local in stmt.specifiers})
+                continue
+            decl = stmt.declaration if isinstance(stmt, JSExportDecl) else stmt
+            if isinstance(decl, JSFuncDecl):
+                scope.functions[decl.name] = decl
+            elif isinstance(decl, JSVarDecl):
+                if decl.kind != "const":
+                    scope.mutable.add(decl.name)
+                elif isinstance(decl.init, JSArrowFunc):
+                    scope.functions[decl.name] = decl.init
+                elif decl.init is not None:
+                    scope.constants[decl.name] = decl.init
+            if not isinstance(stmt, JSExportDecl):
+                continue
+            target = resolve_import_path(module, stmt.source, base_dir) if stmt.source is not None else key
+            if target is None or target not in scopes:
+                continue
+            if stmt.export_all:
+                scope.export_stars.append(target)
+            scope.exports.update({exported: (target, original) for original, exported in stmt.named_exports})
+            if isinstance(decl, (JSVarDecl, JSFuncDecl)):
+                scope.exports["default" if stmt.default else decl.name] = (key, decl.name)
+            elif stmt.default and isinstance(decl, JSIdent):
+                scope.exports["default"] = (key, decl.name)
+            elif stmt.default and isinstance(decl, JSArrowFunc):
+                scope.functions["#default"] = decl
+                scope.exports["default"] = (key, "#default")
+    return scopes

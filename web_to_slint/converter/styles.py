@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 
 from ..css import media_condition_to_slint, parse_px
-from ..ir import Diagnostic, IRExpr, IRNode, IRVarRefExpr
+from ..ir import Diagnostic, IRExpr, IRNode, IRTernaryExpr, IRVarRefExpr
 from ..registry import Registry, parse_attr_mapping
 from .ast import (
     RECTANGLE_ONLY_PROPS,
@@ -165,7 +165,7 @@ def translate_responsive(
             continue
         translated.append((slint_cond, styles))
     for cond_expr, styles in node.conditional_styles:
-        cond_str, _ = lower_expr(cond_expr, ctx)
+        cond_str, _ = lower_expr(cond_expr, ctx, top_level=not isinstance(cond_expr, IRTernaryExpr))
         translated.append((cond_str, styles))
     return translated
 

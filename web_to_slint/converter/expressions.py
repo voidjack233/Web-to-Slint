@@ -34,6 +34,8 @@ def ir_type_to_slint( ir_type: IRType, ctx: _ConvertContext) -> str:
             else "string"
         )
         return f"[{elem}]"
+    if ir_type.kind == "nullable" and ir_type.element_type is not None:
+        return f"{{ tag: int, value: {ir_type_to_slint(ir_type.element_type, ctx)} }}"
     if ir_type.kind == "struct":
         if ctx.symbols and ir_type.struct_name in ctx.symbols.struct_names:
             return ctx.symbols.struct_names[ir_type.struct_name]
@@ -67,7 +69,7 @@ def default_literal_for_type( ir_type: IRType) -> str:
         return "0px"
     if ir_type.kind == "list":
         return "[]"
-    if ir_type.kind == "struct":
+    if ir_type.kind in ("struct", "nullable"):
         return "{}"
     return '""'
 
@@ -81,6 +83,10 @@ def resolve_field_path(
     cur_expr = base_expr
     cur_type = base_type
     for field_name in field_path:
+        if cur_type.kind == "nullable":
+            cur_expr = f"{cur_expr}.{field_name}"
+            cur_type = IRType.int() if field_name == "tag" else cur_type.element_type or IRType.unknown()
+            continue
         if cur_type.kind == "struct" and ctx.symbols and cur_type.struct_name:
             fmap = ctx.symbols.struct_fields.get(cur_type.struct_name, {})
             ftypes = ctx.symbols.struct_field_types.get(cur_type.struct_name, {})
@@ -107,9 +113,16 @@ def coerce_to_slint_string(
     return f'"\\{{{expr_str}}}"'
 
 
+def _escape_ir_string(value: str) -> str:
+    return "".join(
+        f"\\u{{{ord(char):x}}}" if ord(char) < 32 or char in "\u2028\u2029" else char
+        for char in _escape_literal(value)
+    )
+
+
 def lower_expr_as_string( expr: IRExpr, ctx: _ConvertContext) -> str:
     if isinstance(expr, IRLiteralExpr) and expr.value_type.kind == "string":
-        return f'"{_escape_literal(str(expr.value or ""))}"'
+        return f'"{_escape_ir_string(str(expr.value or ""))}"'
     val, vtype = lower_expr(expr, ctx)
     return coerce_to_slint_string(val, vtype)
 
@@ -143,10 +156,10 @@ def lower_expr(
             num = float(expr.value)
             return f"{num:g}", vt
         if vt.kind == "string":
-            return f'"{_escape_literal(str(expr.value))}"', vt
+            return f'"{_escape_ir_string(str(expr.value))}"', vt
         if vt.kind in ("color", "length"):
             return str(expr.value), vt
-        return f'"{_escape_literal(str(expr.value))}"', IRType.string()
+        return f'"{_escape_ir_string(str(expr.value))}"', IRType.string()
 
     if isinstance(expr, IRAssetExpr):
         return f'@image-url("{_escape_literal(expr.path)}")', IRType.image()
@@ -328,6 +341,11 @@ def lower_expr(
         return '"' + "".join(chunks) + '"', IRType.string()
 
     if isinstance(expr, IRCallExpr):
+        resolved = ctx.scope.resolve_member("function", expr.callee) if ctx.scope is not None else None
+        if resolved is not None:
+            name, result_type = resolved
+            args = ", ".join(lower_expr(a, ctx)[0] for a in expr.args)
+            return f"root.{name}({args})", result_type
         callee = expr.callee.strip().lower()
         if callee == "len" and len(expr.args) == 1:
             arg_s, arg_t = lower_expr(expr.args[0], ctx, top_level=False)

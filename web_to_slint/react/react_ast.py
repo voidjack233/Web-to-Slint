@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Union
 
 from ..ir import Diagnostic, IRType
+from ..javascript.module_scope import ModuleScope
 from ..javascript.script_ast import (
     JSArrowFunc,
     JSExpr,
@@ -65,6 +66,15 @@ class ReactStateHook:
 
 
 @dataclass
+class ReactReducerHook:
+    state_name: str
+    dispatch_name: str
+    reducer: JSExpr
+    initial_expr: JSExpr
+    span: SourceSpan | None = None
+
+
+@dataclass
 class ReactPropParam:
     name: str
     local_name: str
@@ -74,6 +84,7 @@ class ReactPropParam:
     callback_return_type: IRType | None = None
     is_children: bool = False
     span: SourceSpan | None = None
+    from_object: bool = False
 
 
 @dataclass
@@ -91,6 +102,7 @@ class ReactComponentDef:
     params: list[ReactPropParam] = field(default_factory=list)
     props_object_name: str | None = None
     state_hooks: list[ReactStateHook] = field(default_factory=list)
+    reducer_hooks: list[ReactReducerHook] = field(default_factory=list)
     local_stmts: list[JSStmt] = field(default_factory=list)
     helpers: dict[str, JSFuncDecl | JSArrowFunc] = field(default_factory=dict)
     returns: list[ReactReturnBranch] = field(default_factory=list)
@@ -123,3 +135,5 @@ class ReactAppModel:
     type_aliases: dict[str, dict[str, IRType]] = field(default_factory=dict)
     diagnostics: list[Diagnostic] = field(default_factory=list)
     is_bundle: bool = False
+    function_modules: dict[str, ModuleScope] = field(default_factory=dict)
+    entry_module: str | None = None

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
-from ..ir import Diagnostic
+from ..ir import Diagnostic, IRType
 
 
 @dataclass(frozen=True)
@@ -53,6 +53,16 @@ class JSMemberExpr:
     computed: bool
     span: SourceSpan
     index_expr: JSExpr | None = None
+    optional: bool = False
+    chain_boundary: bool = False
+
+
+def static_member_key(expr: JSMemberExpr) -> str | None:
+    if not expr.computed:
+        return expr.prop
+    if isinstance(expr.index_expr, JSLiteral) and expr.index_expr.kind == "string":
+        return str(expr.index_expr.value)
+    return None
 
 
 @dataclass(frozen=True)
@@ -78,6 +88,8 @@ class JSCallExpr:
     callee: JSExpr
     args: list[JSExpr]
     span: SourceSpan
+    optional: bool = False
+    chain_boundary: bool = False
 
 
 @dataclass(frozen=True)
@@ -120,6 +132,16 @@ class JSTernaryExpr:
 
 
 @dataclass(frozen=True)
+class JSLetExpr:
+    """A once-evaluated temporary recovered from a bundled expression."""
+
+    name: str
+    value: JSExpr
+    body: JSExpr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
 class JSTemplateLiteral:
     parts: list[str | JSExpr]
     span: SourceSpan
@@ -131,6 +153,10 @@ class JSArrowFunc:
     body: JSExpr | list[JSStmt]
     span: SourceSpan
     param_patterns: tuple[tuple[int, JSArrayPattern | JSObjectPattern], ...] = ()
+    param_types: tuple[IRType, ...] = ()
+    param_defaults: tuple[tuple[int, JSExpr], ...] = ()
+    return_type: IRType | None = None
+    variadic: bool = False
 
 
 @dataclass(frozen=True)
@@ -153,6 +179,7 @@ JSExpr = (
     | JSBinaryExpr
     | JSAssignExpr
     | JSTernaryExpr
+    | JSLetExpr
     | JSTemplateLiteral
     | JSArrowFunc
     | JSUnsupportedExpr
@@ -182,6 +209,19 @@ class JSObjectPattern:
     span: SourceSpan
 
 
+def pattern_names(pattern: JSArrayPattern | JSObjectPattern) -> set[str]:
+    names = {pattern.rest_name} if pattern.rest_name else set()
+    entries = pattern.elements if isinstance(pattern, JSArrayPattern) else [
+        e.nested if e.nested is not None else e.local_name for e in pattern.entries
+    ]
+    for entry in entries:
+        if isinstance(entry, str):
+            names.add(entry)
+        elif entry is not None:
+            names.update(pattern_names(entry))
+    return names
+
+
 @dataclass(frozen=True)
 class JSDestructVarDecl:
     kind: Literal["let", "const", "var"]
@@ -205,6 +245,10 @@ class JSFuncDecl:
     body: list[JSStmt]
     span: SourceSpan
     param_patterns: tuple[tuple[int, JSArrayPattern | JSObjectPattern], ...] = ()
+    param_types: tuple[IRType, ...] = ()
+    param_defaults: tuple[tuple[int, JSExpr], ...] = ()
+    return_type: IRType | None = None
+    variadic: bool = False
 
 
 @dataclass(frozen=True)
@@ -218,6 +262,24 @@ class JSIfStmt:
     test: JSExpr
     consequent: list[JSStmt]
     alternate: list[JSStmt]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class JSSwitchCase:
+    test: JSExpr | None
+    body: list[JSStmt]
+
+
+@dataclass(frozen=True)
+class JSSwitchStmt:
+    discriminant: JSExpr
+    cases: list[JSSwitchCase]
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
+class JSBreakStmt:
     span: SourceSpan
 
 
@@ -249,6 +311,8 @@ class JSExportDecl:
     default: bool
     named_exports: list[tuple[str, str]] = field(default_factory=list)
     span: SourceSpan | None = None
+    source: str | None = None
+    export_all: bool = False
 
 
 @dataclass(frozen=True)
@@ -264,6 +328,8 @@ JSStmt = (
     | JSFuncDecl
     | JSExprStmt
     | JSIfStmt
+    | JSSwitchStmt
+    | JSBreakStmt
     | JSReturnStmt
     | JSForOfStmt
     | JSImportDecl
@@ -304,25 +370,51 @@ def _node_text(node) -> str:
     return node.text.decode("utf-8", errors="replace")
 
 
+def combine_js_surrogates(value: str) -> str:
+    return value.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le", errors="surrogatepass")
+
+
+def decode_js_escapes(inner: str) -> str:
+    out: list[str] = []
+    escapes = {
+        "n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f", "v": "\v", "0": "\0",
+    }
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        i += 1
+        if ch != "\\" or i == len(inner):
+            out.append(ch)
+            continue
+        ch = inner[i]
+        i += 1
+        if ch in ("\n", "\r", "\u2028", "\u2029"):
+            if ch == "\r" and inner[i:i + 1] == "\n":
+                i += 1
+            continue
+        if ch in ("x", "u"):
+            start = i
+            end = i + (2 if ch == "x" else 4)
+            next_i = end
+            if ch == "u" and inner[i:i + 1] == "{":
+                start = i + 1
+                end = inner.find("}", start)
+                next_i = end + 1
+            digits = inner[start:end] if start < end <= len(inner) else ""
+            if digits and all(d in "0123456789abcdefABCDEF" for d in digits):
+                scalar = int(digits, 16)
+                if scalar <= 0x10ffff:
+                    out.append(chr(scalar))
+                    i = next_i
+                    continue
+        out.append(escapes.get(ch, ch))
+    return combine_js_surrogates("".join(out))
+
+
 def _unquote_js_string(raw: str) -> str:
     if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
-        inner = raw[1:-1]
-    else:
-        inner = raw
-    out: list[str] = []
-    i = 0
-    n = len(inner)
-    esc = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "'": "'", '"': '"', "`": "`", "0": "\0"}
-    while i < n:
-        ch = inner[i]
-        if ch == "\\" and i + 1 < n:
-            nxt = inner[i + 1]
-            out.append(esc.get(nxt, nxt))
-            i += 2
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out)
+        raw = raw[1:-1]
+    return decode_js_escapes(raw)
 
 
 def parse_destructuring_pattern(
@@ -419,57 +511,44 @@ def parse_destructuring_pattern(
     return None
 
 
-def _parse_params(
-    params_node, filename: str, diagnostics: list[Diagnostic]
-) -> tuple[list[str], tuple[tuple[int, JSArrayPattern | JSObjectPattern], ...]]:
+def _parse_params(params_node, filename: str, diagnostics: list[Diagnostic]):
     names: list[str] = []
     patterns: list[tuple[int, JSArrayPattern | JSObjectPattern]] = []
-    if params_node is None:
-        return names, ()
-    if params_node.type == "identifier":
-        return [_node_text(params_node)], ()
+    defaults: list[tuple[int, JSExpr]] = []
+    variadic = False
+    if params_node is None or params_node.type == "identifier":
+        return ([_node_text(params_node)] if params_node is not None else []), (), (), False
     for child in params_node.named_children:
         if child.type == "comment":
             continue
-        if child.type == "identifier":
-            names.append(_node_text(child))
-        elif child.type == "assignment_pattern":
-            left = child.child_by_field_name("left")
-            if left is not None and left.type == "identifier":
-                names.append(_node_text(left))
-                sp = _span_of(child, filename)
-                diagnostics.append(
-                    Diagnostic(
-                        level="warning",
-                        message=f"default parameter value on '{_node_text(left)}' is not supported",
-                        source=sp.file,
-                        line=sp.line,
-                        column=sp.column,
-                    )
-                )
-        elif child.type in ("object_pattern", "array_pattern"):
+        idx = len(names)
+        pattern_node = child
+        if child.type == "assignment_pattern":
+            pattern_node = child.child_by_field_name("left")
+            rhs = child.child_by_field_name("right")
+            if rhs is not None:
+                defaults.append((idx, _convert_expr(rhs, filename, diagnostics)))
+        if pattern_node is None:
+            continue
+        if pattern_node.type == "identifier":
+            names.append(_node_text(pattern_node))
+        elif pattern_node.type in ("object_pattern", "array_pattern"):
             pat = parse_destructuring_pattern(
-                child,
-                filename,
-                diagnostics,
-                lambda n: _convert_expr(n, filename, diagnostics),
+                pattern_node, filename, diagnostics, lambda n: _convert_expr(n, filename, diagnostics),
             )
-            idx = len(names)
             names.append(f"__param_{idx}")
             if pat is not None:
                 patterns.append((idx, pat))
+        elif pattern_node.type == "rest_pattern":
+            variadic = True
+            names.append(_node_text(pattern_node))
         else:
             sp = _span_of(child, filename)
-            diagnostics.append(
-                Diagnostic(
-                    level="warning",
-                    message=f"unsupported parameter pattern '{_node_text(child)}'",
-                    source=sp.file,
-                    line=sp.line,
-                    column=sp.column,
-                )
-            )
-    return names, tuple(patterns)
+            diagnostics.append(Diagnostic(
+                "warning", f"unsupported parameter pattern '{_node_text(child)}'",
+                source=sp.file, line=sp.line, column=sp.column,
+            ))
+    return names, tuple(patterns), tuple(defaults), variadic
 
 
 def _parse_number(raw: str, span: SourceSpan) -> JSLiteral | JSUnsupportedExpr:
@@ -501,6 +580,44 @@ def _convert_stmt_block(block_node, filename: str, diagnostics: list[Diagnostic]
     return stmts
 
 
+def _effect_statements(expr: JSExpr) -> list[JSStmt]:
+    """Normalize minified statement expressions before batching their effects."""
+    if isinstance(expr, JSBinaryExpr):
+        if expr.op == ",":
+            return [*_effect_statements(expr.left), *_effect_statements(expr.right)]
+        if expr.op in ("&&", "||"):
+            body = _effect_statements(expr.right)
+            then, otherwise = (body, []) if expr.op == "&&" else ([], body)
+            return [JSIfStmt(expr.left, then, otherwise, expr.span)]
+    if isinstance(expr, JSTernaryExpr):
+        return [JSIfStmt(expr.test, _effect_statements(expr.consequent),
+                         _effect_statements(expr.alternate), expr.span)]
+    if isinstance(expr, JSUnaryExpr) and expr.op == "void":
+        return _effect_statements(expr.arg)
+    if isinstance(expr, (JSLiteral, JSIdent)):
+        return []
+    return [JSExprStmt(expr, expr.span)]
+
+
+def normalize_handler_statements(stmts: list[JSStmt]) -> list[JSStmt]:
+    """Expose effect expressions to ownership analysis and ordered handler lowering."""
+    expanded = []
+    for st in stmts:
+        if isinstance(st, JSExprStmt):
+            expanded.extend(_effect_statements(st.expr))
+        elif isinstance(st, JSReturnStmt) and st.value is not None:
+            expanded.extend(_effect_statements(st.value))
+            expanded.append(JSReturnStmt(None, st.span))
+        else:
+            expanded.append(st)
+    return expanded
+
+
+def has_optional_chain(node) -> bool:
+    # JavaScript and TypeScript grammars name the optional token differently.
+    return any(child.type in ("optional_chain", "?.") for child in node.children)
+
+
 def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
     span = _span_of(node, filename)
     t = node.type
@@ -521,8 +638,17 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
     if t == "parenthesized_expression":
         named = [c for c in node.named_children if c.type != "comment"]
         if len(named) == 1:
-            return _convert_expr(named[0], filename, diagnostics)
+            inner = _convert_expr(named[0], filename, diagnostics)
+            return replace(inner, chain_boundary=True) if isinstance(inner, (JSMemberExpr, JSCallExpr)) else inner
         return JSUnsupportedExpr(_node_text(node), "unsupported parenthesized expression", span)
+
+    if t == "sequence_expression":
+        items = [_convert_expr(ch, filename, diagnostics) for ch in node.named_children if ch.type != "comment"]
+        if items:
+            result = items[0]
+            for item in items[1:]:
+                result = JSBinaryExpr(",", result, item, span)
+            return result
 
     if t == "identifier":
         return JSIdent(_node_text(node), span)
@@ -545,9 +671,9 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
             if child.type in ("`", "comment"):
                 continue
             if child.type == "string_fragment":
-                parts.append(_unquote_js_string(_node_text(child)))
+                parts.append(_node_text(child))
             elif child.type == "escape_sequence":
-                parts.append(_unquote_js_string(_node_text(child)))
+                parts.append(decode_js_escapes(_node_text(child)))
             elif child.type == "template_substitution":
                 sub_named = [c for c in child.named_children if c.type != "comment"]
                 if sub_named:
@@ -555,14 +681,15 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
         if not parts:
             return JSLiteral("", "string", span)
         if all(isinstance(p, str) for p in parts):
-            return JSLiteral("".join(parts), "string", span)
+            return JSLiteral(combine_js_surrogates("".join(parts)), "string", span)
         return JSTemplateLiteral(parts, span)
 
     if t == "member_expression":
         obj = node.child_by_field_name("object")
         prop = node.child_by_field_name("property")
         if obj is not None and prop is not None:
-            return JSMemberExpr(_convert_expr(obj, filename, diagnostics), _node_text(prop), False, span)
+            return JSMemberExpr(_convert_expr(obj, filename, diagnostics), _node_text(prop), False, span,
+                                optional=has_optional_chain(node))
         return JSUnsupportedExpr(_node_text(node), "unsupported member expression", span)
 
     if t == "object":
@@ -632,6 +759,7 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
                 True,
                 span,
                 index_expr=_convert_expr(idx, filename, diagnostics),
+                optional=has_optional_chain(node),
             )
         return JSUnsupportedExpr(_node_text(node), "unsupported subscript expression", span)
 
@@ -648,7 +776,8 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
                 args.append(JSUnsupportedExpr(_node_text(arg), "spread argument unsupported", _span_of(arg, filename)))
             else:
                 args.append(_convert_expr(arg, filename, diagnostics))
-        return JSCallExpr(_convert_expr(fn, filename, diagnostics), args, span)
+        return JSCallExpr(_convert_expr(fn, filename, diagnostics), args, span,
+                          optional=has_optional_chain(node))
 
     if t == "unary_expression":
         op_node = node.child_by_field_name("operator")
@@ -709,14 +838,14 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
             return JSUnsupportedExpr(_node_text(node)[:80], "async arrow function unsupported", span)
         params_node = node.child_by_field_name("parameters") or node.child_by_field_name("parameter")
         body_node = node.child_by_field_name("body")
-        params, param_patterns = _parse_params(params_node, filename, diagnostics)
+        params, param_patterns, defaults, variadic = _parse_params(params_node, filename, diagnostics)
         if body_node is not None and body_node.type == "statement_block":
             body: JSExpr | list[JSStmt] = _convert_stmt_block(body_node, filename, diagnostics)
         elif body_node is not None:
             body = _convert_expr(body_node, filename, diagnostics)
         else:
             body = []
-        return JSArrowFunc(params, body, span, param_patterns=param_patterns)
+        return JSArrowFunc(params, body, span, param_patterns=param_patterns, param_defaults=defaults, variadic=variadic)
 
     if t == "function_expression":
         raw_text = _node_text(node).lstrip()
@@ -724,9 +853,9 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
             return JSUnsupportedExpr(_node_text(node)[:80], "async function unsupported", span)
         params_node = node.child_by_field_name("parameters")
         body_node = node.child_by_field_name("body")
-        params, param_patterns = _parse_params(params_node, filename, diagnostics)
+        params, param_patterns, defaults, variadic = _parse_params(params_node, filename, diagnostics)
         body_stmts = _convert_stmt_block(body_node, filename, diagnostics)
-        return JSArrowFunc(params, body_stmts, span, param_patterns=param_patterns)
+        return JSArrowFunc(params, body_stmts, span, param_patterns=param_patterns, param_defaults=defaults, variadic=variadic)
 
     if t == "await_expression":
         return JSUnsupportedExpr(_node_text(node)[:80], "await/async is not supported in standalone Slint", span)
@@ -812,7 +941,7 @@ def _convert_stmt(node, filename: str, diagnostics: list[Diagnostic]) -> list[JS
         body_node = node.child_by_field_name("body")
         if name_node is None:
             return [JSUnsupportedStmt(_node_text(node)[:80], "anonymous function declaration unsupported", span)]
-        params, param_patterns = _parse_params(params_node, filename, diagnostics)
+        params, param_patterns, defaults, variadic = _parse_params(params_node, filename, diagnostics)
         return [
             JSFuncDecl(
                 _node_text(name_node),
@@ -820,6 +949,8 @@ def _convert_stmt(node, filename: str, diagnostics: list[Diagnostic]) -> list[JS
                 _convert_stmt_block(body_node, filename, diagnostics),
                 span,
                 param_patterns=param_patterns,
+                param_defaults=defaults,
+                variadic=variadic,
             )
         ]
 
@@ -852,6 +983,39 @@ def _convert_stmt(node, filename: str, diagnostics: list[Diagnostic]) -> list[JS
                 span,
             )
         ]
+
+    if t == "switch_statement":
+        val = node.child_by_field_name("value")
+        body = node.child_by_field_name("body")
+        if val is None or body is None:
+            return [JSUnsupportedStmt(_node_text(node)[:80], "malformed switch statement", span)]
+        cases: list[JSSwitchCase] = []
+        for child in body.named_children:
+            if child.type == "comment":
+                continue
+            if child.type == "switch_case":
+                test_node = child.child_by_field_name("value")
+                if test_node is None:
+                    return [JSUnsupportedStmt(_node_text(child)[:80], "malformed switch case", span)]
+                case_body: list[JSStmt] = []
+                for stmt_node in child.children_by_field_name("body"):
+                    if stmt_node.type != "comment":
+                        case_body.extend(_convert_stmt(stmt_node, filename, diagnostics))
+                cases.append(JSSwitchCase(_convert_expr(test_node, filename, diagnostics), case_body))
+            elif child.type == "switch_default":
+                case_body = []
+                for stmt_node in child.children_by_field_name("body"):
+                    if stmt_node.type != "comment":
+                        case_body.extend(_convert_stmt(stmt_node, filename, diagnostics))
+                cases.append(JSSwitchCase(None, case_body))
+            else:
+                return [JSUnsupportedStmt(_node_text(child)[:80], f"unsupported switch clause '{child.type}'", span)]
+        return [JSSwitchStmt(_convert_expr(val, filename, diagnostics), cases, span)]
+
+    if t == "break_statement":
+        if node.child_by_field_name("label") is not None:
+            return [JSUnsupportedStmt(_node_text(node)[:80], "labeled break is not supported", span)]
+        return [JSBreakStmt(span)]
 
     if t == "return_statement":
         named = [c for c in node.named_children if c.type != "comment"]
@@ -903,7 +1067,9 @@ def _convert_stmt(node, filename: str, diagnostics: list[Diagnostic]) -> list[JS
                             local_name = _node_text(alias) if alias is not None else orig_name
                             specifiers.append((orig_name, local_name))
                 elif c.type == "namespace_import":
-                    return [JSUnsupportedStmt(_node_text(node)[:80], "namespace import (* as) is not supported", span)]
+                    ident = next((n for n in c.named_children if n.type == "identifier"), None)
+                    if ident is not None:
+                        specifiers.append(("*", _node_text(ident)))
         return [JSImportDecl(specifiers, default_local, source_str, span)]
 
     if t == "export_statement":
@@ -911,6 +1077,8 @@ def _convert_stmt(node, filename: str, diagnostics: list[Diagnostic]) -> list[JS
         decl_node = node.child_by_field_name("declaration")
         val_node = node.child_by_field_name("value")
         clause = next((c for c in node.named_children if c.type == "export_clause"), None)
+        src_node = node.child_by_field_name("source")
+        source = _unquote_js_string(_node_text(src_node)) if src_node is not None else None
         named_exports: list[tuple[str, str]] = []
         if clause is not None:
             for spec in clause.named_children:
@@ -922,7 +1090,9 @@ def _convert_stmt(node, filename: str, diagnostics: list[Diagnostic]) -> list[JS
                     orig_name = _node_text(orig)
                     exp_name = _node_text(alias) if alias is not None else orig_name
                     named_exports.append((orig_name, exp_name))
-            return [JSExportDecl(None, False, named_exports, span)]
+            return [JSExportDecl(None, False, named_exports, span, source=source)]
+        if source is not None and any(c.type == "*" for c in node.children):
+            return [JSExportDecl(None, False, span=span, source=source, export_all=True)]
         if decl_node is not None:
             decls = _convert_stmt(decl_node, filename, diagnostics)
             return [JSExportDecl(d, is_default, [], span) for d in decls]

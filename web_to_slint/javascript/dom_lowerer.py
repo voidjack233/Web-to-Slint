@@ -36,7 +36,8 @@ from .expression_lowerer import (
     lower_js_expr,
     try_eval_static,
 )
-from .module_graph import LoadedModule, ModuleGraph, build_module_graph
+from .function_lowerer import FunctionCompiler, reachable_functions
+from .module_graph import LoadedModule, ModuleGraph, build_module_graph, function_scopes
 from .script_ast import (
     JSArrayLiteral,
     JSArrowFunc,
@@ -1716,6 +1717,10 @@ def lower_javascript_into_ir(
         diagnostics=ir_doc.diagnostics,
         struct_registry=StructRegistry(),
     )
+    assert env.struct_registry is not None
+    compiler = FunctionCompiler(function_scopes(graph, base_dir), env.struct_registry)
+    env.pure_functions = compiler
+    env.legacy_inline_functions = True
     # Seed seen_diagnostics with any diagnostics already present from module loading.
     for d in ir_doc.diagnostics:
         env.seen_diagnostics.add((d.level, d.source, d.line, d.column, d.message))
@@ -1759,6 +1764,7 @@ def lower_javascript_into_ir(
     for entry_mod in graph.entry_scripts:
         all_entry_stmts.extend(entry_mod.program.body)
     for entry_mod in graph.entry_scripts:
+        env.module_id = entry_mod.key
         for stmt in entry_mod.program.body:
             if isinstance(stmt, JSFuncDecl):
                 env.functions[stmt.name] = stmt
@@ -1782,6 +1788,7 @@ def lower_javascript_into_ir(
                 all_stmts=all_entry_stmts,
             )
 
+    ir_doc.functions.extend(reachable_functions(compiler.declarations, ir_doc))
     # Register any materialized structured types created during JS lowering.
     if env.struct_registry is not None:
         existing_struct_names = {s.name for s in ir_doc.structs}

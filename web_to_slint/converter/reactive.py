@@ -552,7 +552,7 @@ def collect_exported_structs(
 
     while queue:
         t = queue.pop()
-        if t.kind == "list" and t.element_type is not None:
+        if t.kind in ("list", "nullable") and t.element_type is not None:
             queue.append(t.element_type)
         elif t.kind == "struct" and t.struct_name and t.struct_name not in exported:
             exported.add(t.struct_name)

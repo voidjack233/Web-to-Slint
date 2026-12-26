@@ -217,6 +217,14 @@ class SlintNode:
 
 
 @dataclass
+class SlintFunction:
+    name: str
+    params: list[tuple[str, str]]
+    return_type: str
+    body: str
+
+
+@dataclass
 class SlintComponent:
     name: str
     inherits: str | None = None
@@ -226,6 +234,7 @@ class SlintComponent:
     properties: list[SlintProperty] = field(default_factory=list)
     handlers: list[SlintHandler] = field(default_factory=list)
     children: list[SlintNode | SlintComment | SlintSlot] = field(default_factory=list)
+    functions: list[SlintFunction] = field(default_factory=list)
 
 
 @dataclass
@@ -242,6 +251,7 @@ class SlintDocument:
     structs: list[SlintStruct] = field(default_factory=list)
     components: list[SlintComponent] = field(default_factory=list)
     property_decls: list[SlintPropertyDecl] = field(default_factory=list)
+    functions: list[SlintFunction] = field(default_factory=list)
 
 def _escape_literal(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")

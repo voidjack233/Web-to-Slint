@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from ..ir import (
-    Diagnostic,
     IRAction,
     IRBinaryExpr,
     IRCallExpr,
@@ -25,7 +24,6 @@ from ..ir import (
     IRType,
     IRUnaryExpr,
     IRUnsupportedAction,
-    IRUnsupportedExpr,
     IRVarRefExpr,
 )
 from ..javascript.expression_lowerer import (
@@ -33,7 +31,6 @@ from ..javascript.expression_lowerer import (
     contains_unsupported,
     lower_js_condition,
     lower_js_expr,
-    to_bool_expr,
 )
 from ..javascript.script_ast import (
     JSArrayLiteral,
@@ -53,16 +50,16 @@ from ..javascript.script_ast import (
     JSReturnStmt,
     JSSpreadElement,
     JSStmt,
-    JSTemplateLiteral,
     JSTernaryExpr,
-    JSUnaryExpr,
     JSUnsupportedExpr,
     JSUnsupportedStmt,
     JSUpdateExpr,
     JSVarDecl,
     SourceSpan,
+    normalize_handler_statements,
+    static_member_key,
 )
-from ..javascript.struct_types import bind_destructuring_pattern, types_compatible
+from ..javascript.struct_types import bind_destructuring_pattern, coerce_value, types_compatible
 from .collection_analysis import (
     ColAppendOp,
     ColBranchOp,
@@ -429,7 +426,13 @@ def _eval_js_with_env(
     """Lower a JS expression using render-time state snapshot + local bindings."""
     prev_locals = dict(js_env.local_exprs)
     prev_ev = js_env.active_event_param
+    prev_render = js_env.render_bindings
     try:
+        js_env.render_bindings = {
+            **{name: (ref, state_env.state_types[name]) for name, ref in state_env.snapshot.items()},
+            **state_env.prop_bindings,
+            **state_env.derived_bindings,
+        }
         js_env.local_exprs = dict(local_exprs)
         # Resolve React props & state references via snapshot (never pending!).
         for s_name, snap_e in state_env.snapshot.items():
@@ -450,17 +453,13 @@ def _eval_js_with_env(
         if rewritten is not None:
             return rewritten
 
-        # Rewrite nested e.target.value / e.target.checked / prop refs inside compound expressions.
-        expr_clean = _substitute_react_expr(
-            expr, state_env.event_param_names, state_env.props_object_name, state_env.prop_bindings
-        )
-        # Intercept JS event params like `e` in `onSelect={(id) => setSelected(id)}`
         if is_condition:
-            return lower_js_condition(expr_clean, js_env)
-        return lower_js_expr(expr_clean, js_env, expected_type=expected_type)
+            return lower_js_condition(expr, js_env)
+        return lower_js_expr(expr, js_env, expected_type=expected_type)
     finally:
         js_env.local_exprs = prev_locals
         js_env.active_event_param = prev_ev
+        js_env.render_bindings = prev_render
 
 
 def _rewrite_react_event_access(
@@ -486,84 +485,6 @@ def _rewrite_react_event_access(
     return None
 
 
-def _substitute_react_expr(
-    expr: JSExpr,
-    ev_params: set[str],
-    props_obj_name: str | None,
-    prop_bindings: dict[str, tuple[IRExpr, IRType]],
-) -> JSExpr:
-    """Rewrite React-specific `props.foo` into `foo` when using single props object."""
-    if props_obj_name and isinstance(expr, JSMemberExpr) and not expr.computed:
-        if isinstance(expr.obj, JSIdent) and expr.obj.name == props_obj_name and expr.prop in prop_bindings:
-            return JSIdent(expr.prop, expr.span)
-    if isinstance(expr, JSBinaryExpr):
-        return JSBinaryExpr(
-            expr.op,
-            _substitute_react_expr(expr.left, ev_params, props_obj_name, prop_bindings),
-            _substitute_react_expr(expr.right, ev_params, props_obj_name, prop_bindings),
-            expr.span,
-        )
-    if isinstance(expr, JSUnaryExpr):
-        return JSUnaryExpr(
-            expr.op,
-            _substitute_react_expr(expr.arg, ev_params, props_obj_name, prop_bindings),
-            expr.span,
-        )
-    if isinstance(expr, JSTernaryExpr):
-        return JSTernaryExpr(
-            _substitute_react_expr(expr.test, ev_params, props_obj_name, prop_bindings),
-            _substitute_react_expr(expr.consequent, ev_params, props_obj_name, prop_bindings),
-            _substitute_react_expr(expr.alternate, ev_params, props_obj_name, prop_bindings),
-            expr.span,
-        )
-    if isinstance(expr, JSCallExpr):
-        return JSCallExpr(
-            _substitute_react_expr(expr.callee, ev_params, props_obj_name, prop_bindings),
-            [_substitute_react_expr(a, ev_params, props_obj_name, prop_bindings) for a in expr.args],
-            expr.span,
-        )
-    if isinstance(expr, JSMemberExpr):
-        idx = (
-            _substitute_react_expr(expr.index_expr, ev_params, props_obj_name, prop_bindings)
-            if expr.index_expr is not None
-            else None
-        )
-        return JSMemberExpr(
-            _substitute_react_expr(expr.obj, ev_params, props_obj_name, prop_bindings),
-            expr.prop,
-            expr.computed,
-            expr.span,
-            index_expr=idx,
-        )
-    if isinstance(expr, JSTemplateLiteral):
-        return JSTemplateLiteral(
-            [
-                p if isinstance(p, str) else _substitute_react_expr(p, ev_params, props_obj_name, prop_bindings)
-                for p in expr.parts
-            ],
-            expr.span,
-        )
-    if isinstance(expr, JSSpreadElement):
-        return JSSpreadElement(
-            _substitute_react_expr(expr.argument, ev_params, props_obj_name, prop_bindings),
-            expr.span,
-        )
-    if isinstance(expr, JSObjectLiteral):
-        return JSObjectLiteral(
-            [
-                (k, _substitute_react_expr(v, ev_params, props_obj_name, prop_bindings))
-                for k, v in expr.entries
-            ],
-            expr.span,
-        )
-    if isinstance(expr, JSArrayLiteral):
-        return JSArrayLiteral(
-            [_substitute_react_expr(el, ev_params, props_obj_name, prop_bindings) for el in expr.elements],
-            expr.span,
-        )
-    return expr
-
-
 def _is_prevent_default_or_stop(expr: JSCallExpr, ev_params: set[str]) -> str | None:
     if (
         isinstance(expr.callee, JSMemberExpr)
@@ -586,6 +507,10 @@ class HandlerStateEnv:
     derived_bindings: dict[str, tuple[IRExpr, IRType]]
     helpers: dict[str, JSFuncDecl | JSArrowFunc]
     alloc_scratch: Callable[[str, IRType, IRExpr], str]
+    callback_types: dict[str, tuple[IRType, ...]] = field(default_factory=dict)
+    callback_aliases: dict[str, str] = field(default_factory=dict)
+    snapshot_props: dict[str, tuple[IRExpr, IRType]] = field(default_factory=dict)
+    optional_callback_props: dict[str, str] = field(default_factory=dict)
     props_object_name: str | None = None
     event_param_names: set[str] = field(default_factory=set)
     extra_locals: dict[str, tuple[IRExpr, IRType]] = field(default_factory=dict)
@@ -1732,6 +1657,7 @@ def _lower_stmts(
       - IRLiteralExpr(True, bool): unconditionally returns on all paths
       - other IRExpr: returns when condition holds (partial early return)
     """
+    stmts = normalize_handler_statements(stmts)
     cur_pending = dict(pending)
     cur_cols = dict(pending_cols) if pending_cols is not None else {}
     cur_effects = list(effects)
@@ -2019,6 +1945,10 @@ def _lower_stmts(
                             )
                             continue
                         helper = scoped.func
+                        if helper.param_defaults or helper.variadic:
+                            js_env.diag("warning", f"effect helper '{callee_name}()' has unsupported default or rest parameters", expr.span)
+                            cur_effects.append(IRUnsupportedAction(callee_name, "unsupported effect-helper parameters", reported=True))
+                            continue
                         h_locals = dict(scoped.captured_locals)
                         h_pat_map = dict(helper.param_patterns) if helper.param_patterns else {}
                         for p_i, p_nm in enumerate(helper.params):
@@ -2110,11 +2040,8 @@ def _lower_stmts(
                             )
                             if upd is not None:
                                 upd_e, upd_t = upd
-                                if (
-                                    upd_t.kind != "unknown"
-                                    and s_type.kind != "unknown"
-                                    and not types_compatible(upd_t, s_type)
-                                ):
+                                converted = coerce_value(upd_e, upd_t, s_type, js_env.struct_registry)
+                                if converted is None:
                                     js_env.diag(
                                         "warning",
                                         f"functional updater result type '{upd_t.kind}' is incompatible with state '{target_state}' ('{s_type.kind}')",
@@ -2129,7 +2056,7 @@ def _lower_stmts(
                                         )
                                     )
                                 else:
-                                    cur_pending[target_state] = upd_e
+                                    cur_pending[target_state] = converted
                                     state_env.last_summary.written_states.add(target_state)
                             else:
                                 state_env.tainted_states.add(target_state)
@@ -2158,11 +2085,7 @@ def _lower_stmts(
                                         reported=True,
                                     )
                                 )
-                            elif (
-                                val_t.kind != "unknown"
-                                and s_type.kind != "unknown"
-                                and not types_compatible(val_t, s_type)
-                            ):
+                            elif (converted := coerce_value(val_e, val_t, s_type, js_env.struct_registry)) is None:
                                 state_env.tainted_states.add(target_state)
                                 js_env.diag(
                                     "warning",
@@ -2178,36 +2101,13 @@ def _lower_stmts(
                                 )
                             else:
                                 _record_snapshot_reads(val_e, state_env)
-                                cur_pending[target_state] = val_e
+                                cur_pending[target_state] = converted
                                 state_env.last_summary.written_states.add(target_state)
                         continue
 
-                    # Component callback prop invocation (unless shadowed by local var).
-                    if callee_name in state_env.callback_names and callee_name not in cur_locals:
-                        lowered_args: list[IRExpr] = []
-                        bad = False
-                        for a in expr.args:
-                            ae, _ = _eval_js_with_env(a, state_env, cur_locals, js_env)
-                            if contains_unsupported(ae):
-                                bad = True
-                                break
-                            _record_snapshot_reads(ae, state_env)
-                            lowered_args.append(ae)
-                        if bad:
-                            js_env.diag(
-                                "warning",
-                                f"unsupported argument passed to callback '{callee_name}()'",
-                                expr.span,
-                            )
-                            cur_effects.append(
-                                IRUnsupportedAction(
-                                    f"{callee_name}(...)",
-                                    "unsupported callback argument",
-                                    reported=True,
-                                )
-                            )
-                        else:
-                            cur_effects.append(IREmitCallbackAction(callee_name, lowered_args))
+                    cb_name = state_env.callback_aliases.get(callee_name)
+                    if cb_name is not None and callee_name not in cur_locals:
+                        cur_effects.append(_lower_callback_call(expr, cb_name, state_env, cur_locals, js_env))
                         continue
 
                     # Lexical component-local / module-local / enclosing-block helper call.
@@ -2226,6 +2126,10 @@ def _lower_stmts(
                             )
                             continue
                         helper = scoped.func
+                        if helper.param_defaults or helper.variadic:
+                            js_env.diag("warning", f"effect helper '{callee_name}()' has unsupported default or rest parameters", expr.span)
+                            cur_effects.append(IRUnsupportedAction(callee_name, "unsupported effect-helper parameters", reported=True))
+                            continue
                         h_locals = dict(scoped.captured_locals)
                         h_pat_map = dict(helper.param_patterns) if helper.param_patterns else {}
                         for p_i, p_nm in enumerate(helper.params):
@@ -2270,23 +2174,24 @@ def _lower_stmts(
                 if (
                     state_env.props_object_name
                     and isinstance(expr.callee, JSMemberExpr)
-                    and not expr.callee.computed
                     and isinstance(expr.callee.obj, JSIdent)
                     and expr.callee.obj.name == state_env.props_object_name
-                    and expr.callee.prop in state_env.callback_names
+                    and (key := static_member_key(expr.callee)) in state_env.callback_names
                 ):
-                    cb_nm = expr.callee.prop
-                    lowered_args = []
-                    bad = False
-                    for a in expr.args:
-                        ae, _ = _eval_js_with_env(a, state_env, cur_locals, js_env)
-                        if contains_unsupported(ae):
-                            bad = True
-                            break
-                        _record_snapshot_reads(ae, state_env)
-                        lowered_args.append(ae)
-                    if not bad:
-                        cur_effects.append(IREmitCallbackAction(cb_nm, lowered_args))
+                    cur_effects.append(_lower_callback_call(expr, key, state_env, cur_locals, js_env))
+                    continue
+
+                if (
+                    js_env.pure_functions is not None
+                    and not (isinstance(expr.callee, JSIdent) and expr.callee.name in cur_locals)
+                    and js_env.pure_functions.lookup(expr.callee, js_env) is not None
+                ):
+                    val, t = _eval_js_with_env(expr, state_env, cur_locals, js_env)
+                    if contains_unsupported(val):
+                        cur_effects.append(IRUnsupportedAction("call", "unsupported pure function call", reported=True))
+                    elif js_env.struct_registry is not None and js_env.struct_registry.is_resolved(t):
+                        _record_snapshot_reads(val, state_env)
+                        cur_effects.append(IRLetAction(state_env.next_local("unused_result"), t, val))
                     continue
 
                 callee_label = (
@@ -2341,6 +2246,35 @@ def _lower_stmts(
     return cur_pending, cur_effects, _export_outer_locals(), None, cur_cols
 
 
+def _lower_callback_call(
+    expr: JSCallExpr, name: str, state_env: HandlerStateEnv,
+    local_exprs: dict[str, tuple[IRExpr, IRType]], js_env: JSLoweringEnv,
+) -> IRAction:
+    def unsupported(message: str) -> IRUnsupportedAction:
+        js_env.diag("warning", message, expr.span)
+        return IRUnsupportedAction(f"{name}(...)", message, reported=True)
+
+    params = state_env.callback_types.get(name)
+    if params is None:
+        return unsupported(f"cannot invoke callback '{name}' with unresolved signature")
+    if len(expr.args) > len(params) or any("undefined" not in t.absence for t in params[len(expr.args):]):
+        return unsupported(f"callback '{name}' expects {len(params)} arguments, got {len(expr.args)}")
+    args = []
+    for i, t in enumerate(params):
+        arg = expr.args[i] if i < len(expr.args) else JSLiteral(None, "undefined", expr.span)
+        val, actual = _eval_js_with_env(arg, state_env, local_exprs, js_env, expected_type=t)
+        coerced = coerce_value(val, actual, t, js_env.struct_registry)
+        if coerced is None or contains_unsupported(val):
+            return unsupported(f"incompatible or unresolved argument {i + 1} passed to callback '{name}'")
+        _record_snapshot_reads(coerced, state_env)
+        args.append(coerced)
+    emission = IREmitCallbackAction(name, args)
+    presence = state_env.optional_callback_props.get(name)
+    if expr.optional and presence is not None:
+        return IRIfAction(IRVarRefExpr("prop", presence), [emission], [])
+    return emission
+
+
 def _flush_pending_states(
     state_env: HandlerStateEnv,
     final_pending: dict[str, IRExpr],
@@ -2392,7 +2326,7 @@ def _flush_pending_states(
             _plan_collect_prop_refs(col_mut[s], props_needed)
         snap_map: dict[str, IRExpr] = {}
         for p_nm in sorted(props_needed):
-            binding = state_env.prop_bindings.get(p_nm)
+            binding = state_env.snapshot_props.get(p_nm)
             if binding is None:
                 continue
             p_ir, p_t = binding
@@ -2536,6 +2470,7 @@ def lower_react_event_handler(
     *,
     event_param_override: dict[str, tuple[IRExpr, IRType]] | None = None,
     loop_locals: dict[str, tuple[IRExpr, IRType]] | None = None,
+    callback_params: tuple[IRType, ...] | None = None,
 ) -> tuple[list[str], list[IRAction]]:
     """Lower a React event handler (inline arrow/fn or helper reference) into (params, actions)."""
     state_env.init_snapshot()
@@ -2546,9 +2481,10 @@ def lower_react_event_handler(
     if isinstance(handler_expr, JSIdent):
         if handler_expr.name in state_env.helpers:
             handler_expr = state_env.helpers[handler_expr.name]
-        elif handler_expr.name in state_env.callback_names:
-            state_env.last_summary.multi_callback_paths = []
-            return [], [IREmitCallbackAction(handler_expr.name, [])]
+        elif handler_expr.name in state_env.callback_aliases:
+            name = state_env.callback_aliases[handler_expr.name]
+            call = JSCallExpr(handler_expr, [], handler_expr.span)
+            return [], [_lower_callback_call(call, name, state_env, {}, js_env)]
         else:
             js_env.diag(
                 "warning",
@@ -2577,25 +2513,33 @@ def lower_react_event_handler(
         )
         return [], [IRUnsupportedAction("handler", "unsupported event handler", reported=True)]
 
-    state_env.event_param_names = set(params)
+    if handler_expr.param_defaults or handler_expr.variadic:
+        js_env.diag("warning", "default and rest parameters in effect handlers are unsupported", handler_expr.span)
+        return [], [IRUnsupportedAction("handler", "unsupported effect-handler parameters", reported=True)]
+
+    state_env.event_param_names = set(params) if callback_params is None else set()
     local_exprs: dict[str, tuple[IRExpr, IRType]] = dict(loop_locals or {})
     if event_param_override is None:
-        ev_pat_map = dict(handler_expr.param_patterns) if handler_expr.param_patterns else {}
+        ev_pat_map = dict(handler_expr.param_patterns)
         for p_idx, p in enumerate(params):
+            receive_type = callback_params[p_idx] if callback_params is not None else IRType.unknown()
+            ref: IRExpr = IRVarRefExpr("event", p)
+            if p_idx < len(handler_expr.param_types) and callback_params is not None:
+                wanted = handler_expr.param_types[p_idx]
+                if js_env.struct_registry is not None and js_env.struct_registry.is_resolved(wanted):
+                    coerced = coerce_value(ref, receive_type, wanted, js_env.struct_registry)
+                    if coerced is not None:
+                        ref, receive_type = coerced, wanted
             if p_idx in ev_pat_map:
                 bs, ok = bind_destructuring_pattern(
-                    ev_pat_map[p_idx],
-                    IRVarRefExpr("event", p),
-                    IRType.unknown(),
-                    js_env.struct_registry,
-                    js_env.diag,
-                    handler_expr.span,
+                    ev_pat_map[p_idx], ref, receive_type, js_env.struct_registry,
+                    js_env.diag, handler_expr.span,
                 )
                 if ok:
                     for b_nm, b_ir, b_t, _, _ in bs:
                         local_exprs[b_nm] = (b_ir, b_t)
             else:
-                local_exprs[p] = (IRVarRefExpr("event", p), IRType.unknown())
+                local_exprs[p] = (ref, receive_type)
 
     top_helpers = _build_top_scoped_helpers(state_env.helpers)
     final_pending, effects, _, _, final_cols = _lower_stmts(
