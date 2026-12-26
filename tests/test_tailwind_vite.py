@@ -643,5 +643,245 @@ class TestVisualPolishAndSpecificityFixes(unittest.TestCase):
         self.assertIn("horizontal-alignment: center;", direct_res.code)
 
 
+class TestShorthandCascadeSurfaceAndWindowSizing(unittest.TestCase):
+    def test_shorthand_vs_longhand_layers_and_resets(self) -> None:
+        # Higher-layer shorthand overrides lower-layer longhand.
+        r1 = compile_html(
+            """
+            <style>
+            @layer base { .box { padding-top: 10px; margin-top: 8px; border-top-width: 1px; } }
+            @layer utilities { .box { padding: 24px 12px; margin: 0; border-width: 2px; } }
+            </style>
+            <div class="box"><p>A</p></div>
+            """
+        )
+        self.assertIn("padding-top: 24px;", r1.code)
+        self.assertIn("padding-right: 12px;", r1.code)
+        self.assertIn("border-width: 2px;", r1.code)
+        self.assertNotIn("padding-top: 10px;", r1.code)
+        self.assertNotIn("margin-top: 8px;", r1.code)
+
+        # Later same-layer shorthand overrides earlier longhand; box-shadow: none resets lower shadow.
+        r2 = compile_html(
+            """
+            <style>
+            .card { padding-top: 10px; box-shadow: 0 4px 10px #00000040; }
+            .card.flat { padding: 20px 8px; box-shadow: none; }
+            </style>
+            <div class="card flat"><p>B</p></div>
+            """
+        )
+        self.assertIn("padding-top: 20px;", r2.code)
+        self.assertNotIn("drop-shadow-blur:", r2.code)
+
+    def test_media_longhand_over_base_shorthand_and_base_rank_gate(self) -> None:
+        # Media longhand overriding base shorthand keeps base 16px on false branch (not 0px!).
+        r1 = compile_html(
+            """
+            <style>
+            .box { padding: 16px; }
+            @media (width >= 768px) { .box { padding-top: 64px; } }
+            </style>
+            <div class="box"><p>Hi</p></div>
+            """
+        )
+        self.assertIn("padding-top: root.width >= 768px ? 64px : 16px;", r1.code)
+        self.assertIn("padding-right: 16px;", r1.code)
+
+        # Lower-layer @media cannot override higher-layer base declaration.
+        r2 = compile_html(
+            """
+            <style>
+            @layer base { @media (min-width: 640px) { .t { font-size: 12px; } } }
+            @layer utilities { .t { font-size: 18px; } }
+            </style>
+            <p class="t">Hi</p>
+            """
+        )
+        self.assertIn("font-size: 18px;", r2.code)
+        self.assertNotIn("12px", r2.code)
+
+        # Overlapping @media conditions ordered by cascade rank (higher rank outermost).
+        r3 = compile_html(
+            """
+            <style>
+            @layer base, utilities;
+            @layer base { .t { font-size: 14px; } }
+            @layer utilities { @media (width >= 640px) { .t { font-size: 24px; } } }
+            @layer base { @media (width >= 1024px) { .t { font-size: 12px; } } }
+            </style>
+            <p class="t">Hi</p>
+            """
+        )
+        self.assertIn(
+            "font-size: root.width >= 640px ? 24px : root.width >= 1024px ? 12px : 14px;",
+            r3.code,
+        )
+
+    def test_state_local_vars_invalid_var_iacvt_and_shadow_color_mix(self) -> None:
+        # State-local custom property overrides resolve inside :hover.
+        r_hover = compile_html(
+            """
+            <style>
+            :root { --accent: #ff0000; }
+            .c { --accent: #00ff00; color: var(--accent); }
+            .c:hover { --accent: #0000ff; color: var(--accent); }
+            </style>
+            <a class="c" href="#">Link</a>
+            """
+        )
+        self.assertIn("color: link-ta-1.has-hover ? #0000ff : #00ff00;", r_hover.code)
+
+        # Invalid var() substitution (IACVT) warns, resets declaration, never emits literal var(.
+        r_iacvt = compile_html(
+            """
+            <style>
+            .t { color: #00ff00; }
+            .t.bad { color: var(--missing-var); }
+            </style>
+            <p class="t bad">Text</p>
+            """
+        )
+        self.assertNotIn("var(", r_iacvt.code)
+        self.assertNotIn("#00ff00", r_iacvt.code)
+        self.assertTrue(any("unresolved CSS custom property '--missing-var'" in d.message for d in r_iacvt.diagnostics))
+
+        # Nested color-mix() inside box-shadow resolves cleanly.
+        r_shadow = compile_html(
+            """
+            <style>
+            .s { box-shadow: 0 10px 15px -3px color-mix(in oklab, color-mix(in oklab, oklch(58.5% .233 277.117) 25%, transparent) 100%, transparent); }
+            </style>
+            <div class="s"><p>Hi</p></div>
+            """
+        )
+        self.assertIn("drop-shadow-color: #625fff40;", r_shadow.code)
+        self.assertNotIn("color-mix(", r_shadow.code)
+
+    def test_overlay_stacking_css2_e2_order(self) -> None:
+        # Positioned z-index: auto overlay BEFORE non-positioned flow paints AFTER (in front of) flow.
+        r_auto = compile_html(
+            """
+            <style>
+            .card { position: relative; }
+            .badge { position: absolute; top: 8px; right: 8px; background: #fff; }
+            </style>
+            <div class="card">
+              <span class="badge">LIVE</span>
+              <p>Title</p>
+            </div>
+            """
+        )
+        self.assertLess(r_auto.code.index('"Title"'), r_auto.code.index('"LIVE"'))
+
+        # Positioned z-index: auto overlay paints BEHIND flow sibling with positive z-index.
+        r_behind = compile_html(
+            """
+            <style>
+            .root { position: relative; }
+            .glow { position: absolute; top: 0; left: 0; background: #6366f1; }
+            .fg { position: relative; z-index: 10; }
+            </style>
+            <div class="root">
+              <div class="glow"></div>
+              <div class="fg"><p>Front</p></div>
+            </div>
+            """
+        )
+        self.assertLess(r_behind.code.index("#6366f1"), r_behind.code.index('"Front"'))
+
+    def test_npmtesting_wrappers_hover_aspect_ratio_and_preferred_window(self) -> None:
+        from web_to_slint import WindowConstraints
+
+        res = compile_file("example/npmtesting/dist/index.html", enable_react=True)
+        # Preferred window size fallback for decoupled responsive document.
+        wp = {p.name: str(p.value) for p in res.slint_doc.properties}
+        self.assertEqual(wp.get("preferred-width"), "1280px")
+        self.assertEqual(wp.get("preferred-height"), "800px")
+        self.assertEqual(wp.get("min-width"), "320px")
+        self.assertEqual(wp.get("min-height"), "240px")
+
+        # Significant wrapper elimination (was 69 Rectangles / 46 HorizontalLayouts).
+        counts: dict[str, int] = {}
+        def count_nodes(n: object) -> None:
+            el = getattr(n, "element", None)
+            if el:
+                counts[el] = counts.get(el, 0) + 1
+            for ch in getattr(n, "children", []):
+                count_nodes(ch)
+        count_nodes(res.slint_doc)
+        self.assertLessEqual(counts.get("Rectangle", 999), 35)
+        self.assertLessEqual(counts.get("HorizontalLayout", 999), 32)
+
+        # Hover & group-hover bindings restored on links, CTA span, Reset button, cards.
+        self.assertIn("color: link-ta-6.has-hover ? #a4b3ff : #f1f5f9;", res.code)
+        self.assertIn("color: link-ta-6.has-hover ? #7d87ff : #62748e;", res.code)
+        self.assertIn("color: link-ta-7.has-hover ? #fff : #e2e8f0;", res.code)
+        self.assertIn("background: btn-ta-4.has-hover ? #02061899 : #020618e6;", res.code)
+        self.assertIn("border-color: self.hovered ? #ffffff33 : #ffffff1a;", res.code)
+        self.assertIn("text-color: self.hovered ? #fff : #cad5e2;", res.code)
+        # Hero image preserves aspect ratio; h1 clamps width and wraps; repeating bg diagnosed.
+        self.assertIn("width: 136.76px;", res.code)
+        self.assertIn("max-width: 768px;", res.code)
+        self.assertIn("max-width: 576px;", res.code)
+        self.assertIn("wrap: word-wrap;", res.code)
+        self.assertTrue(any("background-image pattern" in d.message for d in res.diagnostics))
+
+        # Explicit preferred_width / preferred_height overrides and None disable work.
+        r_pref = compile_file(
+            "example/npmtesting/dist/index.html",
+            enable_react=True,
+            window_constraints=WindowConstraints(preferred_width=1024, preferred_height=720),
+        )
+        wp_pref = {p.name: str(p.value) for p in r_pref.slint_doc.properties}
+        self.assertEqual(wp_pref.get("preferred-width"), "1024px")
+        self.assertEqual(wp_pref.get("preferred-height"), "720px")
+
+        r_none = compile_file(
+            "example/npmtesting/dist/index.html",
+            enable_react=True,
+            window_constraints=WindowConstraints(preferred_width=None, preferred_height=None),
+        )
+        wp_none = {p.name: str(p.value) for p in r_none.slint_doc.properties}
+        self.assertNotIn("preferred-width", wp_none)
+        self.assertNotIn("preferred-height", wp_none)
+
+        # Compact non-decoupled doc does NOT get 1280x800 fallback.
+        r_compact = compile_html("<p>Tiny widget</p>")
+        wp_compact = {p.name: str(p.value) for p in r_compact.slint_doc.properties}
+        self.assertNotIn("preferred-width", wp_compact)
+        self.assertNotIn("preferred-height", wp_compact)
+
+    def test_combined_responsive_hover_and_dynamic_class_guards(self) -> None:
+        # 1. @media-scoped :hover rule produces combined ((cond) && self.hovered) binding.
+        r_med_hover = compile_html(
+            """
+            <style>
+            .btn { background: #111111; padding: 8px; }
+            @media (width >= 768px) { .btn:hover { background: #123456; } }
+            </style>
+            <button class="btn">Click</button>
+            """
+        )
+        self.assertIn("((root.width >= 768px) && self.hovered) ? #123456 : #111111", r_med_hover.code)
+
+        # 2. Higher-layer @media base rule guards lower-layer :hover rule.
+        r_guard = compile_html(
+            """
+            <style>
+            @layer base, utilities;
+            @layer base { a { color: #111111; } a:hover { color: #ff0000; } }
+            @layer utilities { @media (width >= 768px) { a { color: #00ff00; } } }
+            </style>
+            <a href="#">Go</a>
+            """
+        )
+        self.assertIn("!(root.width >= 768px) && link-ta-1.has-hover ? #ff0000 :", r_guard.code)
+
+        # 3. PulseUI dynamic class .active outranks .nav-link:hover so hover is guarded.
+        r_pulse = compile_file("example/index.html", enable_js=True)
+        self.assertIn("!root.id-nav-overview-cls-active && link-ta-", r_pulse.code)
+
+
 if __name__ == "__main__":
     unittest.main()

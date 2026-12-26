@@ -38,6 +38,8 @@ from .ast import (
 from .context import (
     DEFAULT_MIN_WINDOW_HEIGHT,
     DEFAULT_MIN_WINDOW_WIDTH,
+    DEFAULT_PREFERRED_WINDOW_HEIGHT,
+    DEFAULT_PREFERRED_WINDOW_WIDTH,
     WindowConstraints,
     _ConvertContext,
     _UnsetType,
@@ -88,6 +90,8 @@ from .styles import (
     collect_css_props,
     convert_positioned_overlay,
     emit_style_diagnostics,
+    has_effective_surface,
+    strip_noop_surface_props,
     translate_responsive,
 )
 from .symbols import _ComponentScope, _DocSymbols
@@ -489,6 +493,19 @@ class SlintConverter:
 
         for child_item in layout_node.children:
             if isinstance(child_item, SlintNode):
+                if (
+                    layout_node.element == "VerticalLayout"
+                    and child_item.element == "Text"
+                    and not any(p.name == "width" for p in child_item.properties)
+                ):
+                    mw_prop = next((p for p in child_item.properties if p.name == "max-width"), None)
+                    if mw_prop is not None and isinstance(mw_prop.value, str) and parse_px(mw_prop.value) is not None:
+                        if not any(p.name == "preferred-width" for p in child_item.properties):
+                            child_item.properties.append(SlintProperty("preferred-width", mw_prop.value, "raw"))
+                        if not any(p.name == "min-width" for p in child_item.properties):
+                            child_item.properties.append(SlintProperty("min-width", "0px", "raw"))
+                        if not any(p.name == "wrap" for p in child_item.properties):
+                            child_item.properties.append(SlintProperty("wrap", "word-wrap", "raw"))
                 _sanitize_layout_child_sizing(child_item, layout_node.element)
                 _reconcile_dimension_constraints(child_item)
 
@@ -515,13 +532,11 @@ class SlintConverter:
                 except ValueError:
                     z_val = 0
             rendered_ov = convert_positioned_overlay(self, ochild, ctx)
-            go_before = z_val < 0 or (
-                z_val == 0
-                and (
-                    max_flow_z > 0
-                    or (min_flow_idx is not None and orig_idx < min_flow_idx)
-                )
-            )
+            # CSS2 §E.2 painting order (within a single container, not full stacking contexts):
+            # positioned elements with z-index: auto (0) paint IN FRONT of non-positioned
+            # normal-flow blocks regardless of DOM order, and BEHIND positioned flow siblings
+            # with positive z-index (e.g. `relative z-10`). Negative z-index paints behind flow.
+            go_before = z_val < 0 or (z_val == 0 and max_flow_z > 0)
             if go_before:
                 before_overlays.extend(rendered_ov)
             else:
@@ -571,6 +586,15 @@ class SlintConverter:
             in ("background", "background-color", "border-color", "border-width", "border-radius")
             for k in node.dynamic_styles
         )
+        if not needs_dyn_surface and not side_dividers and not (ctx.group_hover_ta_id and gh_bg):
+            if not has_effective_surface(paint_props):
+                paint_props = strip_noop_surface_props(paint_props)
+                only_stretch_paint = bool(paint_props) and all(
+                    p.name in _STRETCH_PROPS for p in paint_props
+                )
+                only_box_paint = bool(paint_props) and all(
+                    p.name in _WRAPPER_BOX_PROPS for p in paint_props
+                )
         if only_stretch_paint and not side_dividers and not overlay_nodes and not needs_dyn_surface:
             for p in paint_props:
                 _set_or_replace_prop(layout_node, p)
@@ -1015,11 +1039,13 @@ class SlintConverter:
         # Slint binding loops and keep the window interactively resizable.
         # Wrap scrollable responsive documents in a viewport WebScrollView so mobile
         # viewports (e.g. 390x844) scroll smoothly instead of clipping off-screen.
+        is_decoupled_responsive_root = False
         if (
             len(body_children) == 1
             and isinstance(body_children[0], SlintNode)
             and _subtree_references_root_size(body_children)
         ):
+            is_decoupled_responsive_root = True
             root_body = body_children[0]
             body_ov = ir_doc.root.styles.get("overflow", "").strip().lower()
             body_ov_y = ir_doc.root.styles.get("overflow-y", body_ov).strip().lower()
@@ -1186,6 +1212,40 @@ class SlintConverter:
                 window_props.append(
                     SlintProperty(prop_name, resolved_constraints[prop_name], "raw")
                 )
+
+        # Resolve preferred-width / preferred-height independently of min/max constraints:
+        #   1. Explicit developer configuration (WindowConstraints.preferred_width / preferred_height)
+        #   2. Authored root CSS width/height on <body> (already mapped into window_props)
+        #   3. Desktop fallback (1280x800) ONLY for decoupled responsive documents when use_defaults=True
+        #      (compact/intrinsic-sizing apps remain unconstrained and size to content).
+        pref_specs = (
+            ("preferred-width", wc.preferred_width, DEFAULT_PREFERRED_WINDOW_WIDTH, "min-width", "max-width"),
+            ("preferred-height", wc.preferred_height, DEFAULT_PREFERRED_WINDOW_HEIGHT, "min-height", "max-height"),
+        )
+        for pref_name, explicit_pref, default_pref, min_k, max_k in pref_specs:
+            if not isinstance(explicit_pref, _UnsetType):
+                window_props = [p for p in window_props if p.name != pref_name]
+                if explicit_pref is not None:
+                    window_props.append(
+                        SlintProperty(pref_name, _format_window_dim(explicit_pref), "raw")
+                    )
+            elif (
+                pref_name not in existing_window_names
+                and is_decoupled_responsive_root
+                and wc.use_defaults
+            ):
+                fallback_px = parse_px(default_pref)
+                if fallback_px is not None:
+                    min_px = parse_px(resolved_constraints[min_k]) if min_k in resolved_constraints else None
+                    max_px = parse_px(resolved_constraints[max_k]) if max_k in resolved_constraints else None
+                    if max_px is not None and fallback_px > max_px:
+                        fallback_px = max_px
+                    if min_px is not None and fallback_px < min_px:
+                        fallback_px = min_px
+                    val_str = f"{int(fallback_px)}px" if float(fallback_px).is_integer() else f"{fallback_px:g}px"
+                else:
+                    val_str = default_pref
+                window_props.insert(0, SlintProperty(pref_name, val_str, "raw"))
         init_body_stmts = ["Palette.color-scheme = ColorScheme.light;"]
         if has_reactive and ir_doc.init_actions:
             init_body_stmts.extend(lower_actions(ir_doc.init_actions, ctx))

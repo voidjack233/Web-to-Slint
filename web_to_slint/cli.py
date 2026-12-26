@@ -46,6 +46,18 @@ def main():
         help="Override Window max-height (e.g. 1000px, or 'none' to disable)",
     )
     parser.add_argument(
+        "--preferred-width",
+        type=_parse_dim_arg,
+        default=UNSET,
+        help="Override initial Window preferred-width (e.g. 1280px, or 'none' to omit)",
+    )
+    parser.add_argument(
+        "--preferred-height",
+        type=_parse_dim_arg,
+        default=UNSET,
+        help="Override initial Window preferred-height (e.g. 800px, or 'none' to omit)",
+    )
+    parser.add_argument(
         "--no-default-window-constraints",
         action="store_true",
         help="Disable default 320x240 minimum window size while keeping CSS <body> constraints",
@@ -100,6 +112,8 @@ def main():
             min_height=args.min_height,
             max_width=args.max_width,
             max_height=args.max_height,
+            preferred_width=args.preferred_width,
+            preferred_height=args.preferred_height,
             use_defaults=not args.no_default_window_constraints,
         )
 

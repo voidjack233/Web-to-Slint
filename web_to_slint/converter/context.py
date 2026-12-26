@@ -12,6 +12,8 @@ from .symbols import _ComponentScope, _DocSymbols
 
 DEFAULT_MIN_WINDOW_WIDTH = "320px"
 DEFAULT_MIN_WINDOW_HEIGHT = "240px"
+DEFAULT_PREFERRED_WINDOW_WIDTH = "1280px"
+DEFAULT_PREFERRED_WINDOW_HEIGHT = "800px"
 
 
 class _UnsetType:
@@ -39,6 +41,8 @@ class WindowConstraints:
     min_height: str | int | float | None | _UnsetType = UNSET
     max_width: str | int | float | None | _UnsetType = UNSET
     max_height: str | int | float | None | _UnsetType = UNSET
+    preferred_width: str | int | float | None | _UnsetType = UNSET
+    preferred_height: str | int | float | None | _UnsetType = UNSET
     use_defaults: bool = True
 
     @classmethod

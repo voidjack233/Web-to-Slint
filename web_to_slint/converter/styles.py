@@ -32,6 +32,70 @@ from .sizing import (
 )
 
 
+_DROP_SHADOW_PROPS = frozenset(
+    {
+        "drop-shadow-offset-x",
+        "drop-shadow-offset-y",
+        "drop-shadow-blur",
+        "drop-shadow-color",
+    }
+)
+_RADIUS_PROPS = frozenset(
+    {
+        "border-radius",
+        "border-top-left-radius",
+        "border-top-right-radius",
+        "border-bottom-right-radius",
+        "border-bottom-left-radius",
+    }
+)
+
+
+def _is_dynamic_slint_val(val: object) -> bool:
+    return isinstance(val, str) and any(
+        tok in val for tok in ("?", "root.", "self.", "parent.", ".has-hover")
+    )
+
+
+def has_effective_surface(paint_props: list[SlintProperty]) -> bool:
+    """Return True only when paint_props actually paints a visible Rectangle surface.
+
+    Zero/no-op reset properties from CSS preflight (e.g. border-width: 0px,
+    border-radius: 0px, background: transparent, clip: false) do not count as
+    an effective surface on their own.
+    """
+    for p in paint_props:
+        if p.name in _DROP_SHADOW_PROPS:
+            return True
+        val = str(p.value).strip() if isinstance(p.value, str) else ""
+        low = val.lower()
+        if p.name == "background":
+            if low and low not in ("transparent", "none"):
+                return True
+        elif p.name == "border-width":
+            if _is_dynamic_slint_val(val) or _is_nonzero_length(val):
+                return True
+        elif p.name in _RADIUS_PROPS:
+            if _is_dynamic_slint_val(val) or _is_nonzero_length(val):
+                return True
+        elif p.name == "clip":
+            if low == "true" or _is_dynamic_slint_val(val):
+                return True
+    return False
+
+
+def strip_noop_surface_props(paint_props: list[SlintProperty]) -> list[SlintProperty]:
+    """Remove no-op Rectangle surface reset props when no effective surface exists."""
+    if has_effective_surface(paint_props):
+        return paint_props
+    out: list[SlintProperty] = []
+    for p in paint_props:
+        if p.name in RECTANGLE_ONLY_PROPS:
+            continue
+        out.append(p)
+    return out
+
+
 def _merge_text_wrap_props(
     props: list[SlintProperty], text_props: list[SlintProperty]
 ) -> tuple[list[SlintProperty], list[SlintProperty]]:
@@ -470,6 +534,15 @@ def emit_style_diagnostics( node: IRNode, ctx: _ConvertContext) -> None:
                     tag=node.tag,
                 )
             )
+    bg_img = styles.get("background-image", "").strip()
+    if bg_img and bg_img.lower() != "none":
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="info",
+                message=f"CSS background-image pattern on <{node.tag}> is not natively supported in Slint",
+                tag=node.tag,
+            )
+        )
 
 
 def build_side_borders( styles: dict[str, str]) -> list[SlintNode]:

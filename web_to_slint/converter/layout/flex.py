@@ -78,23 +78,48 @@ def _map_flex_wrap_value(raw: str | None) -> str | None:
     return None
 
 
+def _unwrap_single_text(node: SlintNode) -> SlintNode | None:
+    if node.element == "Text":
+        return node
+    if node.element in ("Rectangle", "HorizontalLayout", "VerticalLayout"):
+        slint_kids = [c for c in node.children if isinstance(c, SlintNode)]
+        if len(slint_kids) == 1:
+            return _unwrap_single_text(slint_kids[0])
+    return None
+
+
 def _apply_wrap_to_flex_column_text(node: IRNode, slint_node: SlintNode) -> None:
-    """Allow direct non-nowrap Text children of a flexible column to wrap cleanly."""
+    """Allow direct (or trivially wrapped) non-nowrap Text children of a flexible column to wrap."""
     if slint_node.element not in ("VerticalLayout", "FlexboxLayout"):
         return
     if _get_prop_value(slint_node, "min-width") is None:
         _set_or_replace_prop(slint_node, SlintProperty("min-width", "0px", "raw"))
+    ir_kids = [c for c in node.children if isinstance(c, IRNode)]
+    slint_kids = [c for c in slint_node.children if isinstance(c, SlintNode)]
     text_children_ir = [
-        c
-        for c in node.children
-        if isinstance(c, IRNode) and (c.role == "text" or c.role == "text_node")
+        c for c in ir_kids if c.role == "text" or c.role == "text_node"
     ]
-    text_children_slint = [
-        c
-        for c in slint_node.children
-        if isinstance(c, SlintNode) and c.element == "Text"
-    ]
-    for ir_child, s_child in zip(text_children_ir, text_children_slint):
+    text_targets: list[SlintNode] = []
+    for s_child in slint_kids:
+        t = _unwrap_single_text(s_child)
+        if t is not None:
+            text_targets.append(t)
+    # Clamp centered max-width wrappers so Text wraps inside narrow viewports.
+    for s_child in slint_kids:
+        mw = _get_prop_value(s_child, "max-width")
+        if (
+            mw is not None
+            and isinstance(mw, str)
+            and _get_prop_value(s_child, "width") is None
+            and parse_px(mw) is not None
+        ):
+            t_inner = _unwrap_single_text(s_child)
+            if t_inner is not None or s_child.element == "Rectangle":
+                s_child.properties = [p for p in s_child.properties if p.name != "max-width"]
+                s_child.properties.append(
+                    SlintProperty("width", f"min(parent.width, {mw})", "raw")
+                )
+    for ir_child, s_child in zip(text_children_ir, text_targets):
         ws = ir_child.styles.get("white-space", "").strip().lower()
         if ws in ("nowrap", "pre"):
             continue

@@ -202,15 +202,45 @@ def _cascade_rank(
     return (1, 0, 0, 0, spec, order)
 
 
+CascadeRank = tuple[int, int, int, int, tuple[int, int, int], int]
+
+_BORDER_SIDES = ("top", "right", "bottom", "left")
+
 _SHORTHAND_LONGHANDS_MAP: dict[str, tuple[str, ...]] = {
     "padding": ("padding-top", "padding-right", "padding-bottom", "padding-left"),
+    "padding-inline": ("padding-left", "padding-right"),
+    "padding-block": ("padding-top", "padding-bottom"),
     "margin": ("margin-top", "margin-right", "margin-bottom", "margin-left"),
+    "margin-inline": ("margin-left", "margin-right"),
+    "margin-block": ("margin-top", "margin-bottom"),
+    "inset": ("top", "right", "bottom", "left"),
+    "inset-inline": ("left", "right"),
+    "inset-block": ("top", "bottom"),
     "gap": ("row-gap", "column-gap"),
+    "grid-gap": ("row-gap", "column-gap"),
     "border-radius": (
         "border-top-left-radius",
         "border-top-right-radius",
         "border-bottom-right-radius",
         "border-bottom-left-radius",
+    ),
+    "border-width": (
+        "border-top-width",
+        "border-right-width",
+        "border-bottom-width",
+        "border-left-width",
+    ),
+    "border-color": (
+        "border-top-color",
+        "border-right-color",
+        "border-bottom-color",
+        "border-left-color",
+    ),
+    "border-style": (
+        "border-top-style",
+        "border-right-style",
+        "border-bottom-style",
+        "border-left-style",
     ),
     "border": (
         "border-width",
@@ -224,8 +254,41 @@ _SHORTHAND_LONGHANDS_MAP: dict[str, tuple[str, ...]] = {
         "border-right-color",
         "border-bottom-color",
         "border-left-color",
+        "border-top-style",
+        "border-right-style",
+        "border-bottom-style",
+        "border-left-style",
     ),
-    "background": ("background-color", "background-image"),
+    "border-top": ("border-top-width", "border-top-color", "border-top-style"),
+    "border-right": ("border-right-width", "border-right-color", "border-right-style"),
+    "border-bottom": ("border-bottom-width", "border-bottom-color", "border-bottom-style"),
+    "border-left": ("border-left-width", "border-left-color", "border-left-style"),
+    "border-inline": (
+        "border-left-width",
+        "border-right-width",
+        "border-left-color",
+        "border-right-color",
+        "border-left-style",
+        "border-right-style",
+    ),
+    "border-block": (
+        "border-top-width",
+        "border-bottom-width",
+        "border-top-color",
+        "border-bottom-color",
+        "border-top-style",
+        "border-bottom-style",
+    ),
+    "flex": ("flex-grow", "flex-shrink", "flex-basis"),
+    "flex-flow": ("flex-direction", "flex-wrap"),
+    "background": ("background", "background-color", "background-image"),
+    "box-shadow": (
+        "box-shadow",
+        "drop-shadow-offset-x",
+        "drop-shadow-offset-y",
+        "drop-shadow-blur",
+        "drop-shadow-color",
+    ),
 }
 
 
@@ -1180,7 +1243,7 @@ def _is_zero_or_transparent_shadow(shadow: str) -> bool:
         if re.match(rf"^{_NUMBER_RE}(?:px|rem|em|pt)?$", low):
             lengths.append(low)
         else:
-            colors.append(tok)
+            colors.append(replace_color_functions(tok))
     if colors and all(is_transparent_color(c) for c in colors):
         return True
     if lengths and all(parse_px("0px" if l == "0" else l) == 0.0 for l in lengths):
@@ -1214,6 +1277,7 @@ def _parse_filter_drop_shadow(val: str) -> dict[str, str] | None:
 
 def _parse_box_shadow(val: str) -> dict[str, str] | None:
     """Parse first non-zero/non-transparent outer box-shadow into Slint drop-shadow-*."""
+    val = replace_color_functions(val)
     low = val.strip().lower()
     if not low or low == "none":
         return None
@@ -1245,6 +1309,372 @@ def _parse_box_shadow(val: str) -> dict[str, str] | None:
     if color:
         result["drop-shadow-color"] = replace_color_functions(color)
     return result
+
+
+def _expand_single_declaration(prop: str, val: str) -> tuple[dict[str, str], tuple[str, ...]]:
+    """Expand a single CSS declaration into canonical longhands and keys to reset.
+
+    Returns (expanded_longhands, cleared_keys).
+    """
+    out: dict[str, str] = {}
+    cleared: list[str] = []
+    raw_val = val.strip()
+    low_val = raw_val.lower()
+
+    if prop == "background-color":
+        return {"background": raw_val}, ()
+    if prop == "background-image":
+        if low_val == "none":
+            return {"background-image": "none"}, ("background-image",)
+        grad = _translate_gradient(raw_val)
+        if grad:
+            return {"background": grad}, ("background-image",)
+        return {"background-image": raw_val}, ()
+    if prop == "background":
+        if low_val == "none":
+            return {"background": "transparent"}, ("background-image",)
+        grad = _translate_gradient(raw_val)
+        if grad:
+            return {"background": grad}, ("background-image",)
+        return {"background": raw_val}, ("background-image",)
+
+    if prop in ("padding", "margin", "inset"):
+        parts = _split_spaces_respecting_parens(raw_val)
+        sides = _expand_box_four(parts)
+        if sides:
+            top, right, bottom, left = sides
+            if prop == "inset":
+                return {"top": top, "right": right, "bottom": bottom, "left": left}, ()
+            return {
+                f"{prop}-top": top,
+                f"{prop}-right": right,
+                f"{prop}-bottom": bottom,
+                f"{prop}-left": left,
+            }, ()
+        return {prop: raw_val}, ()
+
+    for logical, a, b in (
+        ("padding-inline", "padding-left", "padding-right"),
+        ("padding-block", "padding-top", "padding-bottom"),
+        ("margin-inline", "margin-left", "margin-right"),
+        ("margin-block", "margin-top", "margin-bottom"),
+        ("inset-inline", "left", "right"),
+        ("inset-block", "top", "bottom"),
+    ):
+        if prop == logical:
+            parts = _split_spaces_respecting_parens(raw_val)
+            if len(parts) == 1:
+                return {a: parts[0], b: parts[0]}, ()
+            if len(parts) >= 2:
+                return {a: parts[0], b: parts[1]}, ()
+            return {}, ()
+
+    _logical_single = {
+        "padding-inline-start": "padding-left",
+        "padding-inline-end": "padding-right",
+        "padding-block-start": "padding-top",
+        "padding-block-end": "padding-bottom",
+        "margin-inline-start": "margin-left",
+        "margin-inline-end": "margin-right",
+        "margin-block-start": "margin-top",
+        "margin-block-end": "margin-bottom",
+    }
+    if prop in _logical_single:
+        return {_logical_single[prop]: raw_val}, ()
+
+    if prop in ("border-inline", "border-block"):
+        sa, sb = ("left", "right") if prop == "border-inline" else ("top", "bottom")
+        out_a, cl_a = _expand_single_declaration(f"border-{sa}", raw_val)
+        out_b, cl_b = _expand_single_declaration(f"border-{sb}", raw_val)
+        return {**out_a, **out_b}, (*cl_a, *cl_b)
+    if prop in ("border-inline-width", "border-block-width"):
+        sa, sb = ("left", "right") if "inline" in prop else ("top", "bottom")
+        return {f"border-{sa}-width": raw_val, f"border-{sb}-width": raw_val}, ()
+    if prop in ("border-inline-color", "border-block-color"):
+        sa, sb = ("left", "right") if "inline" in prop else ("top", "bottom")
+        return {f"border-{sa}-color": raw_val, f"border-{sb}-color": raw_val}, ()
+
+    if prop == "border-width":
+        parts = _split_spaces_respecting_parens(raw_val)
+        sides = _expand_box_four(parts)
+        if sides:
+            t, r, b, l = sides
+            return {
+                "border-top-width": "0px" if t == "0" else t,
+                "border-right-width": "0px" if r == "0" else r,
+                "border-bottom-width": "0px" if b == "0" else b,
+                "border-left-width": "0px" if l == "0" else l,
+            }, ("border-width",)
+        return {prop: raw_val}, ()
+    if prop == "border-color":
+        parts = _split_spaces_respecting_parens(raw_val)
+        sides = _expand_box_four(parts)
+        if sides:
+            t, r, b, l = sides
+            return {
+                "border-top-color": t,
+                "border-right-color": r,
+                "border-bottom-color": b,
+                "border-left-color": l,
+            }, ("border-color",)
+        return {prop: raw_val}, ()
+    if prop == "border-style":
+        parts = _split_spaces_respecting_parens(raw_val)
+        sides = _expand_box_four(parts)
+        if sides:
+            t, r, b, l = sides
+            return {
+                "border-top-style": t,
+                "border-right-style": r,
+                "border-bottom-style": b,
+                "border-left-style": l,
+            }, ("border-style",)
+        return {prop: raw_val}, ()
+
+    if prop == "border":
+        if low_val in ("none", "0"):
+            for s in _BORDER_SIDES:
+                out[f"border-{s}-width"] = "0px"
+                out[f"border-{s}-style"] = "none"
+                cleared.append(f"border-{s}-color")
+            cleared.extend(("border-width", "border-color", "border-style"))
+            return out, tuple(cleared)
+        width, style, color = _parse_border_shorthand(raw_val)
+        if style == "none":
+            for s in _BORDER_SIDES:
+                out[f"border-{s}-width"] = "0px"
+                out[f"border-{s}-style"] = "none"
+                cleared.append(f"border-{s}-color")
+            cleared.extend(("border-width", "border-color", "border-style"))
+            return out, tuple(cleared)
+        if width is not None:
+            w_norm = "0px" if width == "0" else width
+            for s in _BORDER_SIDES:
+                out[f"border-{s}-width"] = w_norm
+            cleared.append("border-width")
+        if color is not None:
+            for s in _BORDER_SIDES:
+                out[f"border-{s}-color"] = color
+            cleared.append("border-color")
+        if style is not None:
+            for s in _BORDER_SIDES:
+                out[f"border-{s}-style"] = style
+            cleared.append("border-style")
+        return out, tuple(cleared)
+
+    for s in _BORDER_SIDES:
+        if prop == f"border-{s}":
+            if low_val in ("none", "0"):
+                return {
+                    f"border-{s}-width": "0px",
+                    f"border-{s}-style": "none",
+                }, (f"border-{s}-color",)
+            width, style, color = _parse_border_shorthand(raw_val)
+            if style == "none":
+                return {
+                    f"border-{s}-width": "0px",
+                    f"border-{s}-style": "none",
+                }, (f"border-{s}-color",)
+            if width is not None:
+                out[f"border-{s}-width"] = "0px" if width == "0" else width
+            if color is not None:
+                out[f"border-{s}-color"] = color
+            if style is not None:
+                out[f"border-{s}-style"] = style
+            return out, ()
+
+    if prop == "border-radius":
+        parts = _split_spaces_respecting_parens(raw_val)
+        corners = _expand_box_four(parts)
+        if corners:
+            tl, tr, br, bl = corners
+            return {
+                "border-top-left-radius": tl,
+                "border-top-right-radius": tr,
+                "border-bottom-right-radius": br,
+                "border-bottom-left-radius": bl,
+            }, ("border-radius",)
+        return {prop: raw_val}, ()
+
+    if prop in ("gap", "grid-gap"):
+        parts = _split_spaces_respecting_parens(raw_val)
+        if len(parts) == 1:
+            return {"row-gap": parts[0], "column-gap": parts[0]}, ("gap",)
+        if len(parts) >= 2:
+            return {"row-gap": parts[0], "column-gap": parts[1]}, ("gap",)
+        return {prop: raw_val}, ()
+    if prop == "grid-row-gap":
+        return {"row-gap": raw_val}, ()
+    if prop == "grid-column-gap":
+        return {"column-gap": raw_val}, ()
+
+    if prop == "flex-flow":
+        for tok in _split_spaces_respecting_parens(raw_val):
+            low_tok = tok.lower()
+            if low_tok in ("row", "row-reverse", "column", "column-reverse"):
+                out["flex-direction"] = low_tok
+            elif low_tok in ("nowrap", "wrap", "wrap-reverse"):
+                out["flex-wrap"] = low_tok
+        return out, ()
+
+    if prop == "flex":
+        if low_val == "none":
+            return {"flex-grow": "0", "flex-shrink": "0", "flex-basis": "auto"}, ()
+        if low_val == "auto":
+            return {"flex-grow": "1", "flex-shrink": "1", "flex-basis": "auto"}, ()
+        if low_val == "initial":
+            return {"flex-grow": "0", "flex-shrink": "1", "flex-basis": "auto"}, ()
+        parts = _split_spaces_respecting_parens(raw_val)
+        if len(parts) == 1:
+            if re.match(rf"^{_NUMBER_RE}$", parts[0]):
+                return {"flex-grow": parts[0], "flex-shrink": "1", "flex-basis": "0px"}, ()
+            return {"flex-grow": "1", "flex-shrink": "1", "flex-basis": parts[0]}, ()
+        if len(parts) == 2:
+            if re.match(rf"^{_NUMBER_RE}$", parts[1]):
+                return {"flex-grow": parts[0], "flex-shrink": parts[1], "flex-basis": "0px"}, ()
+            return {"flex-grow": parts[0], "flex-shrink": "1", "flex-basis": parts[1]}, ()
+        if len(parts) >= 3:
+            return {"flex-grow": parts[0], "flex-shrink": parts[1], "flex-basis": parts[2]}, ()
+        return {}, ()
+
+    if prop == "box-shadow":
+        norm_shadow = replace_color_functions(raw_val)
+        shadow_clear = (
+            "box-shadow",
+            "drop-shadow-offset-x",
+            "drop-shadow-offset-y",
+            "drop-shadow-blur",
+            "drop-shadow-color",
+        )
+        if low_val == "none":
+            return {}, shadow_clear
+        shadow_props = _parse_box_shadow(norm_shadow)
+        non_zero_shadows = [
+            s.strip()
+            for s in _split_top_level(norm_shadow, ",")
+            if s.strip() and not _is_zero_or_transparent_shadow(s)
+        ]
+        if shadow_props:
+            res = dict(shadow_props)
+            if len(non_zero_shadows) > 1:
+                res["box-shadow"] = norm_shadow
+            return res, shadow_clear
+        if not non_zero_shadows:
+            return {}, shadow_clear
+        return {"box-shadow": norm_shadow}, shadow_clear
+
+    if prop == "filter":
+        norm_filter = replace_color_functions(raw_val)
+        out["filter"] = norm_filter
+        f_shadow = _parse_filter_drop_shadow(norm_filter)
+        if f_shadow:
+            out.update(f_shadow)
+        return out, ()
+
+    if prop == "font-weight":
+        if low_val == "bold":
+            return {"font-weight": "700"}, ()
+        if low_val == "normal":
+            return {"font-weight": "400"}, ()
+
+    return {prop: raw_val}, ()
+
+
+def collapse_uniform_shorthands(
+    styles: dict[str, str],
+    protected_keys: set[str] | None = None,
+) -> dict[str, str]:
+    """Collapse uniform longhands back into Slint-friendly shorthands safely.
+
+    Never collapses a longhand group if any individual longhand is in protected_keys
+    (e.g. referenced by @media, :hover, dynamic class, or JS dynamic style).
+    """
+    prot = protected_keys or set()
+    out = dict(styles)
+
+    # padding
+    pad_keys = ("padding-top", "padding-right", "padding-bottom", "padding-left")
+    if all(k in out for k in pad_keys) and not any(k in prot for k in pad_keys):
+        vals = {out[k] for k in pad_keys}
+        if len(vals) == 1:
+            v = next(iter(vals))
+            for k in pad_keys:
+                out.pop(k, None)
+            out["padding"] = v
+
+    # border-radius
+    rad_keys = (
+        "border-top-left-radius",
+        "border-top-right-radius",
+        "border-bottom-right-radius",
+        "border-bottom-left-radius",
+    )
+    if all(k in out for k in rad_keys) and not any(k in prot for k in rad_keys):
+        vals = {out[k] for k in rad_keys}
+        if len(vals) == 1:
+            v = next(iter(vals))
+            for k in rad_keys:
+                out.pop(k, None)
+            out["border-radius"] = v
+
+    # gap
+    gap_keys = ("row-gap", "column-gap")
+    if all(k in out for k in gap_keys) and not any(k in prot for k in gap_keys):
+        if out["row-gap"] == out["column-gap"]:
+            v = out["row-gap"]
+            out.pop("row-gap", None)
+            out.pop("column-gap", None)
+            out["gap"] = v
+
+    # border-width
+    bw_keys = tuple(f"border-{s}-width" for s in _BORDER_SIDES)
+    if any(k in out for k in bw_keys) and not any(k in prot for k in bw_keys):
+        side_w = {k: out.get(k) for k in bw_keys}
+        present_vals = {v for v in side_w.values() if v is not None}
+        if len(side_w) == 4 and all(v is not None for v in side_w.values()) and len(present_vals) == 1:
+            v = next(iter(present_vals))
+            for k in bw_keys:
+                out.pop(k, None)
+            out["border-width"] = v
+        elif "border-width" not in out:
+            # Drop 0px side widths when other sides are non-zero so build_side_borders()
+            # emits only the non-zero side dividers (e.g. Tailwind border-t).
+            nonzero = [k for k, v in side_w.items() if v is not None and v not in ("0", "0px")]
+            if nonzero:
+                for k, v in side_w.items():
+                    if v in ("0", "0px"):
+                        out.pop(k, None)
+            elif present_vals and all(v in ("0", "0px") for v in present_vals):
+                for k in bw_keys:
+                    out.pop(k, None)
+                out["border-width"] = "0px"
+
+    # border-color
+    bc_keys = tuple(f"border-{s}-color" for s in _BORDER_SIDES)
+    if all(k in out for k in bc_keys) and not any(k in prot for k in bc_keys):
+        vals = {out[k] for k in bc_keys}
+        if len(vals) == 1:
+            v = next(iter(vals))
+            for k in bc_keys:
+                out.pop(k, None)
+            out["border-color"] = v
+
+    # border-style
+    bs_keys = tuple(f"border-{s}-style" for s in _BORDER_SIDES)
+    if all(k in out for k in bs_keys) and not any(k in prot for k in bs_keys):
+        vals = {out[k] for k in bs_keys}
+        if len(vals) == 1:
+            v = next(iter(vals))
+            for k in bs_keys:
+                out.pop(k, None)
+            if v not in ("solid", "none"):
+                out["border-style"] = v
+    else:
+        for k in bs_keys:
+            if k in out and k not in prot and out[k] == "solid":
+                out.pop(k, None)
+
+    return out
 
 
 def expand_shorthands(styles: dict[str, str]) -> dict[str, str]:
@@ -1568,7 +1998,8 @@ def _normalize_single_length(
     stripped = value.strip()
     if not stripped or stripped in ("auto", "none", "inherit", "initial"):
         return stripped
-    if prop == "border-radius" and stripped == "50%":
+    is_radius_prop = prop == "border-radius" or (prop.startswith("border-") and prop.endswith("-radius"))
+    if is_radius_prop and stripped == "50%":
         return "min(self.width, self.height) / 2"
 
     ref_fs = parent_font_size if prop == "font-size" else current_font_size
@@ -1588,7 +2019,7 @@ def _normalize_single_length(
         percent_axis=percent_axis,
     )
     if math_res is not None:
-        if prop.endswith("border-radius") or prop == "border-radius":
+        if is_radius_prop:
             parsed_r = parse_px(math_res, root_font_size, ref_fs)
             if parsed_r is not None and parsed_r >= 9999.0:
                 return "min(self.width, self.height) / 2"
@@ -1599,7 +2030,7 @@ def _normalize_single_length(
         return stripped
     num = float(m.group(1))
     unit = m.group(2)
-    if (prop.endswith("border-radius") or prop == "border-radius") and unit == "px" and num >= 9999.0:
+    if is_radius_prop and unit == "px" and num >= 9999.0:
         return "min(self.width, self.height) / 2"
     if unit is None:
         return "0px" if num == 0 else stripped
@@ -2543,6 +2974,83 @@ def _expand_important_keys(decls: dict[str, str], important: frozenset[str]) -> 
     return frozenset(out)
 
 
+def compute_ranked_entries(
+    tag: Tag | StyleNode, rules: list[tuple[str, dict[str, str]]]
+) -> list[tuple[CascadeRank, int, str, str]]:
+    """Collect all matched CSS declarations with Cascade Level 5 ranks & within-rule order."""
+    node = _as_style_node(tag)
+    entries: list[tuple[CascadeRank, int, str, str]] = []
+    for index, rule in enumerate(rules):
+        selector, decls = rule[0], rule[1]
+        spec = _specificity(node, selector)
+        if spec is None:
+            continue
+        layer_idx = getattr(rule, "layer_index", None)
+        imp = getattr(rule, "important", frozenset())
+        for sub_idx, (prop, val) in enumerate(decls.items()):
+            rank = _cascade_rank(prop in imp, False, layer_idx, spec, index)
+            entries.append((rank, sub_idx, prop, val))
+
+    if node.inline_style:
+        inline_decls, inline_imp = parse_declarations_with_important(node.inline_style)
+        order = len(rules)
+        for sub_idx, (prop, val) in enumerate(inline_decls.items()):
+            rank = _cascade_rank(prop in inline_imp, True, None, (0, 0, 0), order)
+            entries.append((rank, sub_idx, prop, val))
+    return entries
+
+
+def resolve_and_expand_ranked(
+    entries: list[tuple[CascadeRank, int, str, str]],
+    inherited_vars: dict[str, str],
+    warnings: list[str] | None = None,
+) -> tuple[dict[str, tuple[CascadeRank, str]], dict[str, str]]:
+    """Resolve var() and expand shorthands in exact cascade-rank order.
+
+    Returns (longhand_ranked_map, node_vars).
+    Invalid var() substitutions (IACVT) become 'inherit'/'initial' so they
+    override lower-ranked values cleanly instead of leaking literal 'var(...)'.
+    """
+    sorted_entries = sorted(entries, key=lambda e: (e[0], e[1]))
+    node_vars = dict(inherited_vars)
+    non_custom: list[tuple[CascadeRank, int, str, str]] = []
+    for rank, sub_idx, prop, raw_val in sorted_entries:
+        if prop.startswith("--"):
+            node_vars[prop] = raw_val
+        else:
+            non_custom.append((rank, sub_idx, prop, raw_val))
+
+    resolved_ranked: dict[str, tuple[tuple[CascadeRank, int], str]] = {}
+    for rank, sub_idx, prop, raw_val in non_custom:
+        order_key = (rank, sub_idx)
+        val = (
+            _resolve_single_var(raw_val, node_vars, warnings=warnings)
+            if "var(" in raw_val
+            else raw_val
+        )
+        if "var(" in val:
+            # Invalid at computed-value time (IACVT): reset affected longhands to unset.
+            targets = _SHORTHAND_LONGHANDS_MAP.get(prop, (prop,))
+            for lh in targets:
+                prev = resolved_ranked.get(lh)
+                if prev is None or order_key >= prev[0]:
+                    reset_kw = "inherit" if lh in INHERITED_PROPERTIES else "initial"
+                    resolved_ranked[lh] = (order_key, reset_kw)
+            continue
+
+        expanded, cleared = _expand_single_declaration(prop, val)
+        for ck in cleared:
+            prev_c = resolved_ranked.get(ck)
+            if prev_c is not None and order_key >= prev_c[0]:
+                del resolved_ranked[ck]
+        for lh, lh_val in expanded.items():
+            prev = resolved_ranked.get(lh)
+            if prev is None or order_key >= prev[0]:
+                resolved_ranked[lh] = (order_key, lh_val)
+
+    return {k: (ok[0], v) for k, (ok, v) in resolved_ranked.items()}, node_vars
+
+
 def compute_raw_styles(
     tag: Tag | StyleNode, rules: list[tuple[str, dict[str, str]]]
 ) -> dict[str, str]:
@@ -2666,6 +3174,97 @@ def compute_state_styles(
             if decls_out:
                 result[state_key] = decls_out
     return result
+
+
+def compute_ranked_state_entries(
+    tag: Tag | StyleNode, rules: list[tuple[str, dict[str, str]]]
+) -> dict[str, list[tuple[CascadeRank, int, str, str]]]:
+    """Collect matched state-pseudo declarations with Cascade Level 5 ranks."""
+    node = _as_style_node(tag)
+    grouped: dict[str, list[tuple[CascadeRank, int, str, str]]] = {}
+    for index, rule in enumerate(rules):
+        selector, decls = rule[0], rule[1]
+        layer_idx = getattr(rule, "layer_index", None)
+        imp = getattr(rule, "important", frozenset())
+        stripped = selector.strip()
+        gh = _match_group_hover_selector(node, stripped)
+        if gh is not None:
+            eff_spec, _ = gh
+            for sub_idx, (prop, val) in enumerate(decls.items()):
+                rank = _cascade_rank(prop in imp, False, layer_idx, eff_spec, index)
+                grouped.setdefault("group-hover", []).append((rank, sub_idx, prop, val))
+            continue
+        for suffix, state_key in _STATE_PSEUDO_SUFFIXES:
+            if stripped.endswith(suffix):
+                base_sel = stripped[: -len(suffix)].strip()
+                if not base_sel:
+                    break
+                spec = _specificity(node, base_sel)
+                if spec is not None:
+                    eff_spec = (
+                        (spec[0], spec[1] + 1, spec[2])
+                        if state_key in ("hover", "focus")
+                        else spec
+                    )
+                    for sub_idx, (prop, val) in enumerate(decls.items()):
+                        rank = _cascade_rank(prop in imp, False, layer_idx, eff_spec, index)
+                        grouped.setdefault(state_key, []).append((rank, sub_idx, prop, val))
+                break
+    return grouped
+
+
+def compute_ranked_media_entries(
+    tag: Tag | StyleNode, media_rules: list[MediaRule]
+) -> list[tuple[str, CascadeRank, int, str, str]]:
+    """Collect matched non-state @media declarations with Cascade Level 5 ranks."""
+    if not media_rules:
+        return []
+    node = _as_style_node(tag)
+    out: list[tuple[str, CascadeRank, int, str, str]] = []
+    for index, mrule in enumerate(media_rules):
+        spec = _specificity(node, mrule.selector)
+        if spec is None:
+            continue
+        for sub_idx, (prop, val) in enumerate(mrule.declarations.items()):
+            rank = _cascade_rank(prop in mrule.important, False, mrule.layer_index, spec, index)
+            out.append((mrule.condition, rank, sub_idx, prop, val))
+    return out
+
+
+def compute_ranked_media_state_entries(
+    tag: Tag | StyleNode, media_rules: list[MediaRule]
+) -> list[tuple[str, str, CascadeRank, int, str, str]]:
+    """Collect matched @media-scoped interactive state declarations (condition, state_key, ...)."""
+    if not media_rules:
+        return []
+    node = _as_style_node(tag)
+    out: list[tuple[str, str, CascadeRank, int, str, str]] = []
+    for index, mrule in enumerate(media_rules):
+        stripped = mrule.selector.strip()
+        gh = _match_group_hover_selector(node, stripped)
+        if gh is not None:
+            eff_spec, _ = gh
+            for sub_idx, (prop, val) in enumerate(mrule.declarations.items()):
+                rank = _cascade_rank(prop in mrule.important, False, mrule.layer_index, eff_spec, index)
+                out.append((mrule.condition, "group-hover", rank, sub_idx, prop, val))
+            continue
+        for suffix, state_key in _STATE_PSEUDO_SUFFIXES:
+            if stripped.endswith(suffix):
+                base_sel = stripped[: -len(suffix)].strip()
+                if not base_sel:
+                    break
+                spec = _specificity(node, base_sel)
+                if spec is not None:
+                    eff_spec = (
+                        (spec[0], spec[1] + 1, spec[2])
+                        if state_key in ("hover", "focus")
+                        else spec
+                    )
+                    for sub_idx, (prop, val) in enumerate(mrule.declarations.items()):
+                        rank = _cascade_rank(prop in mrule.important, False, mrule.layer_index, eff_spec, index)
+                        out.append((mrule.condition, state_key, rank, sub_idx, prop, val))
+                break
+    return out
 
 
 def compute_media_styles(

@@ -20,13 +20,17 @@ from .ast import (
     _partition_surface_props,
 )
 from .context import ConverterProtocol, _ConvertContext
-from .expressions import lower_expr_as_string
+from .expressions import lower_expr, lower_expr_as_string
+from ..css import _fmt_px, media_condition_to_slint, parse_px
 from .styles import (
+    _RADIUS_PROPS,
     _apply_text_transform,
     _extract_primary_font,
     _merge_text_wrap_props,
     collect_attr_props,
     collect_css_props,
+    has_effective_surface,
+    strip_noop_surface_props,
     translate_responsive,
 )
 
@@ -70,10 +74,92 @@ def filter_widget_paint_props(
     return kept
 
 
+def _is_meaningful_widget_style(prop: str, val: str) -> bool:
+    low = val.strip().lower()
+    if prop in ("padding", "padding-top", "padding-right", "padding-bottom", "padding-left"):
+        return low not in _ZERO_VALUES
+    if prop in ("border-width", "border-top-width", "border-right-width", "border-bottom-width", "border-left-width"):
+        return low not in _ZERO_VALUES
+    if prop in _RADIUS_PROPS:
+        return low not in _ZERO_VALUES
+    if prop == "background":
+        return bool(low) and low not in ("transparent", "none")
+    if prop == "border-color":
+        return False
+    return True
+
+
+def _guarded_state_cond(
+    state_cond: str,
+    state_key: str,
+    prop_name: str,
+    node: IRNode,
+    ctx: _ConvertContext,
+) -> str:
+    guards = node.state_guards.get((state_key, prop_name), ())
+    if not guards:
+        return state_cond
+    parts: list[str] = []
+    for g in guards:
+        if isinstance(g, str):
+            sc = media_condition_to_slint(g)
+            if sc:
+                parts.append(f"!({sc})")
+        else:
+            gs, _ = lower_expr(g, ctx)
+            parts.append(f"!({gs})" if any(op in gs for op in ("&&", "||", "?", " ")) else f"!{gs}")
+    if not parts:
+        return state_cond
+    return " && ".join([*parts, state_cond])
+
+
+def _compose_state_expr(
+    base_expr: str,
+    state_cond: str,
+    prop_name: str,
+    node: IRNode,
+    ctx: _ConvertContext,
+    state_key: str = "hover",
+) -> str | None:
+    """Compose base expression with base state override, guards, and @media-scoped state rules."""
+    base_val = node.state_styles.get(state_key, {}).get(prop_name)
+    resp_matches = [
+        (media_condition_to_slint(raw_c), rsd[prop_name])
+        for raw_c, sk, rsd in node.responsive_state_styles
+        if sk == state_key and prop_name in rsd
+    ]
+    resp_matches = [(sc, v) for sc, v in resp_matches if sc is not None]
+    if base_val is None and not resp_matches:
+        return None
+    guarded = _guarded_state_cond(state_cond, state_key, prop_name, node, ctx)
+    expr = base_expr
+    if base_val is not None:
+        expr_w = f"({expr})" if "?" in expr else expr
+        expr = f"{guarded} ? {base_val} : {expr_w}"
+    for sc, rv in resp_matches:
+        expr_w = f"({expr})" if "?" in expr else expr
+        expr = f"(({sc}) && {guarded}) ? {rv} : {expr_w}"
+    return expr
+
+
+def _has_responsive_or_guarded_state(node: IRNode, state_key: str, prop_name: str) -> bool:
+    if node.state_guards.get((state_key, prop_name)):
+        return True
+    return any(
+        sk == state_key and prop_name in rsd
+        for _, sk, rsd in node.responsive_state_styles
+    )
+
+
 def has_widget_styling(node: IRNode) -> bool:
-    if any(k in _WIDGET_STYLE_TRIGGER_PROPS for k in node.styles):
+    if any(
+        k in _WIDGET_STYLE_TRIGGER_PROPS and _is_meaningful_widget_style(k, v)
+        for k, v in node.styles.items()
+    ):
         return True
     if any(k in node.state_styles for k in ("hover", "focus", "progress-bar", "progress-value")):
+        return True
+    if node.responsive_state_styles:
         return True
     for _, cond_styles in node.conditional_styles:
         if any(k in _WIDGET_STYLE_TRIGGER_PROPS for k in cond_styles):
@@ -191,17 +277,52 @@ def convert_styled_button(
         raw_label = _apply_text_transform(raw_label, node.styles.get("text-transform"))
         props.append(SlintProperty("text", raw_label, "string"))
 
-    hover_bg = node.state_styles.get("hover", {}).get("background")
+    hover_styles = node.state_styles.get("hover", {})
+    hover_bg = hover_styles.get("background")
+    complex_bg_hover = _has_responsive_or_guarded_state(node, "hover", "background")
+    base_bg_val = "transparent"
     for p in paint_props:
         if p.name == "background":
-            props.append(SlintProperty("normal-background", p.value, p.kind))
+            base_bg_val = str(p.value)
+            if complex_bg_hover:
+                bg_expr = _compose_state_expr(base_bg_val, "self.hovered", "background", node, ctx)
+                props.append(SlintProperty("normal-background", bg_expr or p.value, "raw"))
+            else:
+                props.append(SlintProperty("normal-background", p.value, p.kind))
+        elif p.name == "border-color":
+            bd_expr = _compose_state_expr(str(p.value), "self.hovered", "border-color", node, ctx)
+            if bd_expr is not None:
+                props.append(SlintProperty("border-color", bd_expr, "raw"))
+            else:
+                props.append(p)
         else:
             props.append(p)
-    if hover_bg:
+    if complex_bg_hover and not any(p.name == "normal-background" for p in props):
+        bg_expr = _compose_state_expr(base_bg_val, "self.hovered", "background", node, ctx)
+        if bg_expr is not None:
+            props.append(SlintProperty("normal-background", bg_expr, "raw"))
+    elif hover_bg and not complex_bg_hover:
         props.append(SlintProperty("hover-background", hover_bg, "raw"))
+    if not any(p.name == "border-color" for p in props):
+        bd_expr = _compose_state_expr("transparent", "self.hovered", "border-color", node, ctx)
+        if bd_expr is not None:
+            props.append(SlintProperty("border-color", bd_expr, "raw"))
 
     props.extend(extract_widget_padding_props(converter.registry, node, resp))
-    props.extend(extract_widget_text_props(converter.registry, node, resp, ctx))
+    text_props = extract_widget_text_props(converter.registry, node, resp, ctx)
+    replaced_tc = False
+    for i_t, tp in enumerate(text_props):
+        if tp.name == "text-color":
+            tc_expr = _compose_state_expr(str(tp.value), "self.hovered", "color", node, ctx)
+            if tc_expr is not None:
+                text_props[i_t] = SlintProperty("text-color", tc_expr, "raw")
+            replaced_tc = True
+            break
+    if not replaced_tc:
+        tc_expr = _compose_state_expr("#0f172a", "self.hovered", "color", node, ctx)
+        if tc_expr is not None:
+            text_props.append(SlintProperty("text-color", tc_expr, "raw"))
+    props.extend(text_props)
     return [SlintNode(element="WebButton", properties=props)]
 
 
@@ -306,9 +427,22 @@ def convert_simple_element(
         and node.children
         and any(not isinstance(c, IRNode) or c.role != "text_node" for c in node.children)
     ):
-        inner_children = converter._convert_children(
-            node, ctx, parent_layout="HorizontalLayout"
+        needs_group_hover = _has_group_hover_descendant(node)
+        btn_hover = node.state_styles.get("hover", {})
+        btn_ta_id = (
+            ctx.next_id("btn-ta")
+            if (needs_group_hover or btn_hover.get("background") or btn_hover.get("border-color"))
+            else None
         )
+        prev_gh = ctx.group_hover_ta_id
+        if btn_ta_id and needs_group_hover:
+            ctx.group_hover_ta_id = btn_ta_id
+        try:
+            inner_children = converter._convert_children(
+                node, ctx, parent_layout="HorizontalLayout"
+            )
+        finally:
+            ctx.group_hover_ta_id = prev_gh
         padding_props = [
             p
             for p in collect_css_props(converter.registry, node.styles, "layout", responsive=resp)
@@ -330,22 +464,46 @@ def convert_simple_element(
             children=inner_children,
         )
         wrapper_props, _ = _partition_surface_props(paint_props)
+        if btn_ta_id and btn_hover.get("background"):
+            h_bg = btn_hover["background"]
+            replaced_bg = False
+            for i_w, wp in enumerate(wrapper_props):
+                if wp.name == "background":
+                    b_bg = str(wp.value)
+                    b_wrap = f"({b_bg})" if "?" in b_bg else b_bg
+                    wrapper_props[i_w] = SlintProperty("background", f"{btn_ta_id}.has-hover ? {h_bg} : {b_wrap}", "raw")
+                    replaced_bg = True
+                    break
+            if not replaced_bg:
+                wrapper_props.insert(0, SlintProperty("background", f"{btn_ta_id}.has-hover ? {h_bg} : transparent", "raw"))
+        if btn_ta_id and btn_hover.get("border-color"):
+            h_bd = btn_hover["border-color"]
+            replaced_bd = False
+            for i_w, wp in enumerate(wrapper_props):
+                if wp.name == "border-color":
+                    b_bd = str(wp.value)
+                    b_wrap = f"({b_bd})" if "?" in b_bd else b_bd
+                    wrapper_props[i_w] = SlintProperty("border-color", f"{btn_ta_id}.has-hover ? {h_bd} : {b_wrap}", "raw")
+                    replaced_bd = True
+                    break
+            if not replaced_bd:
+                wrapper_props.append(SlintProperty("border-color", f"{btn_ta_id}.has-hover ? {h_bd} : transparent", "raw"))
         rect_children: list[SlintNode | SlintComment | SlintSlot] = [inner_layout]
-        if node.events.get("click"):
-            stmts = lower_actions(node.events["click"], ctx)
-            if stmts:
-                rect_children.append(
-                    SlintNode(
-                        element="TouchArea",
-                        properties=[SlintProperty("mouse-cursor", "pointer", "raw")],
-                        handlers=[
-                            SlintHandler(
-                                name="clicked",
-                                body=format_action_body(stmts),
-                            )
-                        ],
-                    )
+        click_actions = node.events.get("click")
+        stmts = lower_actions(click_actions, ctx) if click_actions else []
+        if stmts or btn_ta_id is not None:
+            rect_children.append(
+                SlintNode(
+                    element="TouchArea",
+                    node_id=btn_ta_id,
+                    properties=[SlintProperty("mouse-cursor", "pointer", "raw")],
+                    handlers=(
+                        [SlintHandler(name="clicked", body=format_action_body(stmts))]
+                        if stmts
+                        else []
+                    ),
                 )
+            )
         return [
             SlintNode(
                 element="Rectangle",
@@ -370,9 +528,25 @@ def convert_simple_element(
     _dyn_surface_keys = frozenset(
         {"background", "background-color", "border-color", "border-width", "border-radius"}
     )
-    has_surface = any(p.name in RECTANGLE_ONLY_PROPS for p in paint_props) or (
-        role == "text" and any(k.strip().lower() in _dyn_surface_keys for k in node.dynamic_styles)
+    has_dyn_surface = role == "text" and any(
+        k.strip().lower() in _dyn_surface_keys for k in node.dynamic_styles
     )
+    gh_surface_bg = node.state_styles.get("group-hover", {}).get("background") if ctx.group_hover_ta_id else None
+    has_surface = has_effective_surface(paint_props) or has_dyn_surface or bool(gh_surface_bg)
+    if not has_surface:
+        paint_props = strip_noop_surface_props(paint_props)
+
+    # Inline elements with display: flex/inline-flex/grid and element children
+    # (e.g. `<span class="flex items-center gap-2">`) need full container layout.
+    display_low = node.styles.get("display", "").strip().lower()
+    if (
+        role == "text"
+        and node.children
+        and node.dynamic_text is None
+        and display_low in ("flex", "inline-flex", "grid")
+        and any(not isinstance(c, IRNode) or c.role != "text_node" for c in node.children)
+    ):
+        return converter._convert_container(node, ctx, responsive=resp)
 
     if role == "text" and node.children and node.dynamic_text is None:
         inner_children = converter._convert_children(node, ctx)
@@ -386,6 +560,21 @@ def convert_simple_element(
         row_align = "center" if ta_raw == "center" else ("end" if ta_raw == "right" else "start")
         should_wrap = "max-width" in node.styles or len(inner_children) > 3
         if should_wrap:
+            # Drop standalone whitespace-only Text leaves between wrapped flex items
+            # and apply clean horizontal spacing + word-wrap on multi-word chunks.
+            cleaned_children: list[SlintNode | SlintComment | SlintSlot] = []
+            dropped_ws = False
+            for ch_node in inner_children:
+                if isinstance(ch_node, SlintNode) and ch_node.element == "Text":
+                    t_prop = next((p for p in ch_node.properties if p.name == "text"), None)
+                    if t_prop is not None and isinstance(t_prop.value, str) and t_prop.value.strip() == "":
+                        dropped_ws = True
+                        continue
+                    if t_prop is not None and isinstance(t_prop.value, str) and " " in t_prop.value.strip():
+                        if not any(p.name == "wrap" for p in ch_node.properties):
+                            ch_node.properties.append(SlintProperty("wrap", "word-wrap", "raw"))
+                cleaned_children.append(ch_node)
+            inner_children = cleaned_children
             row_props: list[SlintProperty] = [
                 SlintProperty("flex-direction", "row", "raw"),
                 SlintProperty("flex-wrap", "wrap", "raw"),
@@ -393,6 +582,9 @@ def convert_simple_element(
                 SlintProperty("cross-axis-alignment", "center", "raw"),
                 *padding_props,
             ]
+            if dropped_ws:
+                row_props.append(SlintProperty("spacing-horizontal", "4px", "raw"))
+                row_props.append(SlintProperty("spacing-vertical", "4px", "raw"))
             row_node = SlintNode(
                 element="FlexboxLayout",
                 properties=row_props,
@@ -408,8 +600,23 @@ def convert_simple_element(
                 ],
                 children=inner_children,
             )
+        # Clamp max-width without referencing parent.width inside Slint layouts (avoids binding loops).
+        raw_mw = node.styles.get("max-width")
+        if raw_mw and parse_px(raw_mw) is not None and not any(p.name == "width" for p in paint_props):
+            paint_props = [p for p in paint_props if p.name != "max-width"]
+            paint_props.append(SlintProperty("max-width", raw_mw, "raw"))
+            paint_props.append(SlintProperty("preferred-width", raw_mw, "raw"))
+            paint_props.append(SlintProperty("min-width", "0px", "raw"))
         if has_surface:
             wrapper_props, _ = _partition_surface_props(paint_props)
+            if gh_surface_bg:
+                bg_idx_r = next((i for i, p in enumerate(wrapper_props) if p.name == "background"), None)
+                base_bg_r = str(wrapper_props[bg_idx_r].value) if bg_idx_r is not None else "transparent"
+                expr_bg_r = f"{ctx.group_hover_ta_id}.has-hover ? {gh_surface_bg} : {base_bg_r}"
+                if bg_idx_r is not None:
+                    wrapper_props[bg_idx_r] = SlintProperty("background", expr_bg_r, "raw")
+                else:
+                    wrapper_props.insert(0, SlintProperty("background", expr_bg_r, "raw"))
             return [
                 SlintNode(
                     element="Rectangle",
@@ -423,6 +630,14 @@ def convert_simple_element(
 
     if role == "text" and has_surface:
         wrapper_props, remaining_paint = _partition_surface_props(paint_props)
+        if gh_surface_bg:
+            bg_idx_t = next((i for i, p in enumerate(wrapper_props) if p.name == "background"), None)
+            base_bg_t = str(wrapper_props[bg_idx_t].value) if bg_idx_t is not None else "transparent"
+            expr_bg_t = f"{ctx.group_hover_ta_id}.has-hover ? {gh_surface_bg} : {base_bg_t}"
+            if bg_idx_t is not None:
+                wrapper_props[bg_idx_t] = SlintProperty("background", expr_bg_t, "raw")
+            else:
+                wrapper_props.insert(0, SlintProperty("background", expr_bg_t, "raw"))
         if not node.text and node.dynamic_text is None:
             return [SlintNode(element="Rectangle", properties=wrapper_props)]
 
@@ -457,6 +672,24 @@ def convert_simple_element(
         )
         text_props, text_css = _merge_text_wrap_props(text_props, text_css)
         text_props.extend(text_css)
+        # Apply group-hover text color inside surface-wrapped text elements as well.
+        gh_color_s = node.state_styles.get("group-hover", {}).get("color")
+        if ctx.group_hover_ta_id and gh_color_s:
+            replaced_cs = False
+            for i_p, p_item in enumerate(text_props):
+                if p_item.name == "color":
+                    base_cs = str(p_item.value)
+                    base_cs_w = f"({base_cs})" if "?" in base_cs else base_cs
+                    text_props[i_p] = SlintProperty(
+                        "color", f"{ctx.group_hover_ta_id}.has-hover ? {gh_color_s} : {base_cs_w}", "raw"
+                    )
+                    replaced_cs = True
+                    break
+            if not replaced_cs:
+                base_cs = node.styles.get("color", "#0f172a")
+                text_props.append(
+                    SlintProperty("color", f"{ctx.group_hover_ta_id}.has-hover ? {gh_color_s} : {base_cs}", "raw")
+                )
 
         inner_node = SlintNode(element=element, properties=text_props)
         deco = node.styles.get("text-decoration", "").strip().lower()
@@ -479,6 +712,7 @@ def convert_simple_element(
             p
             for p in collect_css_props(converter.registry, node.styles, "layout", responsive=resp)
             if p.name in _PADDING_PROPS
+            and not (isinstance(p.value, str) and p.value.strip() in _ZERO_VALUES)
         ]
         if padding_props:
             inner_content: SlintNode = SlintNode(
@@ -499,13 +733,37 @@ def convert_simple_element(
 
     if element == "Image" and has_surface:
         wrapper_props, remaining_paint = _partition_surface_props(paint_props)
-        if not any(p.name == "clip" for p in wrapper_props):
+        # Only clip Image wrappers for rounded corners or explicit overflow: hidden;
+        # clipping purely for drop-shadow cuts off rotated image corners.
+        needs_clip = (
+            node.styles.get("overflow", "").strip().lower() == "hidden"
+            or any(
+                p.name in _RADIUS_PROPS and str(p.value).strip().lower() not in _ZERO_VALUES
+                for p in wrapper_props
+            )
+        )
+        if needs_clip and not any(p.name == "clip" for p in wrapper_props):
             wrapper_props.append(SlintProperty("clip", "true", "raw"))
 
-        img_props: list[SlintProperty] = []
-        for k, v in spec.get("props", {}).items():
-            img_props.append(SlintProperty(k, v, "raw"))
-        img_props.extend(collect_attr_props(node, spec.get("attr_map", {})))
+        # Preserve intrinsic aspect ratio when one CSS axis is definite and the other is auto.
+        attr_w_raw = node.attributes.get("width", "").strip()
+        attr_h_raw = node.attributes.get("height", "").strip()
+        attr_w = float(attr_w_raw) if re.match(r"^\d+(?:\.\d+)?$", attr_w_raw) else None
+        attr_h = float(attr_h_raw) if re.match(r"^\d+(?:\.\d+)?$", attr_h_raw) else None
+        wp_map = {p.name: str(p.value) for p in wrapper_props}
+        has_css_w = "width" in wp_map
+        has_css_h = "height" in wp_map
+        if attr_w and attr_h and attr_w > 0 and attr_h > 0:
+            if has_css_h and not has_css_w and (node.styles.get("width", "auto").strip().lower() == "auto"):
+                h_px = parse_px(wp_map["height"])
+                if h_px is not None:
+                    wrapper_props.append(SlintProperty("width", _fmt_px(h_px * (attr_w / attr_h)), "raw"))
+                    has_css_w = True
+            elif has_css_w and not has_css_h and (node.styles.get("height", "auto").strip().lower() == "auto"):
+                w_px = parse_px(wp_map["width"])
+                if w_px is not None:
+                    wrapper_props.append(SlintProperty("height", _fmt_px(w_px * (attr_h / attr_w)), "raw"))
+                    has_css_h = True
         for attr_dim in ("width", "height"):
             if (
                 attr_dim not in node.styles
@@ -516,7 +774,19 @@ def convert_simple_element(
                 wrapper_props.append(
                     SlintProperty(attr_dim, f"{node.attributes[attr_dim].strip()}px", "raw")
                 )
+
+        img_props: list[SlintProperty] = []
+        for k, v in spec.get("props", {}).items():
+            img_props.append(SlintProperty(k, v, "raw"))
+        img_props.extend(collect_attr_props(node, spec.get("attr_map", {})))
         img_props.extend(remaining_paint)
+        if any(p.name == "width" for p in wrapper_props) or any(p.name == "height" for p in wrapper_props):
+            if not any(p.name == "width" for p in img_props):
+                img_props.append(SlintProperty("width", "100%", "raw"))
+            if not any(p.name == "height" for p in img_props):
+                img_props.append(SlintProperty("height", "100%", "raw"))
+            if not any(p.name == "image-fit" for p in img_props):
+                img_props.append(SlintProperty("image-fit", "contain", "raw"))
 
         image_node = SlintNode(element="Image", properties=img_props)
         rotate_val = node.styles.get("rotate", "").strip()
@@ -576,10 +846,25 @@ def convert_simple_element(
     else:
         props.extend(collect_attr_props(node, spec.get("attr_map", {})))
     if element == "Image":
+        attr_w_raw = node.attributes.get("width", "").strip()
+        attr_h_raw = node.attributes.get("height", "").strip()
+        attr_w = float(attr_w_raw) if re.match(r"^\d+(?:\.\d+)?$", attr_w_raw) else None
+        attr_h = float(attr_h_raw) if re.match(r"^\d+(?:\.\d+)?$", attr_h_raw) else None
+        pp_map = {p.name: str(p.value) for p in paint_props}
+        if attr_w and attr_h and attr_w > 0 and attr_h > 0:
+            if "height" in pp_map and "width" not in pp_map and node.styles.get("width", "auto").strip().lower() == "auto":
+                h_px = parse_px(pp_map["height"])
+                if h_px is not None:
+                    props.append(SlintProperty("width", _fmt_px(h_px * (attr_w / attr_h)), "raw"))
+            elif "width" in pp_map and "height" not in pp_map and node.styles.get("height", "auto").strip().lower() == "auto":
+                w_px = parse_px(pp_map["width"])
+                if w_px is not None:
+                    props.append(SlintProperty("height", _fmt_px(w_px * (attr_h / attr_w)), "raw"))
         for attr_dim in ("width", "height"):
             if (
                 attr_dim not in node.styles
                 and not any(p.name == attr_dim for p in paint_props)
+                and not any(p.name == attr_dim for p in props)
                 and attr_dim in node.attributes
                 and re.match(r"^\d+(?:\.\d+)?$", node.attributes[attr_dim].strip())
             ):
@@ -683,9 +968,12 @@ def apply_hover_color(
     ta_id: str,
     hover_color: str,
     base_color: str,
+    *,
+    hover_expr_override: str | None = None,
+    node: IRNode | None = None,
+    ctx: _ConvertContext | None = None,
 ) -> None:
     """Bind hover text color on Text leaves inside a hovered link container."""
-    expr = f"{ta_id}.has-hover ? {hover_color} : {base_color}"
     for item in nodes:
         if not isinstance(item, SlintNode):
             continue
@@ -693,13 +981,55 @@ def apply_hover_color(
             replaced = False
             for i, prop in enumerate(item.properties):
                 if prop.name == "color":
-                    item.properties[i] = SlintProperty("color", expr, "raw")
+                    cur_v = str(prop.value)
+                    # Do not clobber a more specific group-hover binding already on the Text.
+                    if ".has-hover" in cur_v:
+                        replaced = True
+                        break
+                    if node is not None and ctx is not None:
+                        composed = _compose_state_expr(cur_v, f"{ta_id}.has-hover", "color", node, ctx)
+                        if composed is not None:
+                            item.properties[i] = SlintProperty("color", composed, "raw")
+                            replaced = True
+                            break
+                    cur_w = f"({cur_v})" if "?" in cur_v else cur_v
+                    item.properties[i] = SlintProperty(
+                        "color",
+                        hover_expr_override or f"{ta_id}.has-hover ? {hover_color} : {cur_w}",
+                        "raw",
+                    )
                     replaced = True
                     break
             if not replaced:
-                item.properties.append(SlintProperty("color", expr, "raw"))
-        elif item.element in ("HorizontalLayout", "VerticalLayout", "GridLayout"):
-            apply_hover_color(item.children, ta_id, hover_color, base_color)
+                if node is not None and ctx is not None:
+                    composed = _compose_state_expr(base_color, f"{ta_id}.has-hover", "color", node, ctx)
+                    if composed is not None:
+                        item.properties.append(SlintProperty("color", composed, "raw"))
+                        continue
+                item.properties.append(
+                    SlintProperty("color", hover_expr_override or f"{ta_id}.has-hover ? {hover_color} : {base_color}", "raw")
+                )
+        elif item.element in ("HorizontalLayout", "VerticalLayout", "GridLayout", "FlexboxLayout"):
+            apply_hover_color(
+                item.children,
+                ta_id,
+                hover_color,
+                base_color,
+                hover_expr_override=hover_expr_override,
+                node=node,
+                ctx=ctx,
+            )
+        elif item.element == "Rectangle":
+            if not any(isinstance(c, SlintNode) and c.element == "TouchArea" for c in item.children):
+                apply_hover_color(
+                    item.children,
+                    ta_id,
+                    hover_color,
+                    base_color,
+                    hover_expr_override=hover_expr_override,
+                    node=node,
+                    ctx=ctx,
+                )
 
 
 def _has_group_hover_descendant(node: IRNode) -> bool:
@@ -740,11 +1070,13 @@ def convert_link(
         {"background", "background-color", "border-color", "border-width", "border-radius"}
     )
     has_surface = (
-        any(p.name in RECTANGLE_ONLY_PROPS for p in paint_props)
+        has_effective_surface(paint_props)
         or bool(hover_bg)
         or bool(hover_border)
         or any(k.strip().lower() in _dyn_surface_keys for k in node.dynamic_styles)
     )
+    if not has_surface:
+        paint_props = strip_noop_surface_props(paint_props)
 
     # Build interior content: either nested flex/container children or a text leaf.
     if node.children:
@@ -758,7 +1090,7 @@ def convert_link(
         finally:
             ctx.group_hover_ta_id = prev_gh
         if ta_id and hover_color:
-            apply_hover_color(content_nodes, ta_id, hover_color, base_color)
+            apply_hover_color(content_nodes, ta_id, hover_color, base_color, node=node, ctx=ctx)
     else:
         if node.dynamic_text is not None:
             text_props: list[SlintProperty] = [
@@ -785,7 +1117,7 @@ def convert_link(
         text_props.extend(text_css)
         text_node = SlintNode(element="Text", properties=text_props)
         if ta_id and hover_color:
-            apply_hover_color([text_node], ta_id, hover_color, base_color)
+            apply_hover_color([text_node], ta_id, hover_color, base_color, node=node, ctx=ctx)
 
         padding_props = [
             p
@@ -814,7 +1146,7 @@ def convert_link(
                     base_bg = str(p.value)
                     bg_idx = i
                     break
-            hover_expr = f"{ta_id}.has-hover ? {hover_bg} : {base_bg}"
+            hover_expr = _compose_state_expr(base_bg, f"{ta_id}.has-hover", "background", node, ctx) or f"{ta_id}.has-hover ? {hover_bg} : {base_bg}"
             if bg_idx is not None:
                 wrapper_props[bg_idx] = SlintProperty("background", hover_expr, "raw")
             else:
@@ -827,7 +1159,7 @@ def convert_link(
                     base_bd = str(p.value)
                     bd_idx = i
                     break
-            hover_bd_expr = f"{ta_id}.has-hover ? {hover_border} : {base_bd}"
+            hover_bd_expr = _compose_state_expr(base_bd, f"{ta_id}.has-hover", "border-color", node, ctx) or f"{ta_id}.has-hover ? {hover_border} : {base_bd}"
             if bd_idx is not None:
                 wrapper_props[bd_idx] = SlintProperty("border-color", hover_bd_expr, "raw")
             else:

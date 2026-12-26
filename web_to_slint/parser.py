@@ -6,12 +6,19 @@ from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 from .css import (
     CSSPropertyDef,
+    CascadeRank,
     INHERITED_PROPERTIES,
     IRStyleNode,
     MediaRule,
+    _expand_single_declaration,
     apply_box_sizing,
     build_ir_style_node,
+    collapse_uniform_shorthands,
     compute_media_styles,
+    compute_ranked_entries,
+    compute_ranked_media_entries,
+    compute_ranked_media_state_entries,
+    compute_ranked_state_entries,
     compute_raw_styles,
     compute_state_styles,
     expand_shorthands,
@@ -20,6 +27,7 @@ from .css import (
     normalize_length_values,
     parse_css_with_media,
     parse_px,
+    resolve_and_expand_ranked,
     resolve_var_references,
 )
 from .ir import (
@@ -57,6 +65,374 @@ def _normalize_attributes(tag: Tag) -> dict[str, str]:
         else:
             attrs[key] = str(val)
     return attrs
+
+
+def _protected_style_keys(
+    responsive_styles: list[tuple[str, dict[str, str]]],
+    state_styles: dict[str, dict[str, str]],
+    responsive_state_styles: list[tuple[str, str, dict[str, str]]],
+    conditional_styles: list[tuple] | None = None,
+    dynamic_styles: dict | None = None,
+) -> set[str]:
+    prot: set[str] = set()
+    for _, rs in responsive_styles:
+        prot.update(rs.keys())
+    for sd in state_styles.values():
+        prot.update(sd.keys())
+    for _, _, rsd in responsive_state_styles:
+        prot.update(rsd.keys())
+    if conditional_styles:
+        for _, cs in conditional_styles:
+            prot.update(cs.keys())
+    if dynamic_styles:
+        prot.update(dynamic_styles.keys())
+    return prot
+
+
+def _resolve_node_styles_ranked(
+    defaults: dict[str, str],
+    entries: list[tuple[CascadeRank, int, str, str]],
+    inherited_styles: dict[str, str],
+    inherited_vars: dict[str, str],
+    root_font_size: float,
+    parent_font_size: float,
+    diagnostics: list[Diagnostic],
+    tag_name: str,
+    parent_styles: dict[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, str], float, dict[str, CascadeRank], dict[str, str]]:
+    """Resolve var(), expand shorthands in cascade order, merge defaults & inheritance.
+
+    Returns (final_styles, next_inherited_styles, current_font_size_px, base_ranks, node_vars).
+    """
+    var_warnings: list[str] = []
+    own_ranked, node_vars = resolve_and_expand_ranked(
+        entries, inherited_vars, warnings=var_warnings
+    )
+    for msg in var_warnings:
+        diagnostics.append(Diagnostic(level="warning", message=msg, tag=tag_name))
+
+    expanded_own = {k: v for k, (_, v) in own_ranked.items()}
+    base_ranks: dict[str, CascadeRank] = {k: r for k, (r, _) in own_ranked.items()}
+
+    # Build authored inherited map with inherit/initial handling.
+    merged_inherited: dict[str, str] = dict(inherited_styles)
+    for prop, val in expanded_own.items():
+        if prop in INHERITED_PROPERTIES:
+            low = val.strip().lower()
+            if low == "initial":
+                merged_inherited.pop(prop, None)
+            elif low == "inherit":
+                continue
+            else:
+                merged_inherited[prop] = val
+
+    # Expand defaults using the exact same single-declaration expander.
+    expanded_defaults: dict[str, str] = {}
+    for dp, dv in defaults.items():
+        d_exp, d_clr = _expand_single_declaration(dp, dv)
+        for ck in d_clr:
+            expanded_defaults.pop(ck, None)
+        expanded_defaults.update(d_exp)
+
+    combined: dict[str, str] = dict(expanded_defaults)
+    for prop, val in expanded_own.items():
+        low = val.strip().lower()
+        if low == "inherit":
+            if prop in inherited_styles:
+                combined[prop] = inherited_styles[prop]
+            elif parent_styles and prop in parent_styles:
+                combined[prop] = parent_styles[prop]
+            else:
+                combined.pop(prop, None)
+        elif low == "initial":
+            if prop in expanded_defaults:
+                combined[prop] = expanded_defaults[prop]
+            else:
+                combined.pop(prop, None)
+        else:
+            combined[prop] = val
+
+    # Inherit properties not explicitly set on this element (and not defaulted by element).
+    for prop, val in inherited_styles.items():
+        if prop in INHERITED_PROPERTIES and prop not in expanded_own and prop not in expanded_defaults:
+            combined[prop] = val
+
+    # Drop synthetic default gap on unstyled lists (list-style: none) and collapsed tables
+    # when the author did not explicitly declare gap/row-gap/column-gap.
+    if (
+        "gap" not in expanded_own
+        and "row-gap" not in expanded_own
+        and "column-gap" not in expanded_own
+    ):
+        list_style = (combined.get("list-style-type") or combined.get("list-style") or "").strip().lower()
+        if (
+            (tag_name in ("ul", "ol") and ("none" in list_style.split() or list_style == "none"))
+            or (tag_name == "table" and combined.get("border-collapse", "").strip().lower() == "collapse")
+        ):
+            combined.pop("gap", None)
+            combined.pop("row-gap", None)
+            combined.pop("column-gap", None)
+
+    # Compute current font size in px for em units.
+    current_fs = parent_font_size
+    if "font-size" in combined:
+        parsed_fs = parse_px(
+            combined["font-size"],
+            root_font_size=root_font_size,
+            ref_font_size=parent_font_size,
+        )
+        if parsed_fs is not None:
+            current_fs = parsed_fs
+
+    normalized = normalize_length_values(
+        combined,
+        root_font_size=root_font_size,
+        current_font_size=current_fs,
+        parent_font_size=parent_font_size,
+    )
+    final_styles = apply_box_sizing(normalized)
+    parent_color = (parent_styles or {}).get("color") or inherited_styles.get("color")
+    final_styles = normalize_css_colors(final_styles, current_color=parent_color)
+
+    # Fallback for background-clip: text + color: transparent so headlines remain visible.
+    clip_val = (
+        final_styles.get("background-clip")
+        or final_styles.get("-webkit-background-clip")
+        or ""
+    ).strip().lower()
+    if clip_val == "text" and "color" in final_styles and is_transparent_color(final_styles["color"]):
+        bg_val = final_styles.get("background", "")
+        stop_color: str | None = None
+        if bg_val.startswith("@linear-gradient(") or bg_val.startswith("@radial-gradient("):
+            inner = bg_val[bg_val.index("(") + 1 : -1]
+            parts = [p.strip() for p in inner.split(",")]
+            for part in parts[1:]:
+                tok = part.split()[0].strip() if part.split() else ""
+                if tok and not is_transparent_color(tok):
+                    stop_color = tok
+                    break
+        if stop_color:
+            final_styles["color"] = stop_color
+            final_styles.pop("background", None)
+            final_styles.pop("background-image", None)
+            diagnostics.append(
+                Diagnostic(
+                    level="info",
+                    message=(
+                        f"background-clip: text with transparent color on <{tag_name}> "
+                        f"approximated using solid gradient stop {stop_color}"
+                    ),
+                    tag=tag_name,
+                )
+            )
+        else:
+            final_styles.pop("color", None)
+            diagnostics.append(
+                Diagnostic(
+                    level="info",
+                    message=(
+                        f"background-clip: text with transparent color on <{tag_name}> "
+                        "dropped transparent color to keep text visible"
+                    ),
+                    tag=tag_name,
+                )
+            )
+
+    # Propagate resolved inherited values (for relative lengths like font-size in em).
+    next_inherited = dict(merged_inherited)
+    for prop in INHERITED_PROPERTIES:
+        if prop in next_inherited and prop in final_styles:
+            next_inherited[prop] = final_styles[prop]
+
+    return final_styles, next_inherited, current_fs, base_ranks, node_vars
+
+
+def _resolve_media_styles_ranked(
+    media_entries: list[tuple[str, CascadeRank, int, str, str]],
+    base_vars: dict[str, str],
+    base_ranks: dict[str, CascadeRank],
+    root_font_size: float,
+    current_font_size: float,
+    parent_font_size: float,
+    diagnostics: list[Diagnostic],
+    tag_name: str,
+    base_styles: dict[str, str] | None = None,
+    state_ranks: dict[str, dict[str, CascadeRank]] | None = None,
+    state_guards: dict[tuple[str, str], list] | None = None,
+) -> list[tuple[str, dict[str, str]]]:
+    """Resolve @media entries with shorthand-aware cascade, base-rank gating & overlap sorting."""
+    if not media_entries:
+        return []
+    cond_order: list[str] = []
+    by_cond: dict[str, list[tuple[CascadeRank, int, str, str]]] = {}
+    for cond, rank, sub_idx, prop, val in media_entries:
+        if cond not in by_cond:
+            cond_order.append(cond)
+            by_cond[cond] = []
+        by_cond[cond].append((rank, sub_idx, prop, val))
+
+    # Flatten surviving (rank, cond_idx, cond, prop, val) across all conditions so
+    # overlapping @media conditions are emitted in ascending Cascade Level 5 rank order.
+    surviving: list[tuple[CascadeRank, int, str, str, str]] = []
+    for cond_idx, cond in enumerate(cond_order):
+        var_warnings: list[str] = []
+        ranked_m, _ = resolve_and_expand_ranked(
+            by_cond[cond], base_vars, warnings=var_warnings
+        )
+        for msg in var_warnings:
+            diagnostics.append(Diagnostic(level="warning", message=msg, tag=tag_name))
+        if not ranked_m:
+            continue
+        raw_vals = {k: v for k, (_, v) in ranked_m.items()}
+        normalized = normalize_length_values(
+            raw_vals,
+            root_font_size=root_font_size,
+            current_font_size=current_font_size,
+            parent_font_size=parent_font_size,
+        )
+        final_media = apply_box_sizing(normalized, base_styles=base_styles)
+        final_media = normalize_css_colors(
+            final_media,
+            current_color=(base_styles or {}).get("color"),
+        )
+        for prop, val in final_media.items():
+            m_rank = ranked_m[prop][0] if prop in ranked_m else None
+            b_rank = base_ranks.get(prop)
+            if m_rank is not None and b_rank is not None and m_rank[:5] < b_rank[:5]:
+                continue
+            if m_rank is not None and state_ranks and state_guards is not None:
+                for sk in ("hover", "focus", "group-hover"):
+                    sr = state_ranks.get(sk, {}).get(prop)
+                    if sr is not None and m_rank[:5] > sr[:5]:
+                        guards = state_guards.setdefault((sk, prop), [])
+                        if cond not in guards:
+                            guards.append(cond)
+            sort_rank = m_rank if m_rank is not None else (0, 0, 1, 0, (0, 0, 0), 0)
+            surviving.append((sort_rank, cond_idx, cond, prop, val))
+
+    surviving.sort(key=lambda item: (item[0], item[1]))
+    resolved_list: list[tuple[str, dict[str, str]]] = []
+    for _, _, cond, prop, val in surviving:
+        if resolved_list and resolved_list[-1][0] == cond:
+            resolved_list[-1][1][prop] = val
+        else:
+            resolved_list.append((cond, {prop: val}))
+    return resolved_list
+
+
+def _resolve_state_styles_ranked_with_ranks(
+    state_entries: dict[str, list[tuple[CascadeRank, int, str, str]]],
+    base_vars: dict[str, str],
+    base_ranks: dict[str, CascadeRank],
+    root_font_size: float,
+    current_font_size: float,
+    parent_font_size: float,
+    diagnostics: list[Diagnostic],
+    tag_name: str,
+    base_styles: dict[str, str] | None = None,
+) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, CascadeRank]]]:
+    """Resolve interactive state styles merging state-local --* vars before var() substitution."""
+    resolved_states: dict[str, dict[str, str]] = {}
+    state_ranks: dict[str, dict[str, CascadeRank]] = {}
+    for state_key, entries in state_entries.items():
+        var_warnings: list[str] = []
+        ranked_s, _ = resolve_and_expand_ranked(
+            entries, base_vars, warnings=var_warnings
+        )
+        for msg in var_warnings:
+            diagnostics.append(Diagnostic(level="warning", message=msg, tag=tag_name))
+        if not ranked_s:
+            continue
+        is_interactive = state_key in ("hover", "focus", "group-hover")
+        filtered_vals: dict[str, str] = {}
+        sr_map: dict[str, CascadeRank] = {}
+        for prop, (s_rank, val) in ranked_s.items():
+            if is_interactive:
+                b_rank = base_ranks.get(prop)
+                if b_rank is not None and s_rank < b_rank:
+                    continue
+            filtered_vals[prop] = val
+            sr_map[prop] = s_rank
+        if not filtered_vals:
+            continue
+        normalized = normalize_length_values(
+            filtered_vals,
+            root_font_size=root_font_size,
+            current_font_size=current_font_size,
+            parent_font_size=parent_font_size,
+        )
+        if normalized:
+            normalized = normalize_css_colors(
+                normalized, current_color=(base_styles or {}).get("color")
+            )
+            normalized = collapse_uniform_shorthands(normalized)
+            resolved_states[state_key] = normalized
+            state_ranks[state_key] = sr_map
+    return resolved_states, state_ranks
+
+
+def _resolve_state_styles_ranked(
+    state_entries: dict[str, list[tuple[CascadeRank, int, str, str]]],
+    base_vars: dict[str, str],
+    base_ranks: dict[str, CascadeRank],
+    root_font_size: float,
+    current_font_size: float,
+    parent_font_size: float,
+    diagnostics: list[Diagnostic],
+    tag_name: str,
+    base_styles: dict[str, str] | None = None,
+) -> dict[str, dict[str, str]]:
+    resolved, _ = _resolve_state_styles_ranked_with_ranks(
+        state_entries,
+        base_vars,
+        base_ranks,
+        root_font_size,
+        current_font_size,
+        parent_font_size,
+        diagnostics,
+        tag_name,
+        base_styles=base_styles,
+    )
+    return resolved
+
+
+def _resolve_media_state_styles_ranked(
+    media_state_entries: list[tuple[str, str, CascadeRank, int, str, str]],
+    base_vars: dict[str, str],
+    base_ranks: dict[str, CascadeRank],
+    root_font_size: float,
+    current_font_size: float,
+    parent_font_size: float,
+    diagnostics: list[Diagnostic],
+    tag_name: str,
+    base_styles: dict[str, str] | None = None,
+) -> list[tuple[str, str, dict[str, str]]]:
+    if not media_state_entries:
+        return []
+    grouped: dict[tuple[str, str], list[tuple[CascadeRank, int, str, str]]] = {}
+    order: list[tuple[str, str]] = []
+    for cond, state_key, rank, sub_idx, prop, val in media_state_entries:
+        key = (cond, state_key)
+        if key not in grouped:
+            order.append(key)
+            grouped[key] = []
+        grouped[key].append((rank, sub_idx, prop, val))
+    out: list[tuple[str, str, dict[str, str]]] = []
+    for cond, state_key in order:
+        resolved = _resolve_state_styles_ranked(
+            {state_key: grouped[(cond, state_key)]},
+            base_vars=base_vars,
+            base_ranks=base_ranks,
+            root_font_size=root_font_size,
+            current_font_size=current_font_size,
+            parent_font_size=parent_font_size,
+            diagnostics=diagnostics,
+            tag_name=tag_name,
+            base_styles=base_styles,
+        )
+        if state_key in resolved:
+            out.append((cond, state_key, resolved[state_key]))
+    return out
 
 
 def _resolve_node_styles(
@@ -323,17 +699,12 @@ def _build_node(
     strategy = strategy_for_role(role)
     defaults = spec.get("defaults", {}) if spec else {}
 
-    raw_own = compute_raw_styles(tag, rules)
-    node_vars = dict(inherited_vars)
-    for prop, val in raw_own.items():
-        if prop.startswith("--"):
-            node_vars[prop] = val
-
-    styles, next_inherited, current_fs = _resolve_node_styles(
+    raw_entries = compute_ranked_entries(tag, rules)
+    styles, next_inherited, current_fs, base_ranks, node_vars = _resolve_node_styles_ranked(
         defaults=defaults,
-        raw_own=raw_own,
+        entries=raw_entries,
         inherited_styles=inherited_styles,
-        custom_vars=node_vars,
+        inherited_vars=inherited_vars,
         root_font_size=root_font_size,
         parent_font_size=parent_font_size,
         diagnostics=diagnostics,
@@ -341,10 +712,11 @@ def _build_node(
         parent_styles=parent_styles,
     )
 
-    raw_media = compute_media_styles(tag, media_rules)
-    responsive_styles = _resolve_media_styles(
-        raw_media=raw_media,
+    state_entries = compute_ranked_state_entries(tag, rules)
+    state_styles, state_ranks = _resolve_state_styles_ranked_with_ranks(
+        state_entries=state_entries,
         base_vars=node_vars,
+        base_ranks=base_ranks,
         root_font_size=root_font_size,
         current_font_size=current_fs,
         parent_font_size=parent_font_size,
@@ -353,16 +725,37 @@ def _build_node(
         base_styles=styles,
     )
 
-    raw_states = compute_state_styles(tag, rules)
-    state_styles = _resolve_state_styles(
-        raw_states=raw_states,
+    state_guards: dict[tuple[str, str], list] = {}
+    media_entries = compute_ranked_media_entries(tag, media_rules)
+    responsive_styles = _resolve_media_styles_ranked(
+        media_entries=media_entries,
         base_vars=node_vars,
+        base_ranks=base_ranks,
         root_font_size=root_font_size,
         current_font_size=current_fs,
         parent_font_size=parent_font_size,
         diagnostics=diagnostics,
         tag_name=tag.name,
+        base_styles=styles,
+        state_ranks=state_ranks,
+        state_guards=state_guards,
     )
+
+    media_state_entries = compute_ranked_media_state_entries(tag, media_rules)
+    responsive_state_styles = _resolve_media_state_styles_ranked(
+        media_state_entries=media_state_entries,
+        base_vars=node_vars,
+        base_ranks=base_ranks,
+        root_font_size=root_font_size,
+        current_font_size=current_fs,
+        parent_font_size=parent_font_size,
+        diagnostics=diagnostics,
+        tag_name=tag.name,
+        base_styles=styles,
+    )
+
+    prot = _protected_style_keys(responsive_styles, state_styles, responsive_state_styles)
+    styles = collapse_uniform_shorthands(styles, protected_keys=prot)
 
     preserve_ws = bool(spec and spec.get("preserve_whitespace", False))
     raw_text = tag.get_text()
@@ -441,6 +834,8 @@ def _build_node(
         children=children,
         responsive_styles=responsive_styles,
         state_styles=state_styles,
+        responsive_state_styles=responsive_state_styles,
+        state_guards=state_guards,
     )
 
 
@@ -746,29 +1141,24 @@ def _style_ir_subtree(
     spec = registry.get_element(node.tag)
     defaults = spec.get("defaults", {}) if spec else {}
 
-    raw_own = compute_raw_styles(style_node, rules)
-    node_vars = dict(inherited_vars)
-    for prop, val in raw_own.items():
-        if prop.startswith("--"):
-            node_vars[prop] = val
-
-    styles, next_inherited, current_fs = _resolve_node_styles(
+    raw_entries = compute_ranked_entries(style_node, rules)
+    styles, next_inherited, current_fs, base_ranks, node_vars = _resolve_node_styles_ranked(
         defaults=defaults,
-        raw_own=raw_own,
+        entries=raw_entries,
         inherited_styles=inherited_styles,
-        custom_vars=node_vars,
+        inherited_vars=inherited_vars,
         root_font_size=root_font_size,
         parent_font_size=parent_font_size,
         diagnostics=diagnostics,
         tag_name=node.tag,
         parent_styles=parent_styles,
     )
-    node.styles = styles
 
-    raw_media = compute_media_styles(style_node, media_rules)
-    node.responsive_styles = _resolve_media_styles(
-        raw_media=raw_media,
+    state_entries = compute_ranked_state_entries(style_node, rules)
+    node.state_styles, state_ranks = _resolve_state_styles_ranked_with_ranks(
+        state_entries=state_entries,
         base_vars=node_vars,
+        base_ranks=base_ranks,
         root_font_size=root_font_size,
         current_font_size=current_fs,
         parent_font_size=parent_font_size,
@@ -777,15 +1167,33 @@ def _style_ir_subtree(
         base_styles=styles,
     )
 
-    raw_states = compute_state_styles(style_node, rules)
-    node.state_styles = _resolve_state_styles(
-        raw_states=raw_states,
+    state_guards: dict[tuple[str, str], list] = {}
+    media_entries = compute_ranked_media_entries(style_node, media_rules)
+    node.responsive_styles = _resolve_media_styles_ranked(
+        media_entries=media_entries,
         base_vars=node_vars,
+        base_ranks=base_ranks,
         root_font_size=root_font_size,
         current_font_size=current_fs,
         parent_font_size=parent_font_size,
         diagnostics=diagnostics,
         tag_name=node.tag,
+        base_styles=styles,
+        state_ranks=state_ranks,
+        state_guards=state_guards,
+    )
+
+    media_state_entries = compute_ranked_media_state_entries(style_node, media_rules)
+    node.responsive_state_styles = _resolve_media_state_styles_ranked(
+        media_state_entries=media_state_entries,
+        base_vars=node_vars,
+        base_ranks=base_ranks,
+        root_font_size=root_font_size,
+        current_font_size=current_fs,
+        parent_font_size=parent_font_size,
+        diagnostics=diagnostics,
+        tag_name=node.tag,
+        base_styles=styles,
     )
 
     if node.dynamic_classes:
@@ -794,16 +1202,12 @@ def _style_ir_subtree(
             if not extra_cls:
                 continue
             alt_style_node = style_node.with_extra_classes(extra_cls)
-            alt_raw = compute_raw_styles(alt_style_node, rules)
-            alt_vars = dict(inherited_vars)
-            for prop, val in alt_raw.items():
-                if prop.startswith("--"):
-                    alt_vars[prop] = val
-            alt_styles, _, _ = _resolve_node_styles(
+            alt_entries = compute_ranked_entries(alt_style_node, rules)
+            alt_styles, _, _, alt_ranks, _ = _resolve_node_styles_ranked(
                 defaults=defaults,
-                raw_own=alt_raw,
+                entries=alt_entries,
                 inherited_styles=inherited_styles,
-                custom_vars=alt_vars,
+                inherited_vars=inherited_vars,
                 root_font_size=root_font_size,
                 parent_font_size=parent_font_size,
                 diagnostics=diagnostics,
@@ -813,7 +1217,24 @@ def _style_ir_subtree(
             diff = {k: v for k, v in alt_styles.items() if styles.get(k) != v}
             if diff:
                 conditional.append((cond_expr, diff))
+                for prop_k in diff:
+                    alt_r = alt_ranks.get(prop_k)
+                    h_r = state_ranks.get("hover", {}).get(prop_k)
+                    if alt_r is not None and h_r is not None and alt_r > h_r:
+                        guards = state_guards.setdefault(("hover", prop_k), [])
+                        if cond_expr not in guards:
+                            guards.append(cond_expr)
         node.conditional_styles = conditional
+    node.state_guards = state_guards
+
+    prot = _protected_style_keys(
+        node.responsive_styles,
+        node.state_styles,
+        node.responsive_state_styles,
+        node.conditional_styles,
+        node.dynamic_styles,
+    )
+    node.styles = collapse_uniform_shorthands(styles, protected_keys=prot)
 
     child_vars = _child_vars_for_property_defs(node_vars, property_defs)
     _style_ir_children(
@@ -929,17 +1350,12 @@ def resolve_dynamic_classes_on_ir(
         anc_toggles = ancestor_toggles or []
 
         # Compute base vars/font size with existing styles first.
-        raw_own = compute_raw_styles(s_node, rules)
-        node_vars = dict(inherited_vars)
-        for prop, val in raw_own.items():
-            if prop.startswith("--"):
-                node_vars[prop] = val
-
-        cur_styles, next_inherited, current_fs = _resolve_node_styles(
+        cur_entries = compute_ranked_entries(s_node, rules)
+        cur_styles, next_inherited, current_fs, _, node_vars = _resolve_node_styles_ranked(
             defaults=defaults,
-            raw_own=raw_own,
+            entries=cur_entries,
             inherited_styles=inherited_styles,
-            custom_vars=node_vars,
+            inherited_vars=inherited_vars,
             root_font_size=root_font_size,
             parent_font_size=parent_fs,
             diagnostics=[],
@@ -956,37 +1372,43 @@ def resolve_dynamic_classes_on_ir(
             ]
             all_toggled = {c for _, cl in toggled_entries for c in cl}
             base_s_node = s_node.with_class_overrides(added=(), removed=all_toggled)
-            base_raw = compute_raw_styles(base_s_node, rules)
-            base_vars = dict(inherited_vars)
-            for prop, val in base_raw.items():
-                if prop.startswith("--"):
-                    base_vars[prop] = val
-            base_styles, base_next_inherited, base_fs = _resolve_node_styles(
+            base_entries = compute_ranked_entries(base_s_node, rules)
+            base_styles, base_next_inherited, base_fs, base_ranks_dyn, base_vars_dyn = _resolve_node_styles_ranked(
                 defaults=defaults,
-                raw_own=base_raw,
+                entries=base_entries,
                 inherited_styles=inherited_styles,
-                custom_vars=base_vars,
+                inherited_vars=inherited_vars,
                 root_font_size=root_font_size,
                 parent_font_size=parent_fs,
                 diagnostics=ir_doc.diagnostics,
                 tag_name=node.tag,
                 parent_styles=parent_styles,
             )
+            # Recompute state_styles on base (untoggled) classes so hover rank checks stay accurate.
+            base_state_entries = compute_ranked_state_entries(base_s_node, rules)
+            base_states, base_state_ranks = _resolve_state_styles_ranked_with_ranks(
+                state_entries=base_state_entries,
+                base_vars=base_vars_dyn,
+                base_ranks=base_ranks_dyn,
+                root_font_size=root_font_size,
+                current_font_size=base_fs,
+                parent_font_size=parent_fs,
+                diagnostics=[],
+                tag_name=node.tag,
+                base_styles=base_styles,
+            )
+            node.state_styles = base_states
 
-            # Evaluate each single toggle diff first to check for property overlap.
+            # Evaluate each single toggle diff first to check for property overlap & hover guards.
             per_toggle_diffs: list[dict[str, str]] = []
-            for _, cls_list in toggled_entries:
+            for cond_expr_t, cls_list in toggled_entries:
                 alt_node = base_s_node.with_class_overrides(added=cls_list)
-                alt_raw = compute_raw_styles(alt_node, rules)
-                alt_vars = dict(inherited_vars)
-                for prop, val in alt_raw.items():
-                    if prop.startswith("--"):
-                        alt_vars[prop] = val
-                alt_styles, _, _ = _resolve_node_styles(
+                alt_entries = compute_ranked_entries(alt_node, rules)
+                alt_styles, _, _, alt_ranks, _ = _resolve_node_styles_ranked(
                     defaults=defaults,
-                    raw_own=alt_raw,
+                    entries=alt_entries,
                     inherited_styles=inherited_styles,
-                    custom_vars=alt_vars,
+                    inherited_vars=inherited_vars,
                     root_font_size=root_font_size,
                     parent_font_size=parent_fs,
                     diagnostics=[],
@@ -998,6 +1420,13 @@ def resolve_dynamic_classes_on_ir(
                     for k, v in alt_styles.items()
                     if base_styles.get(k) != v
                 }
+                for prop_k in diff:
+                    alt_r = alt_ranks.get(prop_k)
+                    h_r = base_state_ranks.get("hover", {}).get(prop_k)
+                    if alt_r is not None and h_r is not None and alt_r > h_r:
+                        guards = node.state_guards.setdefault(("hover", prop_k), [])
+                        if cond_expr_t not in guards:
+                            guards.append(cond_expr_t)
                 per_toggle_diffs.append(diff)
 
             # Check whether any property is touched by >1 dynamic class entry.
@@ -1020,7 +1449,6 @@ def resolve_dynamic_classes_on_ir(
                         has_combo_selector = True
                         break
 
-            node.styles = base_styles
             cur_styles = base_styles
             next_inherited = base_next_inherited
             current_fs = base_fs
@@ -1066,16 +1494,12 @@ def resolve_dynamic_classes_on_ir(
                         for combo in combinations(rel_idxs, size):
                             added = [c for idx in combo for c in toggled_entries[idx][1]]
                             alt_node = base_s_node.with_class_overrides(added=added)
-                            alt_raw = compute_raw_styles(alt_node, rules)
-                            alt_vars = dict(inherited_vars)
-                            for pk, pv in alt_raw.items():
-                                if pk.startswith("--"):
-                                    alt_vars[pk] = pv
-                            alt_styles, _, _ = _resolve_node_styles(
+                            alt_entries = compute_ranked_entries(alt_node, rules)
+                            alt_styles, _, _, _, _ = _resolve_node_styles_ranked(
                                 defaults=defaults,
-                                raw_own=alt_raw,
+                                entries=alt_entries,
                                 inherited_styles=inherited_styles,
-                                custom_vars=alt_vars,
+                                inherited_vars=inherited_vars,
                                 root_font_size=root_font_size,
                                 parent_font_size=parent_fs,
                                 diagnostics=[],
@@ -1114,6 +1538,15 @@ def resolve_dynamic_classes_on_ir(
             # Preserve any non-class conditional styles (e.g. from style.display toggling).
             existing_non_class = list(node.conditional_styles)
             node.conditional_styles = [*new_cond_styles, *existing_non_class]
+            prot = _protected_style_keys(
+                node.responsive_styles,
+                node.state_styles,
+                node.responsive_state_styles,
+                node.conditional_styles,
+                node.dynamic_styles,
+            )
+            node.styles = collapse_uniform_shorthands(base_styles, protected_keys=prot)
+            cur_styles = node.styles
 
         # Handle descendant selectors driven by an ancestor's toggled class (e.g., `.nav-link.active .nav-dot`).
         if anc_toggles and not node.dynamic_classes:

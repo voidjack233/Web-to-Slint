@@ -63,6 +63,8 @@ _COLOR_PROPERTIES: frozenset[str] = frozenset(
         "border-left-color",
         "outline-color",
         "drop-shadow-color",
+        "box-shadow",
+        "filter",
         "scrollbar-color",
         "fill",
         "stroke",

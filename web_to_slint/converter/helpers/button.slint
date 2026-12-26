@@ -10,6 +10,7 @@ component WebButton inherits Rectangle {
     in property <length> pad-right: 0px;
     in property <length> pad-bottom: 0px;
     in property <length> pad-left: 0px;
+    out property <bool> hovered <=> ta.has-hover;
     callback clicked;
 
     background: ta.has-hover ? root.hover-background : root.normal-background;

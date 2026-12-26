@@ -341,6 +341,8 @@ class IRNode:
     children: list[IRChild] = field(default_factory=list)
     responsive_styles: list[tuple[str, dict[str, str]]] = field(default_factory=list)
     state_styles: dict[str, dict[str, str]] = field(default_factory=dict)
+    responsive_state_styles: list[tuple[str, str, dict[str, str]]] = field(default_factory=list)
+    state_guards: dict[tuple[str, str], list[str | IRExpr]] = field(default_factory=dict)
     dynamic_text: IRExpr | None = None
     dynamic_attributes: dict[str, IRExpr] = field(default_factory=dict)
     dynamic_classes: list[tuple[IRExpr, list[str]]] = field(default_factory=list)
