@@ -5,14 +5,20 @@ from typing import Any
 from ..css import parse_px
 from ..ir import (
     IRAction,
+    IRAssignTarget,
     IRBinaryExpr,
     IRCallExpr,
     IRExpr,
+    IRFieldAccessExpr,
     IRIfAction,
     IRIndexExpr,
+    IRLetAction,
+    IRListLiteralExpr,
     IRLiteralExpr,
     IRNode,
+    IRSetFieldAction,
     IRSetStateAction,
+    IRStructLiteralExpr,
     IRTemplateExpr,
     IRTernaryExpr,
     IRType,
@@ -37,6 +43,7 @@ from .script_ast import (
     JSArrowFunc,
     JSAssignExpr,
     JSCallExpr,
+    JSDestructVarDecl,
     JSExpr,
     JSExprStmt,
     JSForOfStmt,
@@ -54,6 +61,7 @@ from .script_ast import (
     JSVarDecl,
     SourceSpan,
 )
+from .struct_types import bind_destructuring_pattern
 
 # CSS camelCase DOM style property -> canonical kebab-case CSS property name
 DOM_STYLE_PROP_MAP: dict[str, str] = {
@@ -99,7 +107,95 @@ def _collect_state_deps(expr: IRExpr) -> set[str]:
     elif isinstance(expr, IRIndexExpr):
         deps.update(_collect_state_deps(expr.target))
         deps.update(_collect_state_deps(expr.index))
+    elif isinstance(expr, IRFieldAccessExpr):
+        deps.update(_collect_state_deps(expr.target))
+    elif isinstance(expr, IRStructLiteralExpr):
+        for v in expr.fields.values():
+            deps.update(_collect_state_deps(v))
+    elif isinstance(expr, IRListLiteralExpr):
+        for item in expr.items:
+            deps.update(_collect_state_deps(item))
     return deps
+
+
+def _resolve_state_assign_target(
+    expr: JSExpr,
+    env: JSLoweringEnv,
+    span: SourceSpan,
+) -> tuple[IRAssignTarget, IRType, str] | None:
+    """Resolve a mutable state field/index chain (e.g., `user.meta.role` or `items[i].done`)."""
+    if isinstance(expr, JSIdent):
+        if expr.name in env.const_vars or expr.name in env.static_values:
+            env.diag(
+                "warning",
+                f"cannot mutate fields of const variable '{expr.name}'; declare with 'let' for mutable state",
+                span,
+            )
+            return None
+        if expr.name in env.state_vars:
+            return IRVarRefExpr("state", expr.name), env.state_vars[expr.name], expr.name
+        return None
+    if isinstance(expr, JSMemberExpr) and not expr.computed:
+        base = _resolve_state_assign_target(expr.obj, env, span)
+        if base is None:
+            return None
+        base_target, base_t, root_name = base
+        if base_t.kind != "struct" or not base_t.struct_name or env.struct_registry is None:
+            env.diag(
+                "warning",
+                f"cannot assign property '.{expr.prop}' on non-struct target of type '{base_t.kind}'",
+                span,
+            )
+            return None
+        fld_t = env.struct_registry.field_type(base_t.struct_name, expr.prop)
+        if fld_t is None:
+            env.diag(
+                "warning",
+                f"unknown property '.{expr.prop}' on struct '{base_t.struct_name}'",
+                span,
+            )
+            return None
+        if isinstance(base_target, IRVarRefExpr):
+            return (
+                IRVarRefExpr(base_target.scope, base_target.name, base_target.field_path + (expr.prop,)),
+                fld_t,
+                root_name,
+            )
+        return IRFieldAccessExpr(base_target, expr.prop), fld_t, root_name
+    if isinstance(expr, JSMemberExpr) and expr.computed and expr.index_expr is not None:
+        base = _resolve_state_assign_target(expr.obj, env, span)
+        if base is None:
+            return None
+        base_target, base_t, root_name = base
+        if base_t.kind != "list" or base_t.element_type is None or base_t.element_type.kind == "unknown":
+            env.diag(
+                "warning",
+                f"cannot index non-list target of type '{base_t.kind}'",
+                span,
+            )
+            return None
+        idx_ir, idx_t = lower_js_expr(expr.index_expr, env)
+        if contains_unsupported(idx_ir) or idx_t.kind not in ("int", "float"):
+            return None
+        if isinstance(idx_ir, IRLiteralExpr) and isinstance(idx_ir.value, (int, float)) and idx_ir.value < 0:
+            env.diag(
+                "warning",
+                "negative array index returns undefined in JavaScript and is not supported in Slint",
+                span,
+            )
+            return None
+        return IRIndexExpr(base_target, idx_ir), base_t.element_type, root_name
+    return None
+
+
+def _eval_static_default(de: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any, IRExpr | None, IRType]:
+    ok, val = try_eval_static(de, env)
+    if not ok:
+        return False, None, None, IRType.unknown()
+    sc = _static_to_ir(val)
+    if sc is not None and val is not None:
+        return True, val, sc[0], sc[1]
+    return True, val, None, IRType.unknown()
 
 
 def _substitute_stmt(stmt: JSStmt, param_map: dict[str, JSExpr]) -> JSStmt:
@@ -108,6 +204,13 @@ def _substitute_stmt(stmt: JSStmt, param_map: dict[str, JSExpr]) -> JSStmt:
             stmt.kind,
             stmt.name,
             _substitute_expr(stmt.init, param_map) if stmt.init is not None else None,
+            stmt.span,
+        )
+    if isinstance(stmt, JSDestructVarDecl):
+        return JSDestructVarDecl(
+            stmt.kind,
+            stmt.pattern,
+            _substitute_expr(stmt.init, param_map),
             stmt.span,
         )
     if isinstance(stmt, JSExprStmt):
@@ -633,7 +736,47 @@ def _lower_call_in_stmts(
         env.dom_refs.pop(p_name, None)
         env.dom_list_refs.pop(p_name, None)
         env.functions.pop(p_name, None)
-    for p_name, kind, payload in param_bindings:
+    for p_idx, (p_name, kind, payload) in enumerate(param_bindings):
+        if fn.param_patterns:
+            pat_map = dict(fn.param_patterns)
+            if p_idx in pat_map:
+                if kind == "static":
+                    bs, ok = bind_destructuring_pattern(
+                        pat_map[p_idx],
+                        IRLiteralExpr(None, IRType.unknown()),
+                        IRType.unknown(),
+                        env.struct_registry,
+                        env.diag,
+                        span,
+                        static_source=payload,
+                        has_static=True,
+                        eval_default_fn=lambda de: _eval_static_default(de, env),
+                    )
+                elif kind == "ir":
+                    bs, ok = bind_destructuring_pattern(
+                        pat_map[p_idx],
+                        payload[0],
+                        payload[1],
+                        env.struct_registry,
+                        env.diag,
+                        span,
+                        eval_default_fn=lambda de: _eval_static_default(de, env),
+                    )
+                else:
+                    bs, ok = [], False
+                if ok:
+                    for b_nm, b_ir, b_t, b_sv, b_is_st in bs:
+                        env.dom_refs.pop(b_nm, None)
+                        env.dom_list_refs.pop(b_nm, None)
+                        if b_is_st:
+                            env.static_values[b_nm] = b_sv
+                            if b_t.kind != "unknown":
+                                env.local_exprs[b_nm] = (b_ir, b_t)
+                                env.local_mutated_deps[b_nm] = set()
+                        else:
+                            env.local_exprs[b_nm] = (b_ir, b_t)
+                            env.local_mutated_deps[b_nm] = _collect_state_deps(b_ir)
+                continue
         if kind == "dom":
             env.dom_refs[p_name] = payload
         elif kind == "dom_list":
@@ -848,6 +991,8 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                     )
                     env.local_mutated_deps.pop(local_name, None)
 
+    snap_counter = 0
+
     try:
         # Hoist nested function declarations within this block.
         for s in stmts:
@@ -861,6 +1006,77 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
             idx += 1
 
             if isinstance(stmt, JSFuncDecl):
+                continue
+
+            if isinstance(stmt, JSDestructVarDecl):
+                st_ok, st_val = try_eval_static(stmt.init, env)
+                use_static = st_ok and isinstance(st_val, (dict, list)) and not (
+                    isinstance(stmt.init, JSIdent)
+                    and (
+                        stmt.init.name in env.local_exprs
+                        or stmt.init.name in env.state_vars
+                        or stmt.init.name in env.const_vars
+                    )
+                )
+                if use_static:
+                    src_ir: IRExpr = IRLiteralExpr(None, IRType.unknown())
+                    src_t = IRType.unknown()
+                else:
+                    raw_ir, src_t = lower_js_expr(stmt.init, env)
+                    if contains_unsupported(raw_ir):
+                        actions.append(
+                            IRUnsupportedAction(
+                                "destructuring",
+                                "unsupported destructuring initializer",
+                                reported=True,
+                            )
+                        )
+                        continue
+                    # Snapshot non-trivial RHS via IRLetAction so later mutations don't alias reads.
+                    if isinstance(raw_ir, IRLiteralExpr):
+                        src_ir = raw_ir
+                    else:
+                        snap_counter += 1
+                        tmp_nm = f"__destruct_{snap_counter}"
+                        actions.append(IRLetAction(tmp_nm, src_t, raw_ir))
+                        src_ir = IRVarRefExpr("local", tmp_nm)
+                bindings, ok = bind_destructuring_pattern(
+                    stmt.pattern,
+                    src_ir,
+                    src_t,
+                    env.struct_registry,
+                    env.diag,
+                    stmt.span,
+                    static_source=st_val,
+                    has_static=use_static,
+                    eval_default_fn=lambda de: _eval_static_default(de, env),
+                )
+                if not ok:
+                    actions.append(
+                        IRUnsupportedAction(
+                            "destructuring",
+                            "unsupported destructuring pattern",
+                            reported=True,
+                        )
+                    )
+                    continue
+                for b_nm, b_ir, b_t, b_sv, b_is_st in bindings:
+                    env.local_exprs.pop(b_nm, None)
+                    env.local_mutated_deps.pop(b_nm, None)
+                    env.static_values.pop(b_nm, None)
+                    env.local_dict_lookups.pop(b_nm, None)
+                    env.unsupported_locals.discard(b_nm)
+                    env.dom_refs.pop(b_nm, None)
+                    env.dom_list_refs.pop(b_nm, None)
+                    env.functions.pop(b_nm, None)
+                    if b_is_st:
+                        env.static_values[b_nm] = b_sv
+                        if b_t.kind != "unknown":
+                            env.local_exprs[b_nm] = (b_ir, b_t)
+                            env.local_mutated_deps[b_nm] = set()
+                    else:
+                        env.local_exprs[b_nm] = (b_ir, b_t)
+                        env.local_mutated_deps[b_nm] = set()
                 continue
 
             if isinstance(stmt, JSVarDecl):
@@ -1004,7 +1220,12 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                             )
                             continue
                         _promote_locals_depending_on(left.name)
-                        rhs_ir, rhs_t = lower_js_expr(expr.right, env)
+                        rhs_ir, rhs_t = lower_js_expr(
+                            expr.right,
+                            env,
+                            expected_type=env.state_vars[left.name],
+                            struct_hint=left.name,
+                        )
                         if contains_unsupported(rhs_ir):
                             actions.append(
                                 IRUnsupportedAction(
@@ -1123,6 +1344,34 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                         )
                         continue
 
+                    # Structured state field / indexed element mutation (e.g., user.meta.role = ...).
+                    if isinstance(left, JSMemberExpr):
+                        target_info = _resolve_state_assign_target(left, env, stmt.span)
+                        if target_info is not None:
+                            target_ir, target_t, root_state = target_info
+                            _promote_locals_depending_on(root_state)
+                            rhs_ir, _ = lower_js_expr(
+                                expr.right,
+                                env,
+                                expected_type=target_t,
+                            )
+                            if contains_unsupported(rhs_ir):
+                                actions.append(
+                                    IRUnsupportedAction(
+                                        "field assignment",
+                                        "unsupported assignment value",
+                                        reported=True,
+                                    )
+                                )
+                                continue
+                            if expr.op == "=":
+                                val_ir = rhs_ir
+                            else:
+                                bin_op = expr.op[0]
+                                val_ir = IRBinaryExpr(bin_op, target_ir, rhs_ir)  # type: ignore[arg-type]
+                            actions.append(IRSetFieldAction(target_ir, val_ir))
+                            continue
+
                     env.diag(
                         "warning",
                         "unsupported assignment target in JavaScript action",
@@ -1152,6 +1401,24 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                             )
                         )
                         continue
+                    if isinstance(expr.arg, JSMemberExpr):
+                        target_info = _resolve_state_assign_target(expr.arg, env, stmt.span)
+                        if target_info is not None:
+                            target_ir, target_t, root_state = target_info
+                            if target_t.kind in ("int", "float"):
+                                _promote_locals_depending_on(root_state)
+                                bin_op = "+" if expr.op == "++" else "-"
+                                actions.append(
+                                    IRSetFieldAction(
+                                        target_ir,
+                                        IRBinaryExpr(
+                                            bin_op,
+                                            target_ir,
+                                            IRLiteralExpr(1, IRType.int()),
+                                        ),  # type: ignore[arg-type]
+                                    )
+                                )
+                                continue
                     env.diag(
                         "warning",
                         f"unsupported update expression '{expr.op}'",

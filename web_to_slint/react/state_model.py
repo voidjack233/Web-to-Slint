@@ -7,8 +7,10 @@ from ..ir import (
     Diagnostic,
     IRAction,
     IRBinaryExpr,
+    IRCallExpr,
     IREmitCallbackAction,
     IRExpr,
+    IRFieldAccessExpr,
     IRIfAction,
     IRIndexExpr,
     IRListLiteralExpr,
@@ -36,6 +38,7 @@ from ..javascript.script_ast import (
     JSAssignExpr,
     JSBinaryExpr,
     JSCallExpr,
+    JSDestructVarDecl,
     JSExpr,
     JSExprStmt,
     JSFuncDecl,
@@ -45,6 +48,7 @@ from ..javascript.script_ast import (
     JSMemberExpr,
     JSObjectLiteral,
     JSReturnStmt,
+    JSSpreadElement,
     JSStmt,
     JSTemplateLiteral,
     JSTernaryExpr,
@@ -55,13 +59,36 @@ from ..javascript.script_ast import (
     JSVarDecl,
     SourceSpan,
 )
+from ..javascript.struct_types import bind_destructuring_pattern
+
+
+def _apply_field_path_to_expr(base: IRExpr, field_path: tuple[str, ...]) -> IRExpr:
+    cur = base
+    for fld in field_path:
+        if isinstance(cur, IRStructLiteralExpr) and fld in cur.fields:
+            cur = cur.fields[fld]
+        elif isinstance(cur, IRVarRefExpr):
+            cur = IRVarRefExpr(cur.scope, cur.name, cur.field_path + (fld,))
+        else:
+            cur = IRFieldAccessExpr(cur, fld)
+    return cur
 
 
 def _substitute_state_ref(expr: IRExpr, old_name: str, new_expr: IRExpr) -> IRExpr:
     if isinstance(expr, IRVarRefExpr):
-        if expr.scope == "state" and expr.name == old_name and not expr.field_path:
-            return new_expr
+        if expr.scope == "state" and expr.name == old_name:
+            if not expr.field_path:
+                return new_expr
+            return _apply_field_path_to_expr(new_expr, expr.field_path)
         return expr
+    if isinstance(expr, IRFieldAccessExpr):
+        sub_t = _substitute_state_ref(expr.target, old_name, new_expr)
+        return _apply_field_path_to_expr(sub_t, (expr.field,))
+    if isinstance(expr, IRCallExpr):
+        return IRCallExpr(
+            expr.callee,
+            [_substitute_state_ref(a, old_name, new_expr) for a in expr.args],
+        )
     if isinstance(expr, IRUnaryExpr):
         return IRUnaryExpr(expr.op, _substitute_state_ref(expr.operand, old_name, new_expr))
     if isinstance(expr, IRBinaryExpr):
@@ -121,6 +148,11 @@ def _collect_state_refs(expr: IRExpr, out: set[str]) -> None:
     elif isinstance(expr, IRIndexExpr):
         _collect_state_refs(expr.target, out)
         _collect_state_refs(expr.index, out)
+    elif isinstance(expr, IRFieldAccessExpr):
+        _collect_state_refs(expr.target, out)
+    elif isinstance(expr, IRCallExpr):
+        for a in expr.args:
+            _collect_state_refs(a, out)
     elif isinstance(expr, IRListLiteralExpr):
         for it in expr.items:
             _collect_state_refs(it, out)
@@ -131,9 +163,19 @@ def _collect_state_refs(expr: IRExpr, out: set[str]) -> None:
 
 def _substitute_prop_ref(expr: IRExpr, prop_name: str, new_expr: IRExpr) -> IRExpr:
     if isinstance(expr, IRVarRefExpr):
-        if expr.scope == "prop" and expr.name == prop_name and not expr.field_path:
-            return new_expr
+        if expr.scope == "prop" and expr.name == prop_name:
+            if not expr.field_path:
+                return new_expr
+            return _apply_field_path_to_expr(new_expr, expr.field_path)
         return expr
+    if isinstance(expr, IRFieldAccessExpr):
+        sub_t = _substitute_prop_ref(expr.target, prop_name, new_expr)
+        return _apply_field_path_to_expr(sub_t, (expr.field,))
+    if isinstance(expr, IRCallExpr):
+        return IRCallExpr(
+            expr.callee,
+            [_substitute_prop_ref(a, prop_name, new_expr) for a in expr.args],
+        )
     if isinstance(expr, IRUnaryExpr):
         return IRUnaryExpr(expr.op, _substitute_prop_ref(expr.operand, prop_name, new_expr))
     if isinstance(expr, IRBinaryExpr):
@@ -193,6 +235,11 @@ def _collect_prop_refs(expr: IRExpr, out: set[str]) -> None:
     elif isinstance(expr, IRIndexExpr):
         _collect_prop_refs(expr.target, out)
         _collect_prop_refs(expr.index, out)
+    elif isinstance(expr, IRFieldAccessExpr):
+        _collect_prop_refs(expr.target, out)
+    elif isinstance(expr, IRCallExpr):
+        for a in expr.args:
+            _collect_prop_refs(a, out)
     elif isinstance(expr, IRListLiteralExpr):
         for it in expr.items:
             _collect_prop_refs(it, out)
@@ -360,6 +407,7 @@ def _eval_js_with_env(
     js_env: JSLoweringEnv,
     *,
     is_condition: bool = False,
+    expected_type: IRType | None = None,
 ) -> tuple[IRExpr, IRType]:
     """Lower a JS expression using render-time state snapshot + local bindings."""
     prev_locals = dict(js_env.local_exprs)
@@ -392,7 +440,7 @@ def _eval_js_with_env(
         # Intercept JS event params like `e` in `onSelect={(id) => setSelected(id)}`
         if is_condition:
             return lower_js_condition(expr_clean, js_env)
-        return lower_js_expr(expr_clean, js_env)
+        return lower_js_expr(expr_clean, js_env, expected_type=expected_type)
     finally:
         js_env.local_exprs = prev_locals
         js_env.active_event_param = prev_ev
@@ -478,6 +526,24 @@ def _substitute_react_expr(
             ],
             expr.span,
         )
+    if isinstance(expr, JSSpreadElement):
+        return JSSpreadElement(
+            _substitute_react_expr(expr.argument, ev_params, props_obj_name, prop_bindings),
+            expr.span,
+        )
+    if isinstance(expr, JSObjectLiteral):
+        return JSObjectLiteral(
+            [
+                (k, _substitute_react_expr(v, ev_params, props_obj_name, prop_bindings))
+                for k, v in expr.entries
+            ],
+            expr.span,
+        )
+    if isinstance(expr, JSArrayLiteral):
+        return JSArrayLiteral(
+            [_substitute_react_expr(el, ev_params, props_obj_name, prop_bindings) for el in expr.elements],
+            expr.span,
+        )
     return expr
 
 
@@ -531,17 +597,34 @@ def _eval_updater_body(
     state_env: HandlerStateEnv,
     local_exprs: dict[str, tuple[IRExpr, IRType]],
     js_env: JSLoweringEnv,
+    *,
+    expected_type: IRType | None = None,
 ) -> tuple[IRExpr, IRType] | None:
     """Evaluate a React functional updater `prev => body` against queued `prev_expr`."""
     upd_locals = dict(local_exprs)
+    exp_t = expected_type if expected_type is not None else prev_type
     # Track reads of OTHER state variables (not via the updater's own `prev` parameter).
     prev_param_name = updater.params[0] if updater.params else None
     sentinel_ref = IRVarRefExpr("state", "__updater_prev_sentinel__")
-    if prev_param_name:
+    pat_map = dict(updater.param_patterns) if updater.param_patterns else {}
+    if 0 in pat_map:
+        bs, ok = bind_destructuring_pattern(
+            pat_map[0],
+            sentinel_ref,
+            prev_type,
+            js_env.struct_registry,
+            js_env.diag,
+            updater.span,
+        )
+        if not ok:
+            return None
+        for b_nm, b_ir, b_t, _, _ in bs:
+            upd_locals[b_nm] = (b_ir, b_t)
+    elif prev_param_name:
         upd_locals[prev_param_name] = (sentinel_ref, prev_type)
     body = updater.body
     if isinstance(body, list):
-        # Support simple local declarations followed by `return expr;`.
+        # Support simple local declarations (including destructuring) followed by `return expr;`.
         for st in body:
             if isinstance(st, JSVarDecl) and st.init is not None:
                 val_e, val_t = _eval_js_with_env(st.init, state_env, upd_locals, js_env)
@@ -549,12 +632,31 @@ def _eval_updater_body(
                     return None
                 _record_snapshot_reads(val_e, state_env)
                 upd_locals[st.name] = (val_e, val_t)
+            elif isinstance(st, JSDestructVarDecl):
+                src_e, src_t = _eval_js_with_env(st.init, state_env, upd_locals, js_env)
+                if contains_unsupported(src_e):
+                    return None
+                _record_snapshot_reads(src_e, state_env)
+                bs, ok = bind_destructuring_pattern(
+                    st.pattern,
+                    src_e,
+                    src_t,
+                    js_env.struct_registry,
+                    js_env.diag,
+                    st.span,
+                )
+                if not ok:
+                    return None
+                for b_nm, b_ir, b_t, _, _ in bs:
+                    upd_locals[b_nm] = (b_ir, b_t)
             elif isinstance(st, JSReturnStmt) and st.value is not None:
-                val_e, val_t = _eval_js_with_env(st.value, state_env, upd_locals, js_env)
+                val_e, val_t = _eval_js_with_env(
+                    st.value, state_env, upd_locals, js_env, expected_type=exp_t
+                )
                 if contains_unsupported(val_e):
                     return None
                 _record_snapshot_reads(val_e, state_env)
-                if prev_param_name:
+                if prev_param_name or 0 in pat_map:
                     val_e = _substitute_state_ref(val_e, "__updater_prev_sentinel__", prev_expr)
                 return val_e, val_t
             else:
@@ -565,11 +667,13 @@ def _eval_updater_body(
                 )
                 return None
         return None
-    val_e, val_t = _eval_js_with_env(body, state_env, upd_locals, js_env)
+    val_e, val_t = _eval_js_with_env(
+        body, state_env, upd_locals, js_env, expected_type=exp_t
+    )
     if contains_unsupported(val_e):
         return None
     _record_snapshot_reads(val_e, state_env)
-    if prev_param_name:
+    if prev_param_name or 0 in pat_map:
         val_e = _substitute_state_ref(val_e, "__updater_prev_sentinel__", prev_expr)
     return val_e, val_t
 
@@ -663,6 +767,38 @@ def _lower_stmts(
 
         if isinstance(st, JSFuncDecl):
             # Already hoisted into block-local `cur_helpers`.
+            continue
+
+        if isinstance(st, JSDestructVarDecl):
+            src_e, src_t = _eval_js_with_env(st.init, state_env, cur_locals, js_env)
+            if contains_unsupported(src_e):
+                js_env.diag(
+                    "warning",
+                    "unsupported destructuring initializer in React event handler",
+                    st.span,
+                )
+                cur_effects.append(
+                    IRUnsupportedAction("destructuring", "unsupported destructuring initializer", reported=True)
+                )
+                continue
+            _record_snapshot_reads(src_e, state_env)
+            bs, ok = bind_destructuring_pattern(
+                st.pattern,
+                src_e,
+                src_t,
+                js_env.struct_registry,
+                js_env.diag,
+                st.span,
+            )
+            if not ok:
+                cur_effects.append(
+                    IRUnsupportedAction("destructuring", "unsupported destructuring pattern", reported=True)
+                )
+                continue
+            for b_nm, b_ir, b_t, _, _ in bs:
+                block_declared.add(b_nm)
+                cur_locals[b_nm] = (b_ir, b_t)
+                cur_helpers.pop(b_nm, None)
             continue
 
         if isinstance(st, JSVarDecl):
@@ -879,13 +1015,27 @@ def _lower_stmts(
                             continue
                         helper = scoped.func
                         h_locals = dict(scoped.captured_locals)
+                        h_pat_map = dict(helper.param_patterns) if helper.param_patterns else {}
                         for p_i, p_nm in enumerate(helper.params):
                             if p_i < len(expr.args):
                                 ae, at = _eval_js_with_env(
                                     expr.args[p_i], state_env, cur_locals, js_env
                                 )
                                 _record_snapshot_reads(ae, state_env)
-                                h_locals[p_nm] = (ae, at)
+                                if p_i in h_pat_map:
+                                    bs, ok = bind_destructuring_pattern(
+                                        h_pat_map[p_i],
+                                        ae,
+                                        at,
+                                        js_env.struct_registry,
+                                        js_env.diag,
+                                        expr.span,
+                                    )
+                                    if ok:
+                                        for b_nm, b_ir, b_t, _, _ in bs:
+                                            h_locals[b_nm] = (b_ir, b_t)
+                                else:
+                                    h_locals[p_nm] = (ae, at)
                         h_body = (
                             helper.body
                             if isinstance(helper.body, list)
@@ -923,6 +1073,7 @@ def _lower_stmts(
                                 state_env,
                                 cur_locals,
                                 js_env,
+                                expected_type=s_type,
                             )
                             if upd is not None:
                                 cur_pending[target_state] = upd[0]
@@ -936,7 +1087,9 @@ def _lower_stmts(
                                     )
                                 )
                         else:
-                            val_e, _ = _eval_js_with_env(arg0, state_env, cur_locals, js_env)
+                            val_e, _ = _eval_js_with_env(
+                                arg0, state_env, cur_locals, js_env, expected_type=s_type
+                            )
                             if contains_unsupported(val_e):
                                 js_env.diag(
                                     "warning",
@@ -1001,13 +1154,27 @@ def _lower_stmts(
                             continue
                         helper = scoped.func
                         h_locals = dict(scoped.captured_locals)
+                        h_pat_map = dict(helper.param_patterns) if helper.param_patterns else {}
                         for p_i, p_nm in enumerate(helper.params):
                             if p_i < len(expr.args):
                                 ae, at = _eval_js_with_env(
                                     expr.args[p_i], state_env, cur_locals, js_env
                                 )
                                 _record_snapshot_reads(ae, state_env)
-                                h_locals[p_nm] = (ae, at)
+                                if p_i in h_pat_map:
+                                    bs, ok = bind_destructuring_pattern(
+                                        h_pat_map[p_i],
+                                        ae,
+                                        at,
+                                        js_env.struct_registry,
+                                        js_env.diag,
+                                        expr.span,
+                                    )
+                                    if ok:
+                                        for b_nm, b_ir, b_t, _, _ in bs:
+                                            h_locals[b_nm] = (b_ir, b_t)
+                                else:
+                                    h_locals[p_nm] = (ae, at)
                         h_body = (
                             helper.body
                             if isinstance(helper.body, list)
@@ -1262,8 +1429,22 @@ def lower_react_event_handler(
     state_env.event_param_names = set(params)
     local_exprs: dict[str, tuple[IRExpr, IRType]] = {}
     if event_param_override is None:
-        for p in params:
-            local_exprs[p] = (IRVarRefExpr("event", p), IRType.unknown())
+        ev_pat_map = dict(handler_expr.param_patterns) if handler_expr.param_patterns else {}
+        for p_idx, p in enumerate(params):
+            if p_idx in ev_pat_map:
+                bs, ok = bind_destructuring_pattern(
+                    ev_pat_map[p_idx],
+                    IRVarRefExpr("event", p),
+                    IRType.unknown(),
+                    js_env.struct_registry,
+                    js_env.diag,
+                    handler_expr.span,
+                )
+                if ok:
+                    for b_nm, b_ir, b_t, _, _ in bs:
+                        local_exprs[b_nm] = (b_ir, b_t)
+            else:
+                local_exprs[p] = (IRVarRefExpr("event", p), IRType.unknown())
 
     top_helpers = _build_top_scoped_helpers(state_env.helpers)
     final_pending, effects, _, _ = _lower_stmts(

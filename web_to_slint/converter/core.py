@@ -130,6 +130,7 @@ class SlintConverter:
         child: IRChild,
         ctx: _ConvertContext,
         parent_layout: str = "VerticalLayout",
+        parent_spacing: str | None = None,
     ) -> list[SlintNode | SlintComment | SlintSlot]:
         if isinstance(child, IRNode):
             return self._convert_node(child, ctx)
@@ -141,7 +142,11 @@ class SlintConverter:
             )
         if isinstance(child, IRRepeatNode):
             return convert_repeat_node(
-                self, child, ctx, parent_layout=parent_layout
+                self,
+                child,
+                ctx,
+                parent_layout=parent_layout,
+                parent_spacing=parent_spacing,
             )
         if isinstance(child, IRComponentInstance):
             return convert_component_instance(

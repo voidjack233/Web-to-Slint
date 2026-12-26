@@ -46,8 +46,14 @@ class JSMemberExpr:
 
 
 @dataclass(frozen=True)
+class JSSpreadElement:
+    argument: JSExpr
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
 class JSObjectLiteral:
-    entries: list[tuple[str, JSExpr]]
+    entries: list[tuple[str | None, JSExpr]]
     span: SourceSpan
 
 
@@ -114,6 +120,7 @@ class JSArrowFunc:
     params: list[str]
     body: JSExpr | list[JSStmt]
     span: SourceSpan
+    param_patterns: tuple[tuple[int, JSArrayPattern | JSObjectPattern], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -127,6 +134,7 @@ JSExpr = (
     JSLiteral
     | JSIdent
     | JSMemberExpr
+    | JSSpreadElement
     | JSObjectLiteral
     | JSArrayLiteral
     | JSCallExpr
@@ -143,8 +151,10 @@ JSExpr = (
 
 @dataclass(frozen=True)
 class JSArrayPattern:
-    elements: list[str | None]
+    elements: list[str | JSArrayPattern | JSObjectPattern | None]
     span: SourceSpan
+    rest_name: str | None = None
+    defaults: tuple[tuple[int, JSExpr], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -152,6 +162,7 @@ class JSObjectPatternEntry:
     key: str
     local_name: str
     default: JSExpr | None = None
+    nested: JSArrayPattern | JSObjectPattern | None = None
 
 
 @dataclass(frozen=True)
@@ -183,6 +194,7 @@ class JSFuncDecl:
     params: list[str]
     body: list[JSStmt]
     span: SourceSpan
+    param_patterns: tuple[tuple[int, JSArrayPattern | JSObjectPattern], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -303,13 +315,112 @@ def _unquote_js_string(raw: str) -> str:
     return "".join(out)
 
 
-def _parse_params(params_node, filename: str, diagnostics: list[Diagnostic]) -> list[str]:
+def parse_destructuring_pattern(
+    node,
+    filename: str,
+    diagnostics: list[Diagnostic],
+    convert_expr_fn,
+) -> JSArrayPattern | JSObjectPattern | None:
+    """Parse an object or array destructuring pattern with nesting, defaults, holes, and rest."""
+    span = _span_of(node, filename)
+    if node.type == "array_pattern":
+        elems: list[str | JSArrayPattern | JSObjectPattern | None] = []
+        defaults: list[tuple[int, JSExpr]] = []
+        rest_name: str | None = None
+        expecting_item = True
+        for ch in node.children:
+            if ch.type in ("[", "]", "comment"):
+                continue
+            if ch.type == ",":
+                if expecting_item:
+                    elems.append(None)
+                expecting_item = True
+                continue
+            if ch.type == "identifier":
+                elems.append(_node_text(ch))
+                expecting_item = False
+            elif ch.type in ("array_pattern", "object_pattern"):
+                nested = parse_destructuring_pattern(ch, filename, diagnostics, convert_expr_fn)
+                elems.append(nested)
+                expecting_item = False
+            elif ch.type == "assignment_pattern":
+                lv = ch.child_by_field_name("left")
+                rv = ch.child_by_field_name("right")
+                idx = len(elems)
+                if lv is not None and lv.type == "identifier":
+                    elems.append(_node_text(lv))
+                elif lv is not None and lv.type in ("array_pattern", "object_pattern"):
+                    elems.append(parse_destructuring_pattern(lv, filename, diagnostics, convert_expr_fn))
+                else:
+                    elems.append(None)
+                if rv is not None:
+                    defaults.append((idx, convert_expr_fn(rv)))
+                expecting_item = False
+            elif ch.type == "rest_pattern" and ch.named_children:
+                rest_name = _node_text(ch.named_children[0])
+                expecting_item = False
+            else:
+                elems.append(None)
+                expecting_item = False
+        return JSArrayPattern(elems, span, rest_name=rest_name, defaults=tuple(defaults))
+
+    if node.type == "object_pattern":
+        entries: list[JSObjectPatternEntry] = []
+        rest_name = None
+        for ch in node.named_children:
+            if ch.type == "comment":
+                continue
+            if ch.type == "shorthand_property_identifier_pattern":
+                nm = _node_text(ch)
+                entries.append(JSObjectPatternEntry(nm, nm))
+            elif ch.type == "pair_pattern":
+                k_node = ch.child_by_field_name("key")
+                v_node = ch.child_by_field_name("value")
+                if k_node is None or v_node is None:
+                    continue
+                k_txt = _node_text(k_node).strip()
+                if k_node.type == "string":
+                    k_txt = _unquote_js_string(k_txt)
+                if v_node.type == "assignment_pattern":
+                    lv = v_node.child_by_field_name("left")
+                    rv = v_node.child_by_field_name("right")
+                    def_expr = convert_expr_fn(rv) if rv is not None else None
+                    if lv is not None and lv.type in ("array_pattern", "object_pattern"):
+                        nested = parse_destructuring_pattern(lv, filename, diagnostics, convert_expr_fn)
+                        entries.append(JSObjectPatternEntry(k_txt, k_txt, default=def_expr, nested=nested))
+                    else:
+                        local_nm = _node_text(lv) if lv is not None else k_txt
+                        entries.append(JSObjectPatternEntry(k_txt, local_nm, default=def_expr))
+                elif v_node.type in ("array_pattern", "object_pattern"):
+                    nested = parse_destructuring_pattern(v_node, filename, diagnostics, convert_expr_fn)
+                    entries.append(JSObjectPatternEntry(k_txt, k_txt, nested=nested))
+                else:
+                    entries.append(JSObjectPatternEntry(k_txt, _node_text(v_node)))
+            elif ch.type == "object_assignment_pattern":
+                lv = ch.child_by_field_name("left")
+                rv = ch.child_by_field_name("right")
+                if lv is not None:
+                    nm = _node_text(lv)
+                    def_expr = convert_expr_fn(rv) if rv is not None else None
+                    entries.append(JSObjectPatternEntry(nm, nm, default=def_expr))
+            elif ch.type == "rest_pattern" and ch.named_children:
+                rest_name = _node_text(ch.named_children[0])
+        return JSObjectPattern(entries, rest_name, span)
+    return None
+
+
+def _parse_params(
+    params_node, filename: str, diagnostics: list[Diagnostic]
+) -> tuple[list[str], tuple[tuple[int, JSArrayPattern | JSObjectPattern], ...]]:
     names: list[str] = []
+    patterns: list[tuple[int, JSArrayPattern | JSObjectPattern]] = []
     if params_node is None:
-        return names
+        return names, ()
     if params_node.type == "identifier":
-        return [_node_text(params_node)]
+        return [_node_text(params_node)], ()
     for child in params_node.named_children:
+        if child.type == "comment":
+            continue
         if child.type == "identifier":
             names.append(_node_text(child))
         elif child.type == "assignment_pattern":
@@ -327,20 +438,16 @@ def _parse_params(params_node, filename: str, diagnostics: list[Diagnostic]) -> 
                     )
                 )
         elif child.type in ("object_pattern", "array_pattern"):
-            sp = _span_of(child, filename)
-            raw_pat = _node_text(child).replace("\n", " ").strip()
-            if len(raw_pat) > 48:
-                raw_pat = raw_pat[:45] + "..."
-            diagnostics.append(
-                Diagnostic(
-                    level="warning",
-                    message=f"destructured parameter pattern '{raw_pat}' is not supported",
-                    source=sp.file,
-                    line=sp.line,
-                    column=sp.column,
-                )
+            pat = parse_destructuring_pattern(
+                child,
+                filename,
+                diagnostics,
+                lambda n: _convert_expr(n, filename, diagnostics),
             )
-            names.append(f"__destructured_{len(names)}")
+            idx = len(names)
+            names.append(f"__param_{idx}")
+            if pat is not None:
+                patterns.append((idx, pat))
         else:
             sp = _span_of(child, filename)
             diagnostics.append(
@@ -352,7 +459,7 @@ def _parse_params(params_node, filename: str, diagnostics: list[Diagnostic]) -> 
                     column=sp.column,
                 )
             )
-    return names
+    return names, tuple(patterns)
 
 
 def _parse_number(raw: str, span: SourceSpan) -> JSLiteral | JSUnsupportedExpr:
@@ -449,7 +556,7 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
         return JSUnsupportedExpr(_node_text(node), "unsupported member expression", span)
 
     if t == "object":
-        entries: list[tuple[str, JSExpr]] = []
+        entries: list[tuple[str | None, JSExpr]] = []
         for child in node.named_children:
             if child.type == "comment":
                 continue
@@ -468,6 +575,19 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
             elif child.type == "shorthand_property_identifier":
                 name = _node_text(child)
                 entries.append((name, JSIdent(name, _span_of(child, filename))))
+            elif child.type == "spread_element" and child.named_children:
+                arg_node = next((c for c in child.named_children if c.type != "comment"), None)
+                if arg_node is None:
+                    return JSUnsupportedExpr(_node_text(child)[:80], "malformed object spread", _span_of(child, filename))
+                entries.append(
+                    (
+                        None,
+                        JSSpreadElement(
+                            _convert_expr(arg_node, filename, diagnostics),
+                            _span_of(child, filename),
+                        ),
+                    )
+                )
             else:
                 return JSUnsupportedExpr(_node_text(child)[:80], f"unsupported object property '{child.type}'", _span_of(child, filename))
         return JSObjectLiteral(entries, span)
@@ -478,7 +598,16 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
             if child.type == "comment":
                 continue
             if child.type == "spread_element":
-                elements.append(JSUnsupportedExpr(_node_text(child)[:80], "spread element unsupported", _span_of(child, filename)))
+                arg_node = next((c for c in child.named_children if c.type != "comment"), None)
+                if arg_node is None:
+                    elements.append(JSUnsupportedExpr(_node_text(child)[:80], "malformed spread element", _span_of(child, filename)))
+                else:
+                    elements.append(
+                        JSSpreadElement(
+                            _convert_expr(arg_node, filename, diagnostics),
+                            _span_of(child, filename),
+                        )
+                    )
             else:
                 elements.append(_convert_expr(child, filename, diagnostics))
         return JSArrayLiteral(elements, span)
@@ -570,14 +699,14 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
             return JSUnsupportedExpr(_node_text(node)[:80], "async arrow function unsupported", span)
         params_node = node.child_by_field_name("parameters") or node.child_by_field_name("parameter")
         body_node = node.child_by_field_name("body")
-        params = _parse_params(params_node, filename, diagnostics)
+        params, param_patterns = _parse_params(params_node, filename, diagnostics)
         if body_node is not None and body_node.type == "statement_block":
             body: JSExpr | list[JSStmt] = _convert_stmt_block(body_node, filename, diagnostics)
         elif body_node is not None:
             body = _convert_expr(body_node, filename, diagnostics)
         else:
             body = []
-        return JSArrowFunc(params, body, span)
+        return JSArrowFunc(params, body, span, param_patterns=param_patterns)
 
     if t == "function_expression":
         raw_text = _node_text(node).lstrip()
@@ -585,9 +714,9 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
             return JSUnsupportedExpr(_node_text(node)[:80], "async function unsupported", span)
         params_node = node.child_by_field_name("parameters")
         body_node = node.child_by_field_name("body")
-        params = _parse_params(params_node, filename, diagnostics)
+        params, param_patterns = _parse_params(params_node, filename, diagnostics)
         body_stmts = _convert_stmt_block(body_node, filename, diagnostics)
-        return JSArrowFunc(params, body_stmts, span)
+        return JSArrowFunc(params, body_stmts, span, param_patterns=param_patterns)
 
     if t == "await_expression":
         return JSUnsupportedExpr(_node_text(node)[:80], "await/async is not supported in standalone Slint", span)
@@ -630,6 +759,23 @@ def _convert_stmt(node, filename: str, diagnostics: list[Diagnostic]) -> list[JS
                 continue
             name_node = child.child_by_field_name("name")
             val_node = child.child_by_field_name("value")
+            if name_node is not None and name_node.type in ("array_pattern", "object_pattern") and val_node is not None:
+                pat = parse_destructuring_pattern(
+                    name_node,
+                    filename,
+                    diagnostics,
+                    lambda n: _convert_expr(n, filename, diagnostics),
+                )
+                if pat is not None:
+                    out.append(
+                        JSDestructVarDecl(
+                            kind,
+                            pat,
+                            _convert_expr(val_node, filename, diagnostics),
+                            _span_of(child, filename),
+                        )
+                    )
+                    continue
             if name_node is None or name_node.type != "identifier":
                 out.append(
                     JSUnsupportedStmt(
@@ -656,12 +802,14 @@ def _convert_stmt(node, filename: str, diagnostics: list[Diagnostic]) -> list[JS
         body_node = node.child_by_field_name("body")
         if name_node is None:
             return [JSUnsupportedStmt(_node_text(node)[:80], "anonymous function declaration unsupported", span)]
+        params, param_patterns = _parse_params(params_node, filename, diagnostics)
         return [
             JSFuncDecl(
                 _node_text(name_node),
-                _parse_params(params_node, filename, diagnostics),
+                params,
                 _convert_stmt_block(body_node, filename, diagnostics),
                 span,
+                param_patterns=param_patterns,
             )
         ]
 

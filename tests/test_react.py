@@ -755,5 +755,187 @@ export default function App() {
             self.assertIn("decoy", model.module_constants)
 
 
+class TestPhase5BStructuredReact(unittest.TestCase):
+    def test_typed_empty_array_forward_ts_refs_and_inline_object_type(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_files(
+                root,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/main.tsx": (
+                        "import { createRoot } from 'react-dom/client';\n"
+                        "import App from './App';\n"
+                        "createRoot(document.getElementById('root')!).render(<App />);\n"
+                    ),
+                    "src/types.ts": (
+                        "export interface TodoItem {\n"
+                        "  id: number;\n"
+                        "  label: string;\n"
+                        "  done: boolean;\n"
+                        "}\n"
+                    ),
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "import type { TodoItem } from './types';\n"
+                        "interface User { name: string; meta: Meta; }\n"
+                        "interface Meta { role: string; count: number; }\n"
+                        "interface UnusedProps { ignored: string; }\n"
+                        "export default function App() {\n"
+                        "  const [items] = useState<TodoItem[]>([]);\n"
+                        "  const [user, setUser] = useState<User>({ name: 'Ada', meta: { role: 'dev', count: 0 } });\n"
+                        "  const [badge] = useState<{ label: string }>({ label: 'ok' });\n"
+                        "  const { name, meta: { role, count } } = user;\n"
+                        "  const bump = () => {\n"
+                        "    setUser(prev => ({ ...prev, meta: { ...prev.meta, count: prev.meta.count + 1 } }));\n"
+                        "    setUser(prev => ({ ...prev, meta: { ...prev.meta, count: prev.meta.count + 1 } }));\n"
+                        "  };\n"
+                        "  return (\n"
+                        "    <div>\n"
+                        "      <span>{name}:{role}:{count}:{badge.label}</span>\n"
+                        "      <button onClick={bump}>Bump</button>\n"
+                        "      {items.map(({ id, label }) => <span key={id}>{label}</span>)}\n"
+                        "    </div>\n"
+                        "  );\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = compile_file(root / "index.html", enable_react=True, output_dir=root)
+            warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+            self.assertEqual(warnings, [], res.diagnostics)
+            self.assertIn("export struct TodoItem {", res.code)
+            self.assertIn("export struct User {", res.code)
+            self.assertIn("export struct Meta {", res.code)
+            self.assertNotIn("UnusedProps", res.code)
+            self.assertIn("in-out property <[TodoItem]> items: [];", res.code)
+            # Chained functional object updaters MUST compose (+1 then +1), not overwrite!
+            self.assertIn("(root.user.meta.count + 1) + 1", res.code)
+            # Destructured `.map(({ id, label }) => ...)`
+            self.assertIn("for props in root.items : Text {", res.code)
+            self.assertIn("text: props.label;", res.code)
+
+    def test_missing_required_field_and_object_equality_emit_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_files(
+                root,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "interface User { name: string; age: number; }\n"
+                        "export default function App() {\n"
+                        "  const [a] = useState<User>({ name: 'Ada' });\n"
+                        "  const [b] = useState<User>({ name: 'Ada', age: 30 });\n"
+                        "  const [c] = useState<User>({ name: 'Ada', age: 30 });\n"
+                        "  return <div><span>{b === c ? 'yes' : 'no'}</span><span>{a.name}</span></div>;\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = compile_file(root / "src/App.tsx", enable_react=True, output_dir=root)
+            warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+            self.assertTrue(any("missing required field(s) age" in m for m in warnings), warnings)
+            self.assertTrue(any("reference equality" in m for m in warnings), warnings)
+            self.assertNotIn("root.b == root.c", res.code)
+
+    def test_react_snapshot_vs_functional_object_updater_and_rest_destructuring(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_files(
+                root,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "export default function App() {\n"
+                        "  const [user, setUser] = useState({ name: 'Ada', count: 10, role: 'dev' });\n"
+                        "  const snapOverwrite = () => {\n"
+                        "    setUser({ ...user, count: user.count + 1 });\n"
+                        "    setUser({ ...user, count: user.count + 1 });\n"
+                        "  };\n"
+                        "  const funcQueue = () => {\n"
+                        "    setUser(({ count, ...rest }) => ({ ...rest, count: count + 1 }));\n"
+                        "    setUser(prev => { const { count } = prev; return { ...prev, count: count + 1 }; });\n"
+                        "  };\n"
+                        "  return (\n"
+                        "    <div>\n"
+                        "      <span>{user.name}:{user.count}</span>\n"
+                        "      <button onClick={snapOverwrite}>Snap</button>\n"
+                        "      <button onClick={funcQueue}>Func</button>\n"
+                        "    </div>\n"
+                        "  );\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = compile_file(root / "src/App.tsx", enable_react=True, output_dir=root)
+            warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+            self.assertEqual(warnings, [], res.diagnostics)
+            # Non-functional snapshot overwrite keeps single +1.
+            self.assertIn("count: root.user.count + 1", res.code)
+            # Chained functional updater with destructured param & block body composes +1 +1.
+            self.assertIn("count: (root.user.count + 1) + 1", res.code)
+
+    def test_source_tsx_and_bundle_equivalence_for_structured_state_spread(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tsx_dir = root / "src_app"
+            dist_dir = root / "dist_app"
+            _write_files(
+                tsx_dir,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/main.tsx": (
+                        "import { createRoot } from 'react-dom/client';\n"
+                        "import App from './App';\n"
+                        "createRoot(document.getElementById('root')!).render(<App />);\n"
+                    ),
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "export default function App() {\n"
+                        "  const [user, setUser] = useState({ name: 'Ada', count: 0 });\n"
+                        "  const inc = () => setUser(prev => ({ ...prev, count: prev.count + 1 }));\n"
+                        "  return <div><span>{user.name}:{user.count}</span><button onClick={inc}>Inc</button></div>;\n"
+                        "}\n"
+                    ),
+                },
+            )
+            bundle_js = (
+                "var w=(a,b)=>()=>(b||(a((b={exports:{}}).exports,b,b.exports),a=null),b.exports);"
+                "var r=w(e=>{var s=Symbol.for('react.transitional.element');e.useState=()=>[];});"
+                "var re=w((e,m)=>{m.exports=r();});"
+                "var rd=w(e=>{e.createRoot=()=>({render:()=>{}});});"
+                "var rde=w((e,m)=>{m.exports=rd();});"
+                "var j=w(e=>{var s=Symbol.for('react.transitional.element');e.jsx=()=>{};e.jsxs=()=>{};});"
+                "var je=w((e,m)=>{m.exports=j();})();"
+                "var R=re(),D=rde();"
+                "function App(){const[u,su]=R.useState({name:'Ada',count:0});"
+                "const inc=()=>su(p=>({...p,count:p.count+1}));"
+                "return je.jsxs('div',{children:[je.jsx('span',{children:`${u.name}:${u.count}`}),je.jsx('button',{onClick:inc,children:'Inc'})]});}"
+                "D.createRoot(document.getElementById('root')).render(je.jsx(App,{}));"
+            )
+            _write_files(
+                dist_dir,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>',
+                    "app.js": bundle_js,
+                },
+            )
+            src_res = compile_file(tsx_dir / "index.html", enable_react=True, output_dir=tsx_dir)
+            dist_res = compile_file(dist_dir / "index.html", enable_react=True, output_dir=dist_dir)
+            self.assertEqual([d for d in src_res.diagnostics if d.level == "warning"], [], src_res.diagnostics)
+            self.assertEqual([d for d in dist_res.diagnostics if d.level == "warning"], [], dist_res.diagnostics)
+            self.assertEqual(len(src_res.ir.structs), 1)
+            self.assertEqual(len(dist_res.ir.structs), 1)
+            self.assertEqual(
+                [f.field_type.kind for f in src_res.ir.structs[0].fields],
+                [f.field_type.kind for f in dist_res.ir.structs[0].fields],
+            )
+            self.assertIn("count: root.user.count + 1", src_res.code)
+            self.assertIn("count: root.u.count + 1", dist_res.code)
+
+
 if __name__ == "__main__":
     unittest.main()

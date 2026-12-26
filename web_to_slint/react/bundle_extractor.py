@@ -25,6 +25,7 @@ from ..javascript.script_ast import (
     JSMemberExpr,
     JSObjectLiteral,
     JSReturnStmt,
+    JSSpreadElement,
     JSStmt,
     JSTemplateLiteral,
     JSTernaryExpr,
@@ -578,6 +579,8 @@ def _collect_idents_in_expr(expr: Any, out: set[str]) -> None:
         for p in expr.parts:
             if not isinstance(p, str):
                 _collect_idents_in_expr(p, out)
+    elif isinstance(expr, JSSpreadElement):
+        _collect_idents_in_expr(expr.argument, out)
     elif isinstance(expr, JSArrayLiteral):
         for el in expr.elements:
             _collect_idents_in_expr(el, out)
@@ -734,6 +737,8 @@ def _analyze_immutability(
             for p in expr.parts:
                 if not isinstance(p, str):
                     _visit_expr(p)
+        elif isinstance(expr, JSSpreadElement):
+            _visit_expr(expr.argument, allow_direct_read=True)
         elif isinstance(expr, JSArrayLiteral):
             for el in expr.elements:
                 if isinstance(el, JSIdent) and _origin(el.name) is not None:
@@ -884,7 +889,19 @@ class _BundleNormalizer:
                 body = [self._rewrite_stmt(s) for s in expr.body]
             else:
                 body = self._rewrite_expr_with_jsx(expr.body)
-            return JSArrowFunc(expr.params, body, expr.span)
+            return JSArrowFunc(expr.params, body, expr.span, param_patterns=expr.param_patterns)
+        if isinstance(expr, JSSpreadElement):
+            return JSSpreadElement(self._rewrite_hook_expr(expr.argument), expr.span)
+        if isinstance(expr, JSObjectLiteral):
+            return JSObjectLiteral(
+                [(k, self._rewrite_hook_expr(v)) for k, v in expr.entries],
+                expr.span,
+            )
+        if isinstance(expr, JSArrayLiteral):
+            return JSArrayLiteral(
+                [self._rewrite_hook_expr(el) for el in expr.elements],
+                expr.span,
+            )
         return expr
 
     def _rewrite_expr_with_jsx(self, expr: JSExpr) -> ReactExpr:
@@ -925,7 +942,19 @@ class _BundleNormalizer:
                 body = [self._rewrite_stmt(s) for s in expr.body]
             else:
                 body = self._rewrite_expr_with_jsx(expr.body)
-            return JSArrowFunc(expr.params, body, expr.span)  # type: ignore[arg-type]
+            return JSArrowFunc(expr.params, body, expr.span, param_patterns=expr.param_patterns)  # type: ignore[arg-type]
+        if isinstance(expr, JSSpreadElement):
+            return JSSpreadElement(self._rewrite_expr_with_jsx(expr.argument), expr.span)  # type: ignore[arg-type]
+        if isinstance(expr, JSObjectLiteral):
+            return JSObjectLiteral(
+                [(k, self._rewrite_expr_with_jsx(v)) for k, v in expr.entries],  # type: ignore[misc]
+                expr.span,
+            )
+        if isinstance(expr, JSArrayLiteral):
+            return JSArrayLiteral(
+                [self._rewrite_expr_with_jsx(el) for el in expr.elements],  # type: ignore[misc]
+                expr.span,
+            )
         return expr
 
     def _rewrite_stmt(self, st: JSStmt) -> JSStmt:
@@ -945,7 +974,13 @@ class _BundleNormalizer:
                 st.span,
             )
         if isinstance(st, JSFuncDecl):
-            return JSFuncDecl(st.name, st.params, [self._rewrite_stmt(s) for s in st.body], st.span)
+            return JSFuncDecl(
+                st.name,
+                st.params,
+                [self._rewrite_stmt(s) for s in st.body],
+                st.span,
+                param_patterns=st.param_patterns,
+            )
         return st
 
     def _extract_component_from_fn(
@@ -1006,6 +1041,17 @@ class _BundleNormalizer:
         children: list[ReactChild] = []
         if isinstance(props_arg, JSObjectLiteral):
             for pk, pv in props_arg.entries:
+                if pk is None:
+                    self.diagnostics.append(
+                        Diagnostic(
+                            level="warning",
+                            message="JSX spread attributes in bundle are not supported",
+                            source=call.span.file,
+                            line=call.span.line,
+                            column=call.span.column,
+                        )
+                    )
+                    continue
                 if pk == "key":
                     key_expr = pv
                 elif pk == "children":

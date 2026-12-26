@@ -109,7 +109,7 @@ class IRStruct:
 # ---------------------------------------------------------------------------
 
 IRVarScope = Literal[
-    "state", "prop", "derived", "const", "loop_item", "loop_index", "event"
+    "state", "prop", "derived", "const", "local", "loop_item", "loop_index", "event"
 ]
 IRUnaryOp = Literal["!", "-"]
 IRBinaryOp = Literal[
@@ -151,6 +151,12 @@ class IRVarRefExpr:
 class IRIndexExpr:
     target: IRExpr
     index: IRExpr
+
+
+@dataclass
+class IRFieldAccessExpr:
+    target: IRExpr
+    field: str
 
 
 @dataclass
@@ -199,6 +205,7 @@ IRExpr = (
     | IRListLiteralExpr
     | IRVarRefExpr
     | IRIndexExpr
+    | IRFieldAccessExpr
     | IRUnaryExpr
     | IRBinaryExpr
     | IRTernaryExpr
@@ -206,6 +213,8 @@ IRExpr = (
     | IRCallExpr
     | IRUnsupportedExpr
 )
+
+IRAssignTarget = IRVarRefExpr | IRFieldAccessExpr | IRIndexExpr
 
 
 # ---------------------------------------------------------------------------
@@ -217,6 +226,28 @@ IRExpr = (
 class IRSetStateAction:
     state_name: str
     value: IRExpr
+
+
+@dataclass
+class IRLetAction:
+    name: str
+    value_type: IRType
+    value: IRExpr
+
+
+@dataclass
+class IRSetFieldAction:
+    target: IRAssignTarget
+    value: IRExpr
+    field_path: tuple[str, ...] = ()
+
+
+@dataclass
+class IRCollectionMutateAction:
+    target: IRAssignTarget
+    op: Literal["push", "insert", "remove"]
+    index: IRExpr | None = None
+    value: IRExpr | None = None
 
 
 @dataclass
@@ -239,7 +270,15 @@ class IRUnsupportedAction:
     reported: bool = False
 
 
-IRAction = IRSetStateAction | IREmitCallbackAction | IRIfAction | IRUnsupportedAction
+IRAction = (
+    IRSetStateAction
+    | IRLetAction
+    | IRSetFieldAction
+    | IRCollectionMutateAction
+    | IREmitCallbackAction
+    | IRIfAction
+    | IRUnsupportedAction
+)
 
 
 @dataclass
@@ -312,6 +351,7 @@ class IRRepeatNode:
     template: IRChild
     index_name: str | None = None
     key_expr: IRExpr | None = None
+    filter_condition: IRExpr | None = None
 
 
 @dataclass

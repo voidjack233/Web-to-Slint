@@ -29,8 +29,13 @@ from .ast import (
     _wrap_preserving_hoisted,
 )
 from .context import ConverterProtocol, _ConvertContext
-from .expressions import ir_type_to_slint, lower_expr, lower_expr_as_string
-from .styles import collect_css_props
+from .expressions import (
+    ir_type_to_slint,
+    lower_assign_target,
+    lower_expr,
+    lower_expr_as_string,
+)
+from .styles import _is_two_way_bindable, collect_css_props
 from .symbols import _ComponentScope, _DocSymbols, _to_kebab_ident
 
 
@@ -97,6 +102,7 @@ def convert_repeat_node(
     child: IRRepeatNode,
     ctx: _ConvertContext,
     parent_layout: str = "VerticalLayout",
+    parent_spacing: str | None = None,
 ) -> list[SlintNode | SlintComment | SlintSlot]:
     iter_s, iter_t = lower_expr(child.iterable, ctx)
     item_t = (
@@ -104,6 +110,13 @@ def convert_repeat_node(
         if iter_t.kind == "list" and iter_t.element_type is not None
         else IRType.unknown()
     )
+    if child.key_expr is not None:
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="info",
+                message="repeater key expression is informational only; Slint repeaters use positional identity",
+            )
+        )
     if ctx.scope is not None:
         mapped_item, mapped_idx = ctx.scope.push_loop(
             child.item_name, item_t, child.index_name
@@ -113,13 +126,54 @@ def convert_repeat_node(
         mapped_idx = (
             _to_kebab_ident(child.index_name, "idx") if child.index_name else None
         )
+    filter_cond_s: str | None = None
     try:
+        if child.filter_condition is not None:
+            filter_cond_s, _ = lower_expr(child.filter_condition, ctx)
         rendered = converter._convert_child(
             child.template, ctx, parent_layout=parent_layout
         )
     finally:
         if ctx.scope is not None:
             ctx.scope.pop_loop()
+    if filter_cond_s is not None:
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="info",
+                message=(
+                    "filtered repeater uses conditional visibility inside positional "
+                    "Slint repeater; loop indices reflect the source model"
+                ),
+            )
+        )
+        wrapper_el = (
+            "HorizontalLayout" if parent_layout == "HorizontalLayout" else "VerticalLayout"
+        )
+        if parent_spacing:
+            pad_prop = (
+                "padding-right" if wrapper_el == "HorizontalLayout" else "padding-bottom"
+            )
+            inner_cond = SlintNode(
+                element=wrapper_el,
+                condition=filter_cond_s,
+                properties=[SlintProperty(pad_prop, parent_spacing, "raw")],
+                children=rendered,
+            )
+            return [
+                SlintNode(
+                    element=wrapper_el,
+                    for_loop=(mapped_item, mapped_idx, iter_s),
+                    children=[inner_cond],
+                )
+            ]
+        cond_items = apply_condition_to_items(rendered, filter_cond_s, wrapper_el)
+        return [
+            SlintNode(
+                element=wrapper_el,
+                for_loop=(mapped_item, mapped_idx, iter_s),
+                children=cond_items,
+            )
+        ]
     if (
         len(rendered) == 1
         and isinstance(rendered[0], SlintNode)
@@ -390,15 +444,15 @@ def attach_generic_events(
                 val_attr = node.dynamic_attributes.get("value")
                 if (
                     el == "WebSelect"
-                    and isinstance(val_attr, IRVarRefExpr)
-                    and val_attr.scope == "state"
-                    and not val_attr.field_path
-                    and ctx.scope is not None
+                    and val_attr is not None
+                    and _is_two_way_bindable(val_attr, ctx)
                 ):
-                    resolved_val = ctx.scope.resolve_member("state", val_attr.name)
-                    if resolved_val is not None:
-                        sync_prefix.append(f"root.{resolved_val[0]} = val;")
-                        ctx.mutated_properties.add(resolved_val[0])
+                    resolved_target = lower_assign_target(val_attr, ctx)  # type: ignore[arg-type]
+                    if resolved_target is not None:
+                        target_s, _, mutated_root = resolved_target
+                        sync_prefix.append(f"{target_s} = val;")
+                        if mutated_root:
+                            ctx.mutated_properties.add(mutated_root)
                 stmts = [
                     *sync_prefix,
                     *lower_actions(
@@ -503,12 +557,16 @@ def build_scope_declarations(
     for p in props:
         mapped = scope.resolve_member("prop", p.name)
         name = mapped[0] if mapped else scope.register("prop", p.name, p.value_type, "prop")
+        if p.visibility == "in-out":
+            scope.mark_writable_prop(p.name)
         s_type = ir_type_to_slint(p.value_type, ctx)
         default_v = (
             lower_expr(p.default_value, ctx)[0]
             if p.default_value is not None
             else None
         )
+        if p.value_type.kind == "list" and p.visibility == "in-out" and default_v is None:
+            default_v = "[]"
         decls.append(SlintPropertyDecl(p.visibility, s_type, name, default_v))
 
     for s in state:
@@ -516,6 +574,8 @@ def build_scope_declarations(
         name = mapped[0] if mapped else scope.register("state", s.name, s.value_type, "state")
         s_type = ir_type_to_slint(s.value_type, ctx)
         init_v = lower_expr(s.initial_value, ctx)[0]
+        if s.value_type.kind == "list" and not init_v:
+            init_v = "[]"
         decls.append(SlintPropertyDecl(s.visibility, s_type, name, init_v))
 
     for d in derived:

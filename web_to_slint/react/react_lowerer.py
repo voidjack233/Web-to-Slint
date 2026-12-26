@@ -48,6 +48,7 @@ from ..javascript.script_ast import (
     JSArrowFunc,
     JSBinaryExpr,
     JSCallExpr,
+    JSDestructVarDecl,
     JSExpr,
     JSExprStmt,
     JSFuncDecl,
@@ -55,12 +56,14 @@ from ..javascript.script_ast import (
     JSLiteral,
     JSMemberExpr,
     JSObjectLiteral,
+    JSSpreadElement,
     JSTemplateLiteral,
     JSTernaryExpr,
     JSUnaryExpr,
     JSVarDecl,
     SourceSpan,
 )
+from ..javascript.struct_types import StructRegistry, bind_destructuring_pattern
 from ..javascript.type_infer import unify_types
 from ..parser import apply_css_to_ir, resolve_dynamic_classes_on_ir
 from ..registry import Registry, strategy_for_role
@@ -118,7 +121,7 @@ def _infer_constant_expr(
     expr: JSExpr,
     asset_bindings: dict[str, Path],
     output_dir: Path | None,
-    struct_registry: dict[str, IRStruct],
+    struct_registry: StructRegistry,
     struct_hint_name: str,
 ) -> tuple[IRExpr, IRType] | None:
     if isinstance(expr, JSLiteral):
@@ -146,6 +149,8 @@ def _infer_constant_expr(
         fields_expr: dict[str, IRExpr] = {}
         fields_type: dict[str, IRType] = {}
         for k, v in expr.entries:
+            if k is None or isinstance(v, JSSpreadElement):
+                return None
             sub = _infer_constant_expr(v, asset_bindings, output_dir, struct_registry, f"{struct_hint_name}_{k}")
             if sub is None:
                 return None
@@ -154,16 +159,21 @@ def _infer_constant_expr(
         s_name = _register_struct(struct_hint_name, fields_type, struct_registry)
         return IRStructLiteralExpr(s_name, fields_expr), IRType.struct_ref(s_name)
     if isinstance(expr, JSArrayLiteral):
+        if any(isinstance(el, JSSpreadElement) for el in expr.elements):
+            return None
         if not expr.elements:
             return IRListLiteralExpr([], IRType.unknown()), IRType.list_of(IRType.unknown())
         if all(isinstance(el, JSObjectLiteral) for el in expr.elements):
             all_keys: list[str] = []
             merged_types: dict[str, IRType] = {}
             rows: list[dict[str, IRExpr]] = []
+            key_set_ref: set[str] | None = None
             for el in expr.elements:
                 assert isinstance(el, JSObjectLiteral)
                 row_map: dict[str, IRExpr] = {}
                 for k, v in el.entries:
+                    if k is None or isinstance(v, JSSpreadElement):
+                        return None
                     sub = _infer_constant_expr(v, asset_bindings, output_dir, struct_registry, f"{struct_hint_name}_{k}")
                     if sub is None:
                         return None
@@ -173,6 +183,10 @@ def _infer_constant_expr(
                         merged_types[k] = sub[1]
                     else:
                         merged_types[k] = unify_types(merged_types[k], sub[1])
+                if key_set_ref is None:
+                    key_set_ref = set(row_map.keys())
+                elif set(row_map.keys()) != key_set_ref:
+                    return None
                 rows.append(row_map)
             s_name = _register_struct(struct_hint_name, {k: merged_types[k] for k in all_keys}, struct_registry)
             items = [IRStructLiteralExpr(s_name, r) for r in rows]
@@ -193,26 +207,9 @@ def _infer_constant_expr(
 def _register_struct(
     hint: str,
     field_types: dict[str, IRType],
-    struct_registry: dict[str, IRStruct],
+    struct_registry: StructRegistry,
 ) -> str:
-    clean = re.sub(r"[^A-Za-z0-9]+", " ", hint).title().replace(" ", "") or "Item"
-    if not clean[0].isalpha():
-        clean = "Item" + clean
-    sig = tuple((k, v.kind, v.struct_name) for k, v in field_types.items())
-    for nm, st in struct_registry.items():
-        st_sig = tuple((f.name, f.field_type.kind, f.field_type.struct_name) for f in st.fields)
-        if st_sig == sig:
-            return nm
-    cand = clean
-    idx = 2
-    while cand in struct_registry:
-        cand = f"{clean}{idx}"
-        idx += 1
-    struct_registry[cand] = IRStruct(
-        name=cand,
-        fields=[IRStructField(k, v) for k, v in field_types.items()],
-    )
-    return cand
+    return struct_registry.register_inferred(hint, field_types)
 
 
 def _strategy_for_tag(tag: str, registry: Registry) -> tuple[str | None, ConversionStrategy]:
@@ -349,7 +346,7 @@ def _is_direct_setter_handler(
 
 def _infer_prop_types_from_calls(
     model: ReactAppModel,
-    struct_registry: dict[str, IRStruct],
+    struct_registry: StructRegistry,
     output_dir: Path | None,
     registry: Registry,
 ) -> dict[str, dict[str, IRType]]:
@@ -536,7 +533,7 @@ class _ComponentLowerer:
         model: ReactAppModel,
         registry: Registry,
         output_dir: Path | None,
-        struct_registry: dict[str, IRStruct],
+        struct_registry: StructRegistry,
         const_decls: dict[str, tuple[IRConstDecl, IRExpr, IRType]],
         inferred_call_props: dict[str, dict[str, IRType]],
         diagnostics: list[Diagnostic],
@@ -571,7 +568,14 @@ class _ComponentLowerer:
             Diagnostic(level=norm, message=message, tag=tag, source=src, line=ln, column=col)
         )
 
-    def _infer_state_type(self, init_expr: JSExpr, hint: IRType | None) -> tuple[IRExpr, IRType]:
+    def _infer_state_type(
+        self,
+        init_expr: JSExpr,
+        hint: IRType | None,
+        state_name: str = "State",
+    ) -> tuple[IRExpr, IRType]:
+        if hint is not None:
+            self.struct_registry.materialize_type(hint)
         if isinstance(init_expr, JSLiteral):
             if init_expr.kind == "int":
                 return IRLiteralExpr(int(init_expr.value or 0), IRType.int()), IRType.int()
@@ -583,8 +587,48 @@ class _ComponentLowerer:
                 return IRLiteralExpr(bool(init_expr.value), IRType.bool()), IRType.bool()
             if init_expr.kind in ("null", "undefined") and hint is not None:
                 return IRLiteralExpr(None, hint), hint
+        # Typed empty array literal: e.g. `useState<TodoItem[]>([])`
+        if isinstance(init_expr, JSArrayLiteral) and not init_expr.elements:
+            if (
+                hint is not None
+                and hint.kind == "list"
+                and hint.element_type is not None
+                and hint.element_type.kind != "unknown"
+            ):
+                return IRListLiteralExpr([], hint.element_type), hint
+            return IRListLiteralExpr([], IRType.unknown()), IRType.list_of(IRType.unknown())
+        # Structured state with explicit TS hint or spread expressions uses shared lower_js_expr.
+        if isinstance(init_expr, (JSObjectLiteral, JSArrayLiteral)) and (
+            hint is not None
+            or (
+                isinstance(init_expr, JSObjectLiteral)
+                and any(k is None or isinstance(v, JSSpreadElement) for k, v in init_expr.entries)
+            )
+            or (
+                isinstance(init_expr, JSArrayLiteral)
+                and any(isinstance(el, JSSpreadElement) for el in init_expr.elements)
+            )
+        ):
+            tmp_env = JSLoweringEnv(
+                const_vars={k: t for k, (_, _, t) in self.const_decls.items()},
+                diagnostics=self.diagnostics,
+                seen_diagnostics=self.seen_diags,
+                struct_registry=self.struct_registry,
+            )
+            for k, (_, _, t) in self.const_decls.items():
+                tmp_env.local_exprs[k] = (IRVarRefExpr("const", k), t)
+            for a_nm, a_path in self.model.asset_bindings.items():
+                fmt_a = format_slint_asset_path(a_path, self.output_dir)
+                tmp_env.local_exprs[a_nm] = (IRAssetExpr(fmt_a), IRType.image())
+            val_ir, val_t = lower_js_expr(
+                init_expr, tmp_env, expected_type=hint, struct_hint=state_name
+            )
+            if not contains_unsupported(val_ir) and val_t.kind != "unknown":
+                return val_ir, val_t
+            t = hint or IRType.unknown()
+            return IRUnsupportedExpr(str(init_expr)[:60], "unsupported useState initializer", t, reported=True), t
         res = _infer_constant_expr(
-            init_expr, self.model.asset_bindings, self.output_dir, self.struct_registry, "State"
+            init_expr, self.model.asset_bindings, self.output_dir, self.struct_registry, state_name
         )
         if res is not None:
             if hint is not None and res[1].kind == "int" and hint.kind == "float":
@@ -633,8 +677,13 @@ class _ComponentLowerer:
             return nm
 
         for hook in comp.state_hooks:
-            init_ir, s_type = self._infer_state_type(hook.initial_expr, hook.type_hint)
-            if s_type.kind == "unknown":
+            init_ir, s_type = self._infer_state_type(
+                hook.initial_expr, hook.type_hint, state_name=hook.state_name
+            )
+            if s_type.kind == "unknown" or (
+                s_type.kind == "list"
+                and (s_type.element_type is None or s_type.element_type.kind == "unknown")
+            ):
                 self.diag(
                     "warning",
                     f"could not infer Slint type for useState '{hook.state_name}' in '{comp.name}'",
@@ -710,6 +759,7 @@ class _ComponentLowerer:
             const_vars={k: t for k, (_, _, t) in self.const_decls.items()},
             diagnostics=self.diagnostics,
             seen_diagnostics=self.seen_diags,
+            struct_registry=self.struct_registry,
         )
         for k, (_, _, t) in self.const_decls.items():
             js_env.local_exprs[k] = (IRVarRefExpr("const", k), t)
@@ -726,11 +776,34 @@ class _ComponentLowerer:
         derived_bindings: dict[str, tuple[IRExpr, IRType]] = {}
         local_jsx_vars: dict[str, ReactChild] = {}
         for st in comp.local_stmts:
-            if isinstance(st, JSVarDecl) and st.init is not None:
+            if isinstance(st, JSDestructVarDecl):
+                src_ir, src_t = lower_js_expr(st.init, js_env)
+                if contains_unsupported(src_ir):
+                    self.diag(
+                        "warning",
+                        f"unsupported destructuring declaration in component '{comp.name}'",
+                        st.span,
+                    )
+                    continue
+                bs, ok = bind_destructuring_pattern(
+                    st.pattern,
+                    src_ir,
+                    src_t,
+                    self.struct_registry,
+                    self.diag,
+                    st.span,
+                )
+                if not ok:
+                    continue
+                for b_nm, b_ir, b_t, _, _ in bs:
+                    derived_decls.append(IRDerivedDecl(b_nm, b_t, b_ir, visibility="private"))
+                    derived_bindings[b_nm] = (IRVarRefExpr("derived", b_nm), b_t)
+                    js_env.local_exprs[b_nm] = (IRVarRefExpr("derived", b_nm), b_t)
+            elif isinstance(st, JSVarDecl) and st.init is not None:
                 if isinstance(st.init, (ReactElementNode, ReactFragmentNode)):
                     local_jsx_vars[st.name] = st.init
                     continue
-                val_ir, val_t = lower_js_expr(st.init, js_env)
+                val_ir, val_t = lower_js_expr(st.init, js_env, struct_hint=st.name)
                 if contains_unsupported(val_ir) or val_t.kind == "unknown":
                     self.diag(
                         "warning",
@@ -791,15 +864,15 @@ class _ComponentLowerer:
                     isinstance(base_ir, IRVarRefExpr)
                     and base_t.kind == "struct"
                     and base_t.struct_name
-                    and base_t.struct_name in self.struct_registry
                 ):
-                    st_def = self.struct_registry[base_t.struct_name]
-                    for fld in st_def.fields:
-                        if fld.name == expr.prop:
-                            return (
-                                IRVarRefExpr(base_ir.scope, base_ir.name, base_ir.field_path + (expr.prop,)),
-                                fld.field_type,
-                            )
+                    st_def = self.struct_registry.get(base_t.struct_name)
+                    if st_def is not None:
+                        for fld in st_def.fields:
+                            if fld.name == expr.prop:
+                                return (
+                                    IRVarRefExpr(base_ir.scope, base_ir.name, base_ir.field_path + (expr.prop,)),
+                                    fld.field_type,
+                                )
                 return None
 
             def _eval(expr: ReactExpr, *, is_condition: bool = False) -> tuple[IRExpr, IRType]:
@@ -995,7 +1068,22 @@ class _ComponentLowerer:
                 idx_nm = cb.params[1] if len(cb.params) > 1 else None
                 elem_t = iter_t.element_type or IRType.unknown()
                 next_loop = dict(extra_loop)
-                next_loop[item_nm] = (IRVarRefExpr("loop_item", item_nm), elem_t)
+                cb_pats = dict(cb.param_patterns) if cb.param_patterns else {}
+                if 0 in cb_pats:
+                    bs, ok = bind_destructuring_pattern(
+                        cb_pats[0],
+                        IRVarRefExpr("loop_item", item_nm),
+                        elem_t,
+                        self.struct_registry,
+                        self.diag,
+                        cb.span,
+                    )
+                    if not ok:
+                        return []
+                    for b_nm, b_ir, b_t, _, _ in bs:
+                        next_loop[b_nm] = (b_ir, b_t)
+                else:
+                    next_loop[item_nm] = (IRVarRefExpr("loop_item", item_nm), elem_t)
                 if idx_nm:
                     next_loop[idx_nm] = (IRVarRefExpr("loop_index", idx_nm), IRType.int())
                 body_expr: ReactExpr | None = None
@@ -1216,6 +1304,9 @@ class _ComponentLowerer:
                     continue
                 if pk == "style" and isinstance(pv, JSObjectLiteral):
                     for sk, sv in pv.entries:
+                        if sk is None or isinstance(sv, JSSpreadElement):
+                            self.diag("warning", "spread syntax inside inline JSX style object is not supported", node.span)
+                            continue
                         css_prop = _camel_to_kebab(sk)
                         lit_val = _format_style_literal(css_prop, sv)
                         if lit_val is not None:
@@ -1438,7 +1529,9 @@ def lower_react_app_to_ir(
     """Lower a shared ReactAppModel into a framework-agnostic Reactive IRDocument."""
     reg = registry or Registry()
     diagnostics = list(model.diagnostics)
-    struct_registry: dict[str, IRStruct] = {}
+    struct_registry = StructRegistry()
+    for s_name, s_fields in model.type_aliases.items():
+        struct_registry.add_named_schema(s_name, s_fields)
     const_decls: dict[str, tuple[IRConstDecl, IRExpr, IRType]] = {}
 
     for c_name, (c_expr, c_span) in model.module_constants.items():
@@ -1502,7 +1595,7 @@ def lower_react_app_to_ir(
         title=model.title,
         root=r_root,
         diagnostics=diagnostics,
-        structs=list(struct_registry.values()),
+        structs=struct_registry.all_structs(),
         components=ir_components,
         state=r_s,
         props=r_p,

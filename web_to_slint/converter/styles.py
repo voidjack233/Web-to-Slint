@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 
 from ..css import media_condition_to_slint, parse_px
-from ..ir import Diagnostic, IRNode, IRVarRefExpr
+from ..ir import Diagnostic, IRExpr, IRNode, IRVarRefExpr
 from ..registry import Registry, parse_attr_mapping
 from .ast import (
     RECTANGLE_ONLY_PROPS,
@@ -930,6 +930,21 @@ def _find_inner_element(node: SlintNode, element_name: str) -> SlintNode | None:
     return None
 
 
+def _is_two_way_bindable(expr: IRExpr, ctx: _ConvertContext) -> bool:
+    """Return True when `expr` can be safely used with Slint `<=>` two-way binding."""
+    if not isinstance(expr, IRVarRefExpr):
+        return False
+    if expr.scope == "state":
+        return True
+    if expr.scope == "loop_item" and ctx.scope is not None:
+        if ctx.scope.resolve_const_loop_item(expr.name) is not None:
+            return False
+        return ctx.scope.resolve_loop_item(expr.name) is not None
+    if expr.scope == "prop" and ctx.scope is not None:
+        return ctx.scope.is_writable_prop(expr.name)
+    return False
+
+
 def apply_dynamic_attributes(
     node: IRNode, target: SlintNode, ctx: _ConvertContext
 ) -> None:
@@ -940,11 +955,7 @@ def apply_dynamic_attributes(
         low = attr.strip().lower()
         if low == "value":
             if el in ("LineEdit", "WebTextInput", "TextEdit"):
-                if (
-                    isinstance(expr, IRVarRefExpr)
-                    and expr.scope == "state"
-                    and not expr.field_path
-                ):
+                if _is_two_way_bindable(expr, ctx):
                     val_s, _ = lower_expr(expr, ctx)
                     _set_or_replace_prop(target, SlintProperty("text", val_s, "two_way"))
                 else:
@@ -954,14 +965,14 @@ def apply_dynamic_attributes(
                 val_s, _ = lower_expr(expr, ctx)
                 _set_or_replace_prop(target, SlintProperty("progress", val_s, "raw"))
             elif el in ("Slider", "SpinBox"):
-                val_s, _ = lower_expr(expr, ctx)
-                _set_or_replace_prop(target, SlintProperty("value", val_s, "raw"))
+                if _is_two_way_bindable(expr, ctx):
+                    val_s, _ = lower_expr(expr, ctx)
+                    _set_or_replace_prop(target, SlintProperty("value", val_s, "two_way"))
+                else:
+                    val_s, _ = lower_expr(expr, ctx)
+                    _set_or_replace_prop(target, SlintProperty("value", val_s, "raw"))
             elif el == "ComboBox":
-                if (
-                    isinstance(expr, IRVarRefExpr)
-                    and expr.scope == "state"
-                    and not expr.field_path
-                ):
+                if _is_two_way_bindable(expr, ctx):
                     val_s, _ = lower_expr(expr, ctx)
                     _set_or_replace_prop(
                         target, SlintProperty("current-value", val_s, "two_way")
@@ -1001,11 +1012,7 @@ def apply_dynamic_attributes(
                     SlintHandler(name="toggled", body=f"self.checked = {val_s};")
                 )
         elif low == "selected_index" and el in ("WebSelect", "ComboBox"):
-            if (
-                isinstance(expr, IRVarRefExpr)
-                and expr.scope == "state"
-                and not expr.field_path
-            ):
+            if _is_two_way_bindable(expr, ctx):
                 val_s, _ = lower_expr(expr, ctx)
                 _set_or_replace_prop(
                     target, SlintProperty("current-index", val_s, "two_way")
@@ -1029,11 +1036,7 @@ def apply_dynamic_attributes(
                 target, SlintProperty("opacity", f"{val_s} ? 0.5 : 1", "raw")
             )
         elif low == "checked" and el == "CheckBox":
-            if (
-                isinstance(expr, IRVarRefExpr)
-                and expr.scope == "state"
-                and not expr.field_path
-            ):
+            if _is_two_way_bindable(expr, ctx):
                 val_s, _ = lower_expr(expr, ctx)
                 _set_or_replace_prop(target, SlintProperty("checked", val_s, "two_way"))
             else:

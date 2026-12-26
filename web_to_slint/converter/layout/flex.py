@@ -544,11 +544,57 @@ def build_flex_or_box_layout(
             else "space-between"
         )
 
+    has_filtered_repeater = any(
+        isinstance(c, IRRepeatNode) and c.filter_condition is not None
+        for c in flow_children
+    )
+    filtered_spacing: str | None = None
+    all_filtered_repeaters = bool(flow_children) and all(
+        isinstance(c, IRRepeatNode) and c.filter_condition is not None
+        for c in flow_children
+    )
+    if has_filtered_repeater:
+        spacing_prop = next((p for p in layout_props if p.name == "spacing"), None)
+        if spacing_prop is not None and isinstance(spacing_prop.value, str):
+            sp_val = spacing_prop.value.strip()
+            if sp_val and sp_val not in ("0px", "0", "0.0px") and "?" not in sp_val:
+                filtered_spacing = sp_val
+                if layout_type == "FlexboxLayout":
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="info",
+                            message=(
+                                "filtered repeater spacing inside FlexboxLayout is "
+                                "approximated using a directional box wrapper"
+                            ),
+                        )
+                    )
+                if all_filtered_repeaters:
+                    layout_props = [p for p in layout_props if p.name != "spacing"]
+
     for idx, child in enumerate(flow_children):
         if not isinstance(child, IRNode):
-            built_children.extend(
-                converter._convert_child(child, ctx, parent_layout=layout_type)
+            is_filt_rep = (
+                isinstance(child, IRRepeatNode) and child.filter_condition is not None
             )
+            if is_filt_rep and filtered_spacing is not None:
+                rendered_rep = converter._convert_child(
+                    child,
+                    ctx,
+                    parent_layout=layout_type,
+                    parent_spacing=filtered_spacing,
+                )
+                if all_filtered_repeaters:
+                    built_children.extend(rendered_rep)
+                else:
+                    wrap_el = "HorizontalLayout" if is_row else "VerticalLayout"
+                    built_children.append(
+                        SlintNode(element=wrap_el, children=rendered_rep)
+                    )
+            else:
+                built_children.extend(
+                    converter._convert_child(child, ctx, parent_layout=layout_type)
+                )
             continue
         rendered = converter._convert_node(child, ctx)
         if not rendered:

@@ -215,6 +215,9 @@ class _ComponentScope:
         self.const_values: dict[str, IRExpr] = {}
         self._loop_stack: list[tuple[str, str, IRType, str | None, str | None]] = []
         self._const_loop_bindings: list[tuple[str, IRExpr, IRType, str | None, int | None]] = []
+        self._local_scopes: list[dict[str, tuple[str, IRType]]] = []
+        self._local_allocated: list[list[str]] = []
+        self.writable_props: set[str] = set()
         self.event_params: dict[str, tuple[str, IRType]] = {}
 
     def _alloc(self, raw_name: str, collision_prefix: str) -> str:
@@ -311,6 +314,39 @@ class _ComponentScope:
                 return mapped_idx
         return None
 
+    def mark_writable_prop(self, raw_name: str) -> None:
+        self.writable_props.add(raw_name)
+
+    def is_writable_prop(self, raw_name: str) -> bool:
+        return raw_name in self.writable_props
+
+    def push_local_scope(self) -> None:
+        self._local_scopes.append({})
+        self._local_allocated.append([])
+
+    def pop_local_scope(self) -> None:
+        if self._local_scopes:
+            self._local_scopes.pop()
+        if self._local_allocated:
+            for mapped in self._local_allocated.pop():
+                norm = _norm_ident_key(mapped)
+                if norm not in self._reserved:
+                    self._used.discard(norm)
+
+    def declare_local(self, raw_name: str, value_type: IRType) -> str:
+        if not self._local_scopes:
+            self.push_local_scope()
+        mapped = self._alloc(raw_name, "local")
+        self._local_allocated[-1].append(mapped)
+        self._local_scopes[-1][raw_name] = (mapped, value_type)
+        return mapped
+
+    def resolve_local(self, raw_name: str) -> tuple[str, IRType] | None:
+        for local_map in reversed(self._local_scopes):
+            if raw_name in local_map:
+                return local_map[raw_name]
+        return None
+
 
 class _DocSymbols:
     """Document-level registry for struct names, field names, and component names."""
@@ -371,6 +407,8 @@ class _DocSymbols:
         scope = _ComponentScope(is_window=False, component_name=slint_name)
         for p in ir_comp.props:
             scope.register("prop", p.name, p.value_type, "prop")
+            if p.visibility == "in-out":
+                scope.mark_writable_prop(p.name)
         for s in ir_comp.state:
             scope.register("state", s.name, s.value_type, "state")
         for d in ir_comp.derived:

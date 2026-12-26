@@ -16,10 +16,12 @@ from ..ir import (
     IRConstDecl,
     IRDocument,
     IRExpr,
+    IRListLiteralExpr,
     IRLiteralExpr,
     IRNode,
     IRSetStateAction,
     IRStateDecl,
+    IRStructLiteralExpr,
     IRType,
     IRUnaryExpr,
     IRVarRefExpr,
@@ -40,6 +42,7 @@ from .script_ast import (
     JSArrowFunc,
     JSAssignExpr,
     JSCallExpr,
+    JSDestructVarDecl,
     JSExportDecl,
     JSExpr,
     JSExprStmt,
@@ -56,6 +59,7 @@ from .script_ast import (
     JSVarDecl,
     SourceSpan,
 )
+from .struct_types import StructRegistry, bind_destructuring_pattern
 from .type_infer import infer_expr_type
 
 _UNSUPPORTED_SELECTOR_RE = re.compile(r"\[[^\]]+\]|[:]{2}|[+~]|:(?:not|has|is|where)\(")
@@ -169,17 +173,27 @@ class _DOMStateBinder:
         self.env.state_vars[name] = vtype
         return name
 
+    def _default_scratch_expr(self, vtype: IRType) -> IRExpr:
+        if vtype.kind == "int":
+            return IRLiteralExpr(0, IRType.int())
+        if vtype.kind == "float":
+            return IRLiteralExpr(0.0, IRType.float())
+        if vtype.kind == "bool":
+            return IRLiteralExpr(False, IRType.bool())
+        if vtype.kind == "list":
+            return IRListLiteralExpr([], vtype.element_type or IRType.unknown())
+        if vtype.kind == "struct" and vtype.struct_name and self.env.struct_registry is not None:
+            st = self.env.struct_registry.get(vtype.struct_name)
+            if st is not None:
+                return IRStructLiteralExpr(
+                    st.name,
+                    {f.name: self._default_scratch_expr(f.field_type) for f in st.fields},
+                )
+        return IRLiteralExpr("", IRType.string())
+
     def alloc_scratch(self, hint: str, vtype: IRType, _expr: IRExpr) -> str:
         self._scratch_idx += 1
-        default_val: IRExpr
-        if vtype.kind == "int":
-            default_val = IRLiteralExpr(0, IRType.int())
-        elif vtype.kind == "float":
-            default_val = IRLiteralExpr(0.0, IRType.float())
-        elif vtype.kind == "bool":
-            default_val = IRLiteralExpr(False, IRType.bool())
-        else:
-            default_val = IRLiteralExpr("", IRType.string())
+        default_val = self._default_scratch_expr(vtype)
         name = f"_tmp_{_sanitize_state_key(hint)}_{self._scratch_idx}"
         while name in self._used_names or name in self.env.state_vars:
             self._scratch_idx += 1
@@ -664,6 +678,73 @@ def _process_top_level_stmt(
         _process_var_decl(stmt, all_style_nodes, node_to_style, ir_doc, binder, env)
         return
 
+    if isinstance(stmt, JSDestructVarDecl):
+        st_ok, st_val = try_eval_static(stmt.init, env)
+        use_static = st_ok and isinstance(st_val, (dict, list)) and not (
+            isinstance(stmt.init, JSIdent)
+            and (stmt.init.name in env.state_vars or stmt.init.name in env.const_vars)
+        )
+        if use_static:
+            src_ir: IRExpr = IRLiteralExpr(None, IRType.unknown())
+            src_t = IRType.unknown()
+        else:
+            src_ir, src_t = lower_js_expr(stmt.init, env)
+            if contains_unsupported(src_ir):
+                return
+        bindings, ok = bind_destructuring_pattern(
+            stmt.pattern,
+            src_ir,
+            src_t,
+            env.struct_registry,
+            env.diag,
+            stmt.span,
+            static_source=st_val,
+            has_static=use_static,
+            eval_default_fn=lambda de: (
+                (lambda r: (
+                    r[0],
+                    r[1],
+                    IRLiteralExpr(r[1], IRType.string()) if r[0] and isinstance(r[1], str) else (
+                        IRLiteralExpr(r[1], IRType.bool()) if r[0] and isinstance(r[1], bool) else (
+                            IRLiteralExpr(r[1], IRType.int()) if r[0] and isinstance(r[1], int) else (
+                                IRLiteralExpr(r[1], IRType.float()) if r[0] and isinstance(r[1], float) else None
+                            )
+                        )
+                    ),
+                    IRType.string() if r[0] and isinstance(r[1], str) else (
+                        IRType.bool() if r[0] and isinstance(r[1], bool) else (
+                            IRType.int() if r[0] and isinstance(r[1], int) else (
+                                IRType.float() if r[0] and isinstance(r[1], float) else IRType.unknown()
+                            )
+                        )
+                    ),
+                ))(try_eval_static(de, env))
+            ),
+        )
+        if not ok:
+            return
+        for b_nm, b_ir, b_t, b_sv, b_is_st in bindings:
+            env.dom_refs.pop(b_nm, None)
+            env.dom_list_refs.pop(b_nm, None)
+            env.functions.pop(b_nm, None)
+            if b_is_st:
+                env.static_values[b_nm] = b_sv
+                if b_t.kind != "unknown":
+                    if stmt.kind == "const":
+                        ir_doc.constants.append(IRConstDecl(b_nm, b_t, b_ir))
+                        env.const_vars[b_nm] = b_t
+                    else:
+                        ir_doc.state.append(IRStateDecl(b_nm, b_t, b_ir, visibility="in-out"))
+                        env.state_vars[b_nm] = b_t
+            else:
+                if stmt.kind == "const":
+                    ir_doc.constants.append(IRConstDecl(b_nm, b_t, b_ir))
+                    env.const_vars[b_nm] = b_t
+                else:
+                    ir_doc.state.append(IRStateDecl(b_nm, b_t, b_ir, visibility="in-out"))
+                    env.state_vars[b_nm] = b_t
+        return
+
     if isinstance(stmt, JSIfStmt):
         # Top-level DOM presence guard (e.g. `if (rangeSelect) { ... }`) or static test.
         st_ok, st_val = try_eval_static(stmt.test, env)
@@ -927,25 +1008,30 @@ def _process_var_decl(
     env.functions.pop(stmt.name, None)
 
     # Static object / array literal dictionaries (e.g., const NAV_META = {...}; const RANGE_DATA = {...};)
+    # Mutable (let/var) or non-static literals fall through to typed IR structs/lists.
     if isinstance(stmt.init, (JSObjectLiteral, JSArrayLiteral)):
-        if stmt.kind != "const":
-            env.diag(
-                "warning",
-                f"mutable object/array variable '{stmt.name}' is not supported",
-                stmt.span,
-            )
+        if stmt.kind == "const":
+            st_ok, st_val = try_eval_static(stmt.init, env)
+            if st_ok:
+                env.static_values[stmt.name] = st_val
+                return
+        val_ir, val_t = lower_js_expr(stmt.init, env, struct_hint=stmt.name)
+        if contains_unsupported(val_ir) or val_t.kind == "unknown":
             env.unsupported_locals.add(stmt.name)
             return
-        st_ok, st_val = try_eval_static(stmt.init, env)
-        if st_ok:
-            env.static_values[stmt.name] = st_val
-            return
-        env.diag(
-            "warning",
-            f"object/array literal '{stmt.name}' contains non-static values and cannot be lowered",
-            stmt.span,
-        )
-        env.unsupported_locals.add(stmt.name)
+        if stmt.kind == "const":
+            ir_doc.constants.append(IRConstDecl(name=stmt.name, value_type=val_t, value=val_ir))
+            env.const_vars[stmt.name] = val_t
+        else:
+            ir_doc.state.append(
+                IRStateDecl(
+                    name=stmt.name,
+                    value_type=val_t,
+                    initial_value=val_ir,
+                    visibility="in-out",
+                )
+            )
+            env.state_vars[stmt.name] = val_t
         return
 
     # Normal scalar variable -> IRConstDecl (for const) or IRStateDecl (for let/var)
@@ -1357,7 +1443,10 @@ def lower_javascript_into_ir(
         tag_counts[t] = tag_counts.get(t, 0) + 1
         tag_ordinals[id(s_node.node)] = tag_counts[t]
 
-    env = JSLoweringEnv(diagnostics=ir_doc.diagnostics)
+    env = JSLoweringEnv(
+        diagnostics=ir_doc.diagnostics,
+        struct_registry=StructRegistry(),
+    )
     # Seed seen_diagnostics with any diagnostics already present from module loading.
     for d in ir_doc.diagnostics:
         env.seen_diagnostics.add((d.level, d.source, d.line, d.column, d.message))
@@ -1419,6 +1508,14 @@ def lower_javascript_into_ir(
                 binder,
                 env,
             )
+
+    # Register any materialized structured types created during JS lowering.
+    if env.struct_registry is not None:
+        existing_struct_names = {s.name for s in ir_doc.structs}
+        for s_def in env.struct_registry.all_structs():
+            if s_def.name not in existing_struct_names:
+                ir_doc.structs.append(s_def)
+                existing_struct_names.add(s_def.name)
 
     # Finalize deferred className assignments once all class changes on each node are known.
     binder.finalize_classname_assignments(all_style_nodes)

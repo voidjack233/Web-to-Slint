@@ -27,6 +27,7 @@ from web_to_slint.ir import (
     IRBinaryExpr,
     IRCallExpr,
     IRCallbackDecl,
+    IRCollectionMutateAction,
     IRComponent,
     IRComponentInstance,
     IRConditionalNode,
@@ -34,13 +35,16 @@ from web_to_slint.ir import (
     IRDerivedDecl,
     IRDocument,
     IREmitCallbackAction,
+    IRFieldAccessExpr,
     IRIfAction,
     IRIndexExpr,
+    IRLetAction,
     IRListLiteralExpr,
     IRLiteralExpr,
     IRNode,
     IRPropDecl,
     IRRepeatNode,
+    IRSetFieldAction,
     IRSetStateAction,
     IRSlotNode,
     IRStateDecl,
@@ -4144,6 +4148,880 @@ class TestJavaScriptPhase21MappingsAndSemantics(unittest.TestCase):
         mw_off = compile_html(multi_widget, enable_js=False)
         mw_on = compile_html(multi_widget, enable_js=True)
         self.assertEqual(mw_off.code, mw_on.code)
+
+
+class TestPhase5ACollectionFoundation(unittest.TestCase):
+    def _make_structs(self) -> tuple[IRStruct, IRStruct, IRStruct]:
+        user_s = IRStruct(
+            name="UserProfile",
+            fields=[
+                IRStructField("name", IRType.string()),
+                IRStructField("active", IRType.bool()),
+            ],
+        )
+        todo_s = IRStruct(
+            name="TodoItem",
+            fields=[
+                IRStructField("id", IRType.int()),
+                IRStructField("label", IRType.string()),
+                IRStructField("done", IRType.bool()),
+                IRStructField("tags", IRType.list_of(IRType.string())),
+            ],
+        )
+        nested_s = IRStruct(
+            name="NestedState",
+            fields=[
+                IRStructField("title", IRType.string()),
+                IRStructField("meta", IRType.struct_ref("UserProfile")),
+                IRStructField("tags", IRType.list_of(IRType.string())),
+            ],
+        )
+        return user_s, todo_s, nested_s
+
+    def test_let_action_lexical_scoping_shadowing_and_keywords(self) -> None:
+        user_s, _, _ = self._make_structs()
+        doc = IRDocument(
+            title="LetTest",
+            structs=[user_s],
+            state=[
+                IRStateDecl("count", IRType.int(), IRLiteralExpr(1, IRType.int())),
+                IRStateDecl(
+                    "profile",
+                    IRType.struct_ref("UserProfile"),
+                    IRStructLiteralExpr(
+                        "UserProfile",
+                        {
+                            "name": IRLiteralExpr("Ada", IRType.string()),
+                            "active": IRLiteralExpr(True, IRType.bool()),
+                        },
+                    ),
+                ),
+            ],
+            root=IRNode(
+                tag="body",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                children=[
+                    IRNode(
+                        tag="button",
+                        role="widget",
+                        strategy=ConversionStrategy.DIRECT,
+                        text="Run",
+                        events={
+                            "click": [
+                                IRLetAction(
+                                    "x", IRType.int(), IRLiteralExpr(10, IRType.int())
+                                ),
+                                IRIfAction(
+                                    condition=IRLiteralExpr(True, IRType.bool()),
+                                    then_actions=[
+                                        # Evaluates outer x before declaring inner shadowed x.
+                                        IRLetAction(
+                                            "x",
+                                            IRType.int(),
+                                            IRBinaryExpr(
+                                                "+",
+                                                IRVarRefExpr("local", "x"),
+                                                IRLiteralExpr(5, IRType.int()),
+                                            ),
+                                        ),
+                                        IRLetAction(
+                                            "in",
+                                            IRType.string(),
+                                            IRFieldAccessExpr(
+                                                IRVarRefExpr("state", "profile"), "name"
+                                            ),
+                                        ),
+                                        IRSetStateAction(
+                                            "count", IRVarRefExpr("local", "x")
+                                        ),
+                                        IRSetFieldAction(
+                                            IRVarRefExpr("state", "profile"),
+                                            IRVarRefExpr("local", "in"),
+                                            field_path=("name",),
+                                        ),
+                                    ],
+                                    else_actions=[
+                                        # Separate sibling scope can reuse `x` cleanly.
+                                        IRLetAction(
+                                            "x",
+                                            IRType.int(),
+                                            IRLiteralExpr(99, IRType.int()),
+                                        ),
+                                        IRSetStateAction(
+                                            "count", IRVarRefExpr("local", "x")
+                                        ),
+                                    ],
+                                ),
+                                IRSetStateAction(
+                                    "count", IRVarRefExpr("local", "x")
+                                ),
+                            ]
+                        },
+                    )
+                ],
+            ),
+        )
+        res = compile_ir(doc)
+        self.assertIn("let local-x = 10;", res.code)
+        self.assertIn("let local-x-2 = local-x + 5;", res.code)
+        self.assertIn("let local-in = root.profile.name;", res.code)
+        self.assertIn("root.count = local-x-2;", res.code)
+        self.assertIn("root.profile.name = local-in;", res.code)
+        self.assertIn("root.count = local-x;", res.code)
+        self.assertEqual([d for d in res.diagnostics if d.level == "warning"], [])
+
+    def test_typed_assignment_targets_and_readonly_rejections(self) -> None:
+        user_s, todo_s, nested_s = self._make_structs()
+        child_comp = IRComponent(
+            name="Editor",
+            props=[
+                IRPropDecl("roFlag", IRType.bool(), visibility="in"),
+                IRPropDecl("rwFlag", IRType.bool(), visibility="in-out"),
+            ],
+            root=IRNode(
+                tag="button",
+                role="widget",
+                strategy=ConversionStrategy.DIRECT,
+                text="Toggle",
+                events={
+                    "click": [
+                        IRSetFieldAction(
+                            IRVarRefExpr("prop", "rwFlag"),
+                            IRUnaryExpr("!", IRVarRefExpr("prop", "rwFlag")),
+                        ),
+                        IRSetFieldAction(
+                            IRVarRefExpr("prop", "roFlag"),
+                            IRLiteralExpr(True, IRType.bool()),
+                        ),
+                    ]
+                },
+            ),
+        )
+        doc = IRDocument(
+            title="AssignTargets",
+            structs=[user_s, todo_s, nested_s],
+            components=[child_comp],
+            state=[
+                IRStateDecl("idx", IRType.int(), IRLiteralExpr(0, IRType.int())),
+                IRStateDecl(
+                    "profile",
+                    IRType.struct_ref("UserProfile"),
+                    IRStructLiteralExpr(
+                        "UserProfile",
+                        {
+                            "name": IRLiteralExpr("Ada", IRType.string()),
+                            "active": IRLiteralExpr(True, IRType.bool()),
+                        },
+                    ),
+                ),
+                IRStateDecl(
+                    "nested",
+                    IRType.struct_ref("NestedState"),
+                    IRStructLiteralExpr(
+                        "NestedState",
+                        {
+                            "title": IRLiteralExpr("Main", IRType.string()),
+                            "meta": IRStructLiteralExpr(
+                                "UserProfile",
+                                {
+                                    "name": IRLiteralExpr("Grace", IRType.string()),
+                                    "active": IRLiteralExpr(False, IRType.bool()),
+                                },
+                            ),
+                        },
+                    ),
+                ),
+                IRStateDecl(
+                    "items",
+                    IRType.list_of(IRType.struct_ref("TodoItem")),
+                    IRListLiteralExpr(
+                        [
+                            IRStructLiteralExpr(
+                                "TodoItem",
+                                {
+                                    "id": IRLiteralExpr(1, IRType.int()),
+                                    "label": IRLiteralExpr("One", IRType.string()),
+                                    "done": IRLiteralExpr(False, IRType.bool()),
+                                },
+                            )
+                        ],
+                        IRType.struct_ref("TodoItem"),
+                    ),
+                ),
+            ],
+            constants=[
+                IRConstDecl("fixedNum", IRType.int(), IRLiteralExpr(7, IRType.int())),
+            ],
+            root=IRNode(
+                tag="body",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                children=[
+                    IRNode(
+                        tag="button",
+                        role="widget",
+                        strategy=ConversionStrategy.DIRECT,
+                        text="Mutate",
+                        events={
+                            "click": [
+                                IRSetFieldAction(
+                                    IRVarRefExpr("state", "profile"),
+                                    IRLiteralExpr("Linus", IRType.string()),
+                                    field_path=("name",),
+                                ),
+                                IRSetFieldAction(
+                                    IRFieldAccessExpr(
+                                        IRVarRefExpr("state", "nested"), "meta"
+                                    ),
+                                    IRLiteralExpr("Updated", IRType.string()),
+                                    field_path=("name",),
+                                ),
+                                IRSetFieldAction(
+                                    IRIndexExpr(
+                                        IRVarRefExpr("state", "items"),
+                                        IRVarRefExpr("state", "idx"),
+                                    ),
+                                    IRStructLiteralExpr(
+                                        "TodoItem",
+                                        {
+                                            "id": IRLiteralExpr(2, IRType.int()),
+                                            "label": IRLiteralExpr("Two", IRType.string()),
+                                            "done": IRLiteralExpr(True, IRType.bool()),
+                                        },
+                                    ),
+                                ),
+                                IRSetFieldAction(
+                                    IRIndexExpr(
+                                        IRVarRefExpr("state", "items"),
+                                        IRVarRefExpr("state", "idx"),
+                                    ),
+                                    IRUnaryExpr(
+                                        "!",
+                                        IRFieldAccessExpr(
+                                            IRIndexExpr(
+                                                IRVarRefExpr("state", "items"),
+                                                IRVarRefExpr("state", "idx"),
+                                            ),
+                                            "done",
+                                        ),
+                                    ),
+                                    field_path=("done",),
+                                ),
+                                # Invalid targets must emit diagnostics, never bad Slint.
+                                IRLetAction(
+                                    "tmp", IRType.int(), IRLiteralExpr(1, IRType.int())
+                                ),
+                                IRSetFieldAction(
+                                    IRVarRefExpr("local", "tmp"),
+                                    IRLiteralExpr(2, IRType.int()),
+                                ),
+                                IRSetFieldAction(
+                                    IRVarRefExpr("const", "fixedNum"),
+                                    IRLiteralExpr(3, IRType.int()),
+                                ),
+                            ]
+                        },
+                    ),
+                    IRRepeatNode(
+                        iterable=IRVarRefExpr("state", "items"),
+                        item_name="item",
+                        index_name="i",
+                        template=IRNode(
+                            tag="button",
+                            role="widget",
+                            strategy=ConversionStrategy.DIRECT,
+                            text="Row",
+                            events={
+                                "click": [
+                                    IRSetFieldAction(
+                                        IRVarRefExpr("loop_item", "item"),
+                                        IRUnaryExpr(
+                                            "!",
+                                            IRVarRefExpr("loop_item", "item", ("done",)),
+                                        ),
+                                        field_path=("done",),
+                                    ),
+                                    IRSetFieldAction(
+                                        IRVarRefExpr("loop_index", "i"),
+                                        IRLiteralExpr(0, IRType.int()),
+                                    ),
+                                ]
+                            },
+                        ),
+                    ),
+                ],
+            ),
+        )
+        res = compile_ir(doc)
+        self.assertIn("root.rw-flag = !root.rw-flag;", res.code)
+        self.assertIn('root.profile.name = "Linus";', res.code)
+        self.assertIn('root.nested.meta.name = "Updated";', res.code)
+        self.assertIn(
+            'root.items[root.idx] = { id: 2, label: "Two", done: true, tags: [] };',
+            res.code,
+        )
+        self.assertIn("root.items[root.idx].done = !root.items[root.idx].done;", res.code)
+        self.assertIn("item.done = !item.done;", res.code)
+
+        warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+        self.assertTrue(any("read-only prop 'roFlag'" in m for m in warnings))
+        self.assertTrue(any("cannot mutate local reference 'tmp'" in m for m in warnings))
+        self.assertTrue(any("cannot mutate const reference 'fixedNum'" in m for m in warnings))
+        self.assertTrue(any("cannot mutate loop_index reference 'i'" in m for m in warnings))
+
+    def test_collection_mutate_actions_nested_and_invalid(self) -> None:
+        user_s, todo_s, nested_s = self._make_structs()
+        doc = IRDocument(
+            title="CollectionMutate",
+            structs=[user_s, todo_s, nested_s],
+            state=[
+                IRStateDecl("count", IRType.int(), IRLiteralExpr(0, IRType.int())),
+                IRStateDecl(
+                    "emptyItems",
+                    IRType.list_of(IRType.struct_ref("TodoItem")),
+                    IRListLiteralExpr([], IRType.struct_ref("TodoItem")),
+                ),
+                IRStateDecl(
+                    "matrix",
+                    IRType.list_of(IRType.list_of(IRType.int())),
+                    IRListLiteralExpr(
+                        [
+                            IRListLiteralExpr(
+                                [IRLiteralExpr(1, IRType.int())], IRType.int()
+                            )
+                        ],
+                        IRType.list_of(IRType.int()),
+                    ),
+                ),
+                IRStateDecl(
+                    "nested",
+                    IRType.struct_ref("NestedState"),
+                    IRStructLiteralExpr(
+                        "NestedState",
+                        {
+                            "title": IRLiteralExpr("S", IRType.string()),
+                            "meta": IRStructLiteralExpr(
+                                "UserProfile",
+                                {
+                                    "name": IRLiteralExpr("A", IRType.string()),
+                                    "active": IRLiteralExpr(True, IRType.bool()),
+                                },
+                            ),
+                        },
+                    ),
+                ),
+            ],
+            root=IRNode(
+                tag="body",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                children=[
+                    IRNode(
+                        tag="button",
+                        role="widget",
+                        strategy=ConversionStrategy.DIRECT,
+                        text="Ops",
+                        events={
+                            "click": [
+                                IRCollectionMutateAction(
+                                    target=IRVarRefExpr("state", "emptyItems"),
+                                    op="push",
+                                    value=IRStructLiteralExpr(
+                                        "TodoItem",
+                                        {
+                                            "id": IRLiteralExpr(1, IRType.int()),
+                                            "label": IRLiteralExpr("A", IRType.string()),
+                                            "done": IRLiteralExpr(False, IRType.bool()),
+                                        },
+                                    ),
+                                ),
+                                IRCollectionMutateAction(
+                                    target=IRVarRefExpr("state", "emptyItems"),
+                                    op="insert",
+                                    index=IRLiteralExpr(0, IRType.int()),
+                                    value=IRStructLiteralExpr(
+                                        "TodoItem",
+                                        {
+                                            "id": IRLiteralExpr(2, IRType.int()),
+                                            "label": IRLiteralExpr("B", IRType.string()),
+                                            "done": IRLiteralExpr(True, IRType.bool()),
+                                        },
+                                    ),
+                                ),
+                                IRCollectionMutateAction(
+                                    target=IRVarRefExpr("state", "emptyItems"),
+                                    op="remove",
+                                    index=IRLiteralExpr(0, IRType.int()),
+                                ),
+                                IRCollectionMutateAction(
+                                    target=IRFieldAccessExpr(
+                                        IRVarRefExpr("state", "nested"), "tags"
+                                    ),
+                                    op="push",
+                                    value=IRLiteralExpr("core", IRType.string()),
+                                ),
+                                IRCollectionMutateAction(
+                                    target=IRIndexExpr(
+                                        IRVarRefExpr("state", "matrix"),
+                                        IRLiteralExpr(0, IRType.int()),
+                                    ),
+                                    op="push",
+                                    value=IRLiteralExpr(9, IRType.int()),
+                                ),
+                                # Invalid: push on non-list int state.
+                                IRCollectionMutateAction(
+                                    target=IRVarRefExpr("state", "count"),
+                                    op="push",
+                                    value=IRLiteralExpr(5, IRType.int()),
+                                ),
+                            ]
+                        },
+                    ),
+                    IRRepeatNode(
+                        iterable=IRVarRefExpr("state", "emptyItems"),
+                        item_name="item",
+                        template=IRNode(
+                            tag="button",
+                            role="widget",
+                            strategy=ConversionStrategy.DIRECT,
+                            text="Tag",
+                            events={
+                                "click": [
+                                    IRCollectionMutateAction(
+                                        target=IRFieldAccessExpr(
+                                            IRVarRefExpr("loop_item", "item"), "tags"
+                                        ),
+                                        op="push",
+                                        value=IRLiteralExpr("x", IRType.string()),
+                                    )
+                                ]
+                            },
+                        ),
+                    ),
+                ],
+            ),
+        )
+        res = compile_ir(doc)
+        self.assertIn("in-out property <[TodoItem]> empty-items: [];", res.code)
+        self.assertIn(
+            'root.empty-items.push({ id: 1, label: "A", done: false, tags: [] });',
+            res.code,
+        )
+        self.assertIn(
+            'root.empty-items.insert(0, { id: 2, label: "B", done: true, tags: [] });',
+            res.code,
+        )
+        self.assertIn("root.empty-items.remove(0);", res.code)
+        self.assertIn('root.nested.tags.push("core");', res.code)
+        self.assertIn("root.matrix[0].push(9);", res.code)
+        self.assertIn('item.tags.push("x");', res.code)
+        self.assertTrue(
+            any(
+                d.level == "warning" and "cannot perform 'push' on non-list target" in d.message
+                for d in res.diagnostics
+            )
+        )
+
+    def test_empty_mutable_list_initialization_for_state_props_and_structs(self) -> None:
+        _, todo_s, _ = self._make_structs()
+        comp = IRComponent(
+            name="ListHolder",
+            props=[
+                IRPropDecl("rwList", IRType.list_of(IRType.string()), visibility="in-out"),
+                IRPropDecl("roList", IRType.list_of(IRType.string()), visibility="in"),
+            ],
+            root=IRNode(tag="div", role="container", strategy=ConversionStrategy.COMPOSITE),
+        )
+        doc = IRDocument(
+            title="EmptyListInit",
+            structs=[todo_s],
+            components=[comp],
+            state=[
+                IRStateDecl(
+                    "empty",
+                    IRType.list_of(IRType.struct_ref("TodoItem")),
+                    IRListLiteralExpr([], IRType.struct_ref("TodoItem")),
+                ),
+                IRStateDecl(
+                    "single",
+                    IRType.struct_ref("TodoItem"),
+                    IRStructLiteralExpr(
+                        "TodoItem",
+                        {
+                            "id": IRLiteralExpr(1, IRType.int()),
+                            "label": IRLiteralExpr("Init", IRType.string()),
+                            "done": IRLiteralExpr(False, IRType.bool()),
+                        },
+                    ),
+                ),
+            ],
+            root=IRNode(
+                tag="body",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                children=[IRComponentInstance("ListHolder")],
+            ),
+        )
+        res = compile_ir(doc)
+        self.assertIn("in-out property <[string]> rw-list: [];", res.code)
+        self.assertIn("in property <[string]> ro-list;", res.code)
+        self.assertNotIn("in property <[string]> ro-list: [];", res.code)
+        self.assertIn("in-out property <[TodoItem]> empty: [];", res.code)
+        self.assertIn(
+            'in-out property <TodoItem> single: { id: 1, label: "Init", done: false, tags: [] };',
+            res.code,
+        )
+
+    def test_two_way_bindings_struct_repeater_and_non_bindable_fallback(self) -> None:
+        user_s, todo_s, _ = self._make_structs()
+        doc = IRDocument(
+            title="TwoWay",
+            structs=[user_s, todo_s],
+            state=[
+                IRStateDecl(
+                    "profile",
+                    IRType.struct_ref("UserProfile"),
+                    IRStructLiteralExpr(
+                        "UserProfile",
+                        {
+                            "name": IRLiteralExpr("Ada", IRType.string()),
+                            "active": IRLiteralExpr(True, IRType.bool()),
+                        },
+                    ),
+                ),
+                IRStateDecl(
+                    "items",
+                    IRType.list_of(IRType.struct_ref("TodoItem")),
+                    IRListLiteralExpr([], IRType.struct_ref("TodoItem")),
+                ),
+            ],
+            root=IRNode(
+                tag="body",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                children=[
+                    IRNode(
+                        tag="input",
+                        role="input",
+                        strategy=ConversionStrategy.DIRECT,
+                        attributes={"type": "text"},
+                        dynamic_attributes={
+                            "value": IRVarRefExpr("state", "profile", ("name",))
+                        },
+                    ),
+                    IRNode(
+                        tag="input",
+                        role="input",
+                        strategy=ConversionStrategy.DIRECT,
+                        attributes={"type": "text"},
+                        dynamic_attributes={
+                            "value": IRFieldAccessExpr(
+                                IRIndexExpr(
+                                    IRVarRefExpr("state", "items"),
+                                    IRLiteralExpr(0, IRType.int()),
+                                ),
+                                "label",
+                            )
+                        },
+                    ),
+                    IRRepeatNode(
+                        iterable=IRVarRefExpr("state", "items"),
+                        item_name="item",
+                        template=IRNode(
+                            tag="div",
+                            role="container",
+                            strategy=ConversionStrategy.COMPOSITE,
+                            children=[
+                                IRNode(
+                                    tag="input",
+                                    role="input",
+                                    strategy=ConversionStrategy.DIRECT,
+                                    attributes={"type": "text"},
+                                    dynamic_attributes={
+                                        "value": IRVarRefExpr("loop_item", "item", ("label",))
+                                    },
+                                ),
+                                IRNode(
+                                    tag="input",
+                                    role="input",
+                                    strategy=ConversionStrategy.DIRECT,
+                                    attributes={"type": "checkbox"},
+                                    dynamic_attributes={
+                                        "checked": IRVarRefExpr("loop_item", "item", ("done",))
+                                    },
+                                ),
+                            ],
+                        ),
+                    ),
+                ],
+            ),
+        )
+        res = compile_ir(doc)
+        self.assertIn("text <=> root.profile.name;", res.code)
+        self.assertIn("text: root.items[0].label;", res.code)
+        self.assertNotIn("text <=> root.items[0].label;", res.code)
+        self.assertIn("text <=> item.label;", res.code)
+        self.assertIn("checked <=> item.done;", res.code)
+
+    def test_optimizer_protects_loop_item_indexed_and_two_way_props(self) -> None:
+        tree = [
+            SlintNode(
+                element="VerticalLayout",
+                for_loop=("item", "idx", "root.items"),
+                children=[
+                    SlintNode(
+                        element="Rectangle",
+                        properties=[
+                            SlintProperty("opacity", "item.alpha", "raw"),
+                            SlintProperty("visible", "item.shown", "raw"),
+                            SlintProperty("clip", "false", "raw"),
+                        ],
+                    ),
+                    SlintNode(
+                        element="Text",
+                        properties=[
+                            SlintProperty("opacity", "root.alphas[idx]", "raw"),
+                            SlintProperty("text", "item.label", "raw"),
+                        ],
+                    ),
+                    SlintNode(
+                        element="LineEdit",
+                        properties=[
+                            SlintProperty("text", "item.label", "two_way"),
+                        ],
+                    ),
+                ],
+            )
+        ]
+        _eliminate_redundant_properties_in_tree(tree, parent_element="Window")
+        rect_props = {p.name: p.value for p in tree[0].children[0].properties}  # type: ignore[union-attr]
+        text_props = {p.name: p.value for p in tree[0].children[1].properties}  # type: ignore[union-attr]
+        edit_props = {p.name: (p.value, p.kind) for p in tree[0].children[2].properties}  # type: ignore[union-attr]
+        self.assertEqual(rect_props.get("opacity"), "item.alpha")
+        self.assertEqual(rect_props.get("visible"), "item.shown")
+        self.assertNotIn("clip", rect_props)
+        self.assertEqual(text_props.get("opacity"), "root.alphas[idx]")
+        self.assertEqual(edit_props.get("text"), ("item.label", "two_way"))
+
+    def test_filtered_repeater_spacing_and_diagnostics(self) -> None:
+        _, todo_s, _ = self._make_structs()
+        # Case 1: sole child inside VerticalLayout with gap: 8px -> moves spacing to padding-bottom.
+        doc_sole = IRDocument(
+            title="FilteredSole",
+            structs=[todo_s],
+            state=[
+                IRStateDecl("onlyDone", IRType.bool(), IRLiteralExpr(False, IRType.bool())),
+                IRStateDecl(
+                    "items",
+                    IRType.list_of(IRType.struct_ref("TodoItem")),
+                    IRListLiteralExpr([], IRType.struct_ref("TodoItem")),
+                ),
+            ],
+            root=IRNode(
+                tag="body",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                styles={"display": "flex", "flex-direction": "column", "gap": "8px"},
+                children=[
+                    IRRepeatNode(
+                        iterable=IRVarRefExpr("state", "items"),
+                        item_name="item",
+                        index_name="i",
+                        key_expr=IRVarRefExpr("loop_item", "item", ("id",)),
+                        filter_condition=IRBinaryExpr(
+                            "||",
+                            IRUnaryExpr("!", IRVarRefExpr("state", "onlyDone")),
+                            IRVarRefExpr("loop_item", "item", ("done",)),
+                        ),
+                        template=IRNode(
+                            tag="div",
+                            role="container",
+                            strategy=ConversionStrategy.COMPOSITE,
+                            styles={"height": "24px"},
+                            children=[
+                                IRNode(
+                                    tag="span",
+                                    role="text",
+                                    strategy=ConversionStrategy.DIRECT,
+                                    dynamic_text=IRVarRefExpr("loop_item", "item", ("label",)),
+                                )
+                            ],
+                        ),
+                    )
+                ],
+            ),
+        )
+        res_sole = compile_ir(doc_sole)
+        self.assertIn("for item[i] in root.items : VerticalLayout {", res_sole.code)
+        self.assertIn("if !root.only-done || item.done : VerticalLayout {", res_sole.code)
+        self.assertIn("padding-bottom: 8px;", res_sole.code)
+        self.assertNotIn("spacing: 0px;", res_sole.code)
+        self.assertNotIn("spacing: 8px;", res_sole.code)
+        infos = [d.message for d in res_sole.diagnostics if d.level == "info"]
+        self.assertTrue(any("positional identity" in m for m in infos))
+        self.assertTrue(any("source model" in m for m in infos))
+
+        # Case 2: mixed siblings -> keeps outer spacing: 8px, wraps filtered repeater in 0-spacing box.
+        doc_mixed = IRDocument(
+            title="FilteredMixed",
+            structs=[todo_s],
+            state=[
+                IRStateDecl("onlyDone", IRType.bool(), IRLiteralExpr(False, IRType.bool())),
+                IRStateDecl(
+                    "items",
+                    IRType.list_of(IRType.struct_ref("TodoItem")),
+                    IRListLiteralExpr([], IRType.struct_ref("TodoItem")),
+                ),
+            ],
+            root=IRNode(
+                tag="body",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                styles={"display": "flex", "flex-direction": "column", "gap": "8px"},
+                children=[
+                    IRNode(tag="p", role="text", strategy=ConversionStrategy.DIRECT, text="Header"),
+                    IRRepeatNode(
+                        iterable=IRVarRefExpr("state", "items"),
+                        item_name="item",
+                        filter_condition=IRVarRefExpr("loop_item", "item", ("done",)),
+                        template=IRNode(
+                            tag="div",
+                            role="container",
+                            strategy=ConversionStrategy.COMPOSITE,
+                            styles={"height": "24px"},
+                        ),
+                    ),
+                    IRNode(tag="p", role="text", strategy=ConversionStrategy.DIRECT, text="Footer"),
+                ],
+            ),
+        )
+        res_mixed = compile_ir(doc_mixed)
+        self.assertIn("spacing: 8px;", res_mixed.code)
+        self.assertIn("padding-bottom: 8px;", res_mixed.code)
+        self.assertNotIn("spacing: 0px;", res_mixed.code)
+
+
+class TestPhase5BStructuredJS(unittest.TestCase):
+    def test_spread_ast_and_override_order_in_js(self) -> None:
+        from web_to_slint.javascript.script_ast import (
+            JSArrayLiteral,
+            JSObjectLiteral,
+            JSSpreadElement,
+            parse_javascript,
+        )
+
+        prog, diags = parse_javascript(
+            "const a = { x: 1, y: 2 }; const b = { x: 9, ...a, y: 20, z: 3 }; const arr = [0, ...[1, 2], 3];"
+        )
+        self.assertEqual(diags, [])
+        obj_b = prog.body[1].init  # type: ignore[union-attr]
+        self.assertIsInstance(obj_b, JSObjectLiteral)
+        self.assertEqual(obj_b.entries[0][0], "x")
+        self.assertIsNone(obj_b.entries[1][0])
+        self.assertIsInstance(obj_b.entries[1][1], JSSpreadElement)
+        self.assertEqual([k for k, _ in obj_b.entries], ["x", None, "y", "z"])
+
+        arr_e = prog.body[2].init  # type: ignore[union-attr]
+        self.assertIsInstance(arr_e, JSArrayLiteral)
+        self.assertIsInstance(arr_e.elements[1], JSSpreadElement)
+
+    def test_vanilla_js_structured_state_spread_nested_updates_and_destructuring(self) -> None:
+        html = """<!DOCTYPE html>
+<html><head><title>JSStruct</title></head><body>
+  <span id="out"></span>
+  <span id="snap"></span>
+  <button id="edit">Edit</button>
+  <button id="spread">Spread</button>
+  <script>
+    let user = { name: "Ada", meta: { role: "dev", level: 1 } };
+    const out = document.getElementById("out");
+    const snap = document.getElementById("snap");
+    const editBtn = document.getElementById("edit");
+    const spreadBtn = document.getElementById("spread");
+
+    out.textContent = `${user.name}:${user.meta.role}:${user.meta.level}`;
+
+    editBtn.addEventListener("click", () => {
+      const { name: prevName, meta: { role: prevRole } } = user;
+      user.meta.role = "lead";
+      user.meta.level++;
+      user.meta.level += 2;
+      snap.textContent = `${prevName}:${prevRole}`;
+      out.textContent = `${user.name}:${user.meta.role}:${user.meta.level}`;
+    });
+
+    spreadBtn.addEventListener("click", () => {
+      const override = { name: "Grace", meta: user.meta };
+      user = { name: "Ignored", ...user, ...override };
+      out.textContent = `${user.name}:${user.meta.role}:${user.meta.level}`;
+    });
+  </script>
+</body></html>"""
+        res = compile_html(html, enable_js=True)
+        warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+        self.assertEqual(warnings, [], res.diagnostics)
+        self.assertIn("export struct User {", res.code)
+        self.assertIn("export struct UserMeta {", res.code)
+        self.assertIn('root.user.meta.role = "lead";', res.code)
+        self.assertIn("root.user.meta.level = root.user.meta.level + 1;", res.code)
+        self.assertIn("root.user.meta.level = root.user.meta.level + 2;", res.code)
+        # Destructuring snapshot emits a `let` local copy before mutating `root.user`.
+        self.assertIn("let destruct-1 = root.user;", res.code)
+        self.assertIn("destruct-1.name", res.code)
+        self.assertIn("destruct-1.meta.role", res.code)
+
+    def test_js_object_reference_equality_and_const_mutation_rejected(self) -> None:
+        html = """<!DOCTYPE html>
+<html><head><title>JSErrs</title></head><body>
+  <span id="out"></span>
+  <button id="btn">Go</button>
+  <script>
+    let a = { id: 1, name: "A" };
+    let b = { id: 1, name: "A" };
+    const frozen = { id: 2, name: "B" };
+    const out = document.getElementById("out");
+    document.getElementById("btn").addEventListener("click", () => {
+      if (a === b) { out.textContent = "eq"; }
+      frozen.name = "Nope";
+    });
+  </script>
+</body></html>"""
+        res = compile_html(html, enable_js=True)
+        warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+        self.assertTrue(
+            any("reference equality" in m for m in warnings),
+            warnings,
+        )
+        self.assertTrue(
+            any("const variable 'frozen'" in m for m in warnings),
+            warnings,
+        )
+        self.assertNotIn("root.a == root.b", res.code)
+        self.assertNotIn('root.frozen.name = "Nope";', res.code)
+
+
+    def test_js_array_destructuring_holes_and_destructured_param(self) -> None:
+        html = """<!DOCTYPE html>
+<html><head><title>JSDestruct</title></head><body>
+  <span id="out"></span>
+  <button id="btn">Run</button>
+  <script>
+    const arr = ["first", "second", "third"];
+    const [head, , third, missing = "fallback"] = arr;
+    const out = document.getElementById("out");
+    function formatPair({ a, b }) {
+      out.textContent = `${a}-${b}`;
+    }
+    document.getElementById("btn").addEventListener("click", () => {
+      formatPair({ a: head, b: `${third}:${missing}` });
+    });
+  </script>
+</body></html>"""
+        res = compile_html(html, enable_js=True)
+        warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+        self.assertEqual(warnings, [], res.diagnostics)
+        self.assertIn("first-third:fallback", res.code)
 
 
 if __name__ == "__main__":

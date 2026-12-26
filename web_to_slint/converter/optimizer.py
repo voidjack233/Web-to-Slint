@@ -262,11 +262,24 @@ def _is_redundant_fill_parent(
 _DYNAMIC_PROP_MARKERS = ("root.", "self.", "parent.", "?", "\\{", "Math.", "min(", "max(", "abs(")
 
 
-def _is_dynamic_prop_value(prop: SlintProperty) -> bool:
+def _is_dynamic_prop_value(
+    prop: SlintProperty,
+    active_loop_vars: frozenset[str] = frozenset(),
+) -> bool:
+    if prop.kind == "two_way":
+        return True
     if prop.kind != "raw" or not isinstance(prop.value, str):
         return False
     val = prop.value
-    return any(marker in val for marker in _DYNAMIC_PROP_MARKERS)
+    if "[" in val:
+        return True
+    if any(marker in val for marker in _DYNAMIC_PROP_MARKERS):
+        return True
+    if active_loop_vars:
+        for lv in active_loop_vars:
+            if re.search(rf"(?<![a-zA-Z0-9_-]){re.escape(lv)}(?![a-zA-Z0-9_-])", val):
+                return True
+    return False
 
 
 _NODE_PROP_REF_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9_-]*)\.([a-zA-Z][a-zA-Z0-9_-]*)\b")
@@ -313,6 +326,7 @@ def _eliminate_redundant_props_for_element(
     properties: list[SlintProperty],
     parent_element: str | None,
     protected_props: set[str] | None = None,
+    active_loop_vars: frozenset[str] = frozenset(),
 ) -> list[SlintProperty]:
     defaults = _CUSTOM_COMPONENT_DEFAULTS.get(element) or _NATIVE_ELEMENT_DEFAULTS.get(
         element
@@ -330,7 +344,7 @@ def _eliminate_redundant_props_for_element(
     for idx, prop in enumerate(properties):
         if protected_props and prop.name.replace("_", "-") in protected_props:
             continue
-        if _is_dynamic_prop_value(prop):
+        if _is_dynamic_prop_value(prop, active_loop_vars):
             continue
         if has_drop_shadow and prop.name in _DROP_SHADOW_SHAPE_PROPS:
             continue
@@ -395,6 +409,7 @@ def _eliminate_redundant_properties_in_tree(
     nodes: list[SlintNode | SlintComment | SlintSlot],
     parent_element: str | None,
     protected_by_id: dict[str, set[str]] | None = None,
+    active_loop_vars: frozenset[str] = frozenset(),
 ) -> list[SlintNode | SlintComment | SlintSlot]:
     protected_map = (
         protected_by_id
@@ -404,6 +419,12 @@ def _eliminate_redundant_properties_in_tree(
     for item in nodes:
         if not isinstance(item, SlintNode):
             continue
+        next_loop_vars = active_loop_vars
+        if item.for_loop is not None:
+            added = {item.for_loop[0]}
+            if item.for_loop[1]:
+                added.add(item.for_loop[1])
+            next_loop_vars = active_loop_vars | added
         item_protected = (
             protected_map.get(item.node_id.replace("_", "-"))
             if item.node_id
@@ -414,11 +435,13 @@ def _eliminate_redundant_properties_in_tree(
             item.properties,
             parent_element=parent_element,
             protected_props=item_protected,
+            active_loop_vars=next_loop_vars,
         )
         if item.children:
             _eliminate_redundant_properties_in_tree(
                 item.children,
                 parent_element=item.element,
                 protected_by_id=protected_map,
+                active_loop_vars=next_loop_vars,
             )
     return nodes

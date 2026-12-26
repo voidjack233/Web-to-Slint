@@ -120,6 +120,7 @@ class ConverterProtocol(Protocol):
         child: IRChild,
         ctx: _ConvertContext,
         parent_layout: str = "VerticalLayout",
+        parent_spacing: str | None = None,
     ) -> list[SlintNode | SlintComment | SlintSlot]: ...
 
     def _convert_children(

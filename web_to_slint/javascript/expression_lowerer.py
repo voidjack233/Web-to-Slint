@@ -8,6 +8,7 @@ from ..ir import (
     IRBinaryExpr,
     IRCallExpr,
     IRExpr,
+    IRFieldAccessExpr,
     IRIndexExpr,
     IRListLiteralExpr,
     IRLiteralExpr,
@@ -23,6 +24,7 @@ from ..ir import (
 from .registry import JSMappingRegistry, get_js_mapping_registry
 from .script_ast import (
     JSArrayLiteral,
+    JSArrayPattern,
     JSArrowFunc,
     JSAssignExpr,
     JSBinaryExpr,
@@ -33,7 +35,9 @@ from .script_ast import (
     JSLiteral,
     JSMemberExpr,
     JSObjectLiteral,
+    JSObjectPattern,
     JSReturnStmt,
+    JSSpreadElement,
     JSTemplateLiteral,
     JSTernaryExpr,
     JSUnaryExpr,
@@ -41,7 +45,8 @@ from .script_ast import (
     JSUpdateExpr,
     SourceSpan,
 )
-from .type_infer import infer_expr_type
+from .struct_types import StructRegistry, bind_destructuring_pattern, types_compatible
+from .type_infer import infer_expr_type, unify_types
 
 
 class _UnsetType:
@@ -80,6 +85,7 @@ class JSLoweringEnv:
         default_factory=set
     )
     js_registry: JSMappingRegistry = field(default_factory=get_js_mapping_registry)
+    struct_registry: StructRegistry | None = None
     mutated_text_nodes: set[int] = field(default_factory=set)
     active_event_param: str | None = None
     active_event_target_node: IRNode | None = None
@@ -158,6 +164,8 @@ def contains_unsupported(expr: IRExpr) -> bool:
         return any(contains_unsupported(a) for a in expr.args)
     if isinstance(expr, IRIndexExpr):
         return contains_unsupported(expr.target) or contains_unsupported(expr.index)
+    if isinstance(expr, IRFieldAccessExpr):
+        return contains_unsupported(expr.target)
     if isinstance(expr, IRListLiteralExpr):
         return any(contains_unsupported(item) for item in expr.items)
     if isinstance(expr, IRStructLiteralExpr):
@@ -221,6 +229,8 @@ def _substitute_expr(expr: JSExpr, param_map: dict[str, JSExpr]) -> JSExpr:
                 else None
             ),
         )
+    if isinstance(expr, JSSpreadElement):
+        return JSSpreadElement(_substitute_expr(expr.argument, param_map), expr.span)
     if isinstance(expr, JSObjectLiteral):
         return JSObjectLiteral(
             [(k, _substitute_expr(v, param_map)) for k, v in expr.entries],
@@ -306,19 +316,33 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
     if isinstance(expr, JSObjectLiteral):
         obj: dict[str, Any] = {}
         for k, v_expr in expr.entries:
-            ok, v = try_eval_static(v_expr, env)
-            if not ok:
+            if k is None and isinstance(v_expr, JSSpreadElement):
+                ok, sv = try_eval_static(v_expr.argument, env)
+                if not ok or not isinstance(sv, dict):
+                    return False, None
+                obj.update(sv)
+            elif k is not None:
+                ok, v = try_eval_static(v_expr, env)
+                if not ok:
+                    return False, None
+                obj[k] = v
+            else:
                 return False, None
-            obj[k] = v
         return True, obj
 
     if isinstance(expr, JSArrayLiteral):
         arr: list[Any] = []
         for el_expr in expr.elements:
-            ok, v = try_eval_static(el_expr, env)
-            if not ok:
-                return False, None
-            arr.append(v)
+            if isinstance(el_expr, JSSpreadElement):
+                ok, sv = try_eval_static(el_expr.argument, env)
+                if not ok or not isinstance(sv, list):
+                    return False, None
+                arr.extend(sv)
+            else:
+                ok, v = try_eval_static(el_expr, env)
+                if not ok:
+                    return False, None
+                arr.append(v)
         return True, arr
 
     if isinstance(expr, JSTemplateLiteral):
@@ -370,6 +394,8 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
         if op in ("===", "=="):
             if isinstance(lv, IRNode) or isinstance(rv, IRNode):
                 return True, lv is rv
+            if not (_is_static_scalar(lv) and _is_static_scalar(rv)):
+                return False, None
             if isinstance(lv, bool) != isinstance(rv, bool):
                 if op == "===":
                     return True, False
@@ -377,6 +403,8 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
         if op in ("!==", "!="):
             if isinstance(lv, IRNode) or isinstance(rv, IRNode):
                 return True, lv is not rv
+            if not (_is_static_scalar(lv) and _is_static_scalar(rv)):
+                return False, None
             if isinstance(lv, bool) != isinstance(rv, bool):
                 if op == "!==":
                     return True, True
@@ -748,7 +776,44 @@ def _resolve_dom_expr(expr: JSExpr, env: JSLoweringEnv) -> IRNode | None:
     return None
 
 
-def lower_js_expr(expr: JSExpr, env: JSLoweringEnv) -> tuple[IRExpr, IRType]:
+def _lower_static_dict_to_typed_fields(
+    data: dict[str, Any],
+    struct_registry: StructRegistry,
+    hint: str,
+) -> dict[str, tuple[IRExpr, IRType]] | None:
+    out: dict[str, tuple[IRExpr, IRType]] = {}
+    for k, v in data.items():
+        if isinstance(v, dict):
+            sub = _lower_static_dict_to_typed_fields(v, struct_registry, f"{hint}_{k}")
+            if sub is None:
+                return None
+            sn = struct_registry.register_inferred(f"{hint}_{k}", {sk: st for sk, (_, st) in sub.items()})
+            out[k] = (IRStructLiteralExpr(sn, {sk: se for sk, (se, _) in sub.items()}), IRType.struct_ref(sn))
+        elif v is not None and _is_static_scalar(v):
+            conv = _static_to_ir(v)
+            if conv is None:
+                return None
+            out[k] = conv
+        else:
+            return None
+    return out
+
+
+def _extract_struct_field_ir(base_ir: IRExpr, field_name: str) -> IRExpr:
+    if isinstance(base_ir, IRStructLiteralExpr) and field_name in base_ir.fields:
+        return base_ir.fields[field_name]
+    if isinstance(base_ir, IRVarRefExpr):
+        return IRVarRefExpr(base_ir.scope, base_ir.name, base_ir.field_path + (field_name,))
+    return IRFieldAccessExpr(base_ir, field_name)
+
+
+def lower_js_expr(
+    expr: JSExpr,
+    env: JSLoweringEnv,
+    *,
+    expected_type: IRType | None = None,
+    struct_hint: str = "Object",
+) -> tuple[IRExpr, IRType]:
     """Lower a JSExpr into a typed framework-neutral IRExpr."""
     if isinstance(expr, JSLiteral):
         if expr.kind == "int":
@@ -859,7 +924,317 @@ def lower_js_expr(expr: JSExpr, env: JSLoweringEnv) -> tuple[IRExpr, IRType]:
             if conv is not None:
                 return conv
 
-    if isinstance(expr, (JSObjectLiteral, JSArrayLiteral)):
+    if isinstance(expr, JSObjectLiteral):
+        if env.struct_registry is not None:
+            reg = env.struct_registry
+            if expected_type is not None and expected_type.kind == "struct" and expected_type.struct_name:
+                reg.materialize_type(expected_type)
+            exp_st_def = (
+                reg.get(expected_type.struct_name)
+                if expected_type is not None and expected_type.kind == "struct" and expected_type.struct_name
+                else None
+            )
+            exp_field_map = {f.name: f.field_type for f in exp_st_def.fields} if exp_st_def is not None else {}
+
+            ordered: dict[str, tuple[IRExpr, IRType]] = {}
+            for k, v_expr in expr.entries:
+                if k is None and isinstance(v_expr, JSSpreadElement):
+                    sp_st_ok, sp_st_val = try_eval_static(v_expr.argument, env)
+                    if sp_st_ok and isinstance(sp_st_val, dict):
+                        # If argument is also a typed struct var/expr, prefer runtime ref over stale static dict.
+                        use_static = not (
+                            isinstance(v_expr.argument, JSIdent)
+                            and (
+                                v_expr.argument.name in env.local_exprs
+                                or v_expr.argument.name in env.state_vars
+                                or v_expr.argument.name in env.const_vars
+                            )
+                        )
+                        if use_static:
+                            conv_fields = _lower_static_dict_to_typed_fields(sp_st_val, reg, struct_hint)
+                            if conv_fields is not None:
+                                ordered.update(conv_fields)
+                                continue
+                    sp_ir, sp_t = lower_js_expr(v_expr.argument, env, struct_hint=struct_hint)
+                    if contains_unsupported(sp_ir):
+                        return (
+                            IRUnsupportedExpr("...", "unsupported object spread source", IRType.unknown(), reported=True),
+                            IRType.unknown(),
+                        )
+                    sp_st = reg.get(sp_t.struct_name) if sp_t.kind == "struct" else None
+                    if sp_st is None:
+                        env.diag(
+                            "warning",
+                            "object spread requires a typed struct or statically known object",
+                            v_expr.span,
+                        )
+                        return (
+                            IRUnsupportedExpr("...", "object spread requires typed struct", IRType.unknown(), reported=True),
+                            IRType.unknown(),
+                        )
+                    for f in sp_st.fields:
+                        ordered[f.name] = (_extract_struct_field_ir(sp_ir, f.name), f.field_type)
+                elif k is not None:
+                    f_exp = exp_field_map.get(k)
+                    val_ir, val_t = lower_js_expr(
+                        v_expr,
+                        env,
+                        expected_type=f_exp,
+                        struct_hint=f"{struct_hint}_{k}",
+                    )
+                    if contains_unsupported(val_ir):
+                        return (
+                            IRUnsupportedExpr(k, f"unsupported value for field '{k}'", IRType.unknown(), reported=True),
+                            IRType.unknown(),
+                        )
+                    if val_t.kind == "unknown":
+                        env.diag(
+                            "warning",
+                            f"could not infer type for object field '{k}'",
+                            getattr(v_expr, "span", expr.span),
+                        )
+                        return (
+                            IRUnsupportedExpr(k, f"unknown type for field '{k}'", IRType.unknown(), reported=True),
+                            IRType.unknown(),
+                        )
+                    ordered[k] = (val_ir, val_t)
+                else:
+                    env.diag("warning", "unsupported object literal entry", expr.span)
+                    return (
+                        IRUnsupportedExpr("{...}", "unsupported object entry", IRType.unknown(), reported=True),
+                        IRType.unknown(),
+                    )
+
+            if expected_type is not None and expected_type.kind == "struct" and expected_type.struct_name:
+                err = reg.validate_object_fields(expected_type.struct_name, ordered)
+                if err is not None:
+                    env.diag("warning", err, expr.span)
+                    return (
+                        IRUnsupportedExpr("{...}", err, expected_type, reported=True),
+                        expected_type,
+                    )
+                assert exp_st_def is not None
+                return (
+                    IRStructLiteralExpr(
+                        expected_type.struct_name,
+                        {f.name: ordered[f.name][0] for f in exp_st_def.fields},
+                    ),
+                    expected_type,
+                )
+            if not ordered:
+                env.diag("warning", "empty object literal '{}' requires an explicit struct type", expr.span)
+                return (
+                    IRUnsupportedExpr("{}", "empty object literal unsupported", IRType.unknown(), reported=True),
+                    IRType.unknown(),
+                )
+            s_name = reg.register_inferred(struct_hint, {k: t for k, (_, t) in ordered.items()})
+            return (
+                IRStructLiteralExpr(s_name, {k: e for k, (e, _) in ordered.items()}),
+                IRType.struct_ref(s_name),
+            )
+
+        env.diag(
+            "warning",
+            "object/array literals can only be used in static compile-time lookups or iterations",
+            expr.span,
+        )
+        return (
+            IRUnsupportedExpr(
+                type(expr).__name__,
+                "non-scalar literal unsupported at runtime",
+                IRType.unknown(),
+                reported=True,
+            ),
+            IRType.unknown(),
+        )
+
+    if isinstance(expr, JSArrayLiteral):
+        if any(isinstance(el, JSSpreadElement) for el in expr.elements):
+            st_ok, st_val = try_eval_static(expr, env)
+            if not (st_ok and isinstance(st_val, list)):
+                env.diag(
+                    "warning",
+                    "runtime array spread is not supported in Milestone 5B (deferred to Milestone 5C)",
+                    expr.span,
+                )
+                return (
+                    IRUnsupportedExpr("[...]", "runtime array spread unsupported", IRType.unknown(), reported=True),
+                    IRType.unknown(),
+                )
+            if not st_val:
+                if (
+                    expected_type is not None
+                    and expected_type.kind == "list"
+                    and expected_type.element_type is not None
+                    and expected_type.element_type.kind != "unknown"
+                ):
+                    if env.struct_registry is not None:
+                        env.struct_registry.materialize_type(expected_type)
+                    return IRListLiteralExpr([], expected_type.element_type), expected_type
+                env.diag(
+                    "warning",
+                    "empty array literal '[]' requires an explicit element type (e.g., useState<Item[]>([]))",
+                    expr.span,
+                )
+                return (
+                    IRUnsupportedExpr("[]", "untyped empty array literal", IRType.unknown(), reported=True),
+                    IRType.unknown(),
+                )
+            if env.struct_registry is None:
+                return (
+                    IRUnsupportedExpr("JSArrayLiteral", "non-scalar literal unsupported at runtime", IRType.unknown(), reported=True),
+                    IRType.unknown(),
+                )
+            reg = env.struct_registry
+            if all(isinstance(v, dict) for v in st_val):
+                first_keys = list(st_val[0].keys())
+                if any(list(v.keys()) != first_keys and set(v.keys()) != set(first_keys) for v in st_val[1:]):
+                    env.diag("warning", "inconsistent object keys across array literal elements", expr.span)
+                    return (
+                        IRUnsupportedExpr("[...]", "inconsistent object keys", IRType.unknown(), reported=True),
+                        IRType.unknown(),
+                    )
+                rows_typed: list[dict[str, tuple[IRExpr, IRType]]] = []
+                merged_types: dict[str, IRType] = {}
+                for row_d in st_val:
+                    rt = _lower_static_dict_to_typed_fields(row_d, reg, struct_hint)
+                    if rt is None:
+                        env.diag("warning", "array element contains unsupported non-scalar value", expr.span)
+                        return (
+                            IRUnsupportedExpr("[...]", "unsupported array element", IRType.unknown(), reported=True),
+                            IRType.unknown(),
+                        )
+                    rows_typed.append(rt)
+                    for k, (_, t) in rt.items():
+                        merged_types[k] = t if k not in merged_types else unify_types(merged_types[k], t)
+                if expected_type is not None and expected_type.kind == "list" and expected_type.element_type and expected_type.element_type.kind == "struct" and expected_type.element_type.struct_name:
+                    s_name = expected_type.element_type.struct_name
+                    for rt in rows_typed:
+                        err = reg.validate_object_fields(s_name, rt)
+                        if err is not None:
+                            env.diag("warning", err, expr.span)
+                            return IRUnsupportedExpr("[...]", err, expected_type, reported=True), expected_type
+                else:
+                    s_name = reg.register_inferred(struct_hint, {k: merged_types[k] for k in first_keys})
+                items_ir = [IRStructLiteralExpr(s_name, {k: rt[k][0] for k in first_keys}) for rt in rows_typed]
+                return IRListLiteralExpr(items_ir, IRType.struct_ref(s_name)), IRType.list_of(IRType.struct_ref(s_name))
+            items_sc: list[IRExpr] = []
+            elem_t: IRType | None = None
+            for v in st_val:
+                conv = _static_to_ir(v) if v is not None else None
+                if conv is None:
+                    env.diag("warning", "unsupported element inside spread array literal", expr.span)
+                    return IRUnsupportedExpr("[...]", "unsupported array element", IRType.unknown(), reported=True), IRType.unknown()
+                items_sc.append(conv[0])
+                elem_t = conv[1] if elem_t is None else unify_types(elem_t, conv[1])
+            et = elem_t or IRType.unknown()
+            return IRListLiteralExpr(items_sc, et), IRType.list_of(et)
+
+        if not expr.elements:
+            if (
+                expected_type is not None
+                and expected_type.kind == "list"
+                and expected_type.element_type is not None
+                and expected_type.element_type.kind != "unknown"
+            ):
+                if env.struct_registry is not None:
+                    env.struct_registry.materialize_type(expected_type)
+                return IRListLiteralExpr([], expected_type.element_type), expected_type
+            env.diag(
+                "warning",
+                "empty array literal '[]' requires an explicit element type (e.g., useState<Item[]>([]))",
+                expr.span,
+            )
+            return (
+                IRUnsupportedExpr("[]", "untyped empty array literal", IRType.unknown(), reported=True),
+                IRType.unknown(),
+            )
+
+        if env.struct_registry is not None:
+            reg = env.struct_registry
+            elem_exp = (
+                expected_type.element_type
+                if (expected_type is not None and expected_type.kind == "list" and expected_type.element_type is not None and expected_type.element_type.kind != "unknown")
+                else None
+            )
+            if elem_exp is not None:
+                reg.materialize_type(elem_exp)
+                items_out: list[IRExpr] = []
+                for el in expr.elements:
+                    el_ir, el_t = lower_js_expr(el, env, expected_type=elem_exp, struct_hint=f"{struct_hint}Item")
+                    if contains_unsupported(el_ir):
+                        return IRUnsupportedExpr("[...]", "unsupported array element", expected_type, reported=True), expected_type  # type: ignore[arg-type]
+                    if not types_compatible(el_t, elem_exp):
+                        env.diag(
+                            "warning",
+                            f"array element type '{el_t.kind}' is incompatible with expected '{elem_exp.kind}'",
+                            getattr(el, "span", expr.span),
+                        )
+                        return IRUnsupportedExpr("[...]", "array element type mismatch", expected_type, reported=True), expected_type  # type: ignore[arg-type]
+                    items_out.append(el_ir)
+                return IRListLiteralExpr(items_out, elem_exp), IRType.list_of(elem_exp)
+
+            if all(isinstance(el, JSObjectLiteral) for el in expr.elements):
+                row_dicts: list[dict[str, tuple[IRExpr, IRType]]] = []
+                all_keys: list[str] = []
+                merged_types = {}
+                key_set_ref: set[str] | None = None
+                for el in expr.elements:
+                    assert isinstance(el, JSObjectLiteral)
+                    row_map: dict[str, tuple[IRExpr, IRType]] = {}
+                    for k, v in el.entries:
+                        if k is None and isinstance(v, JSSpreadElement):
+                            sp_ir, sp_t = lower_js_expr(v.argument, env, struct_hint=struct_hint)
+                            if contains_unsupported(sp_ir) or sp_t.kind != "struct":
+                                env.diag("warning", "object spread inside array literal requires a typed struct", v.span)
+                                return IRUnsupportedExpr("[...]", "unsupported spread in array element", IRType.unknown(), reported=True), IRType.unknown()
+                            sp_st = reg.get(sp_t.struct_name)
+                            if sp_st is None:
+                                return IRUnsupportedExpr("[...]", "unknown struct in array element spread", IRType.unknown(), reported=True), IRType.unknown()
+                            for f in sp_st.fields:
+                                row_map[f.name] = (_extract_struct_field_ir(sp_ir, f.name), f.field_type)
+                        elif k is not None:
+                            sub_ir, sub_t = lower_js_expr(v, env, struct_hint=f"{struct_hint}_{k}")
+                            if contains_unsupported(sub_ir) or sub_t.kind == "unknown":
+                                return IRUnsupportedExpr("[...]", f"unsupported field '{k}' in array element", IRType.unknown(), reported=True), IRType.unknown()
+                            row_map[k] = (sub_ir, sub_t)
+                        else:
+                            return IRUnsupportedExpr("[...]", "unsupported object entry in array element", IRType.unknown(), reported=True), IRType.unknown()
+                    cur_keys = set(row_map.keys())
+                    if key_set_ref is None:
+                        key_set_ref = cur_keys
+                        all_keys = list(row_map.keys())
+                    elif cur_keys != key_set_ref:
+                        env.diag(
+                            "warning",
+                            "inconsistent object keys across array literal elements",
+                            el.span,
+                        )
+                        return IRUnsupportedExpr("[...]", "inconsistent object keys", IRType.unknown(), reported=True), IRType.unknown()
+                    for k, (_, t) in row_map.items():
+                        merged_types[k] = t if k not in merged_types else unify_types(merged_types[k], t)
+                        if merged_types[k].kind == "unknown":
+                            env.diag("warning", f"incompatible types for field '{k}' across array elements", el.span)
+                            return IRUnsupportedExpr("[...]", f"incompatible field '{k}' types", IRType.unknown(), reported=True), IRType.unknown()
+                    row_dicts.append(row_map)
+                s_name = reg.register_inferred(struct_hint, {k: merged_types[k] for k in all_keys})
+                items_ir = [IRStructLiteralExpr(s_name, {k: rm[k][0] for k in all_keys}) for rm in row_dicts]
+                return IRListLiteralExpr(items_ir, IRType.struct_ref(s_name)), IRType.list_of(IRType.struct_ref(s_name))
+
+            items_gen: list[IRExpr] = []
+            elem_t = None
+            for el in expr.elements:
+                sub_ir, sub_t = lower_js_expr(el, env, struct_hint=f"{struct_hint}Item")
+                if contains_unsupported(sub_ir) or sub_t.kind == "unknown":
+                    return IRUnsupportedExpr("[...]", "unsupported array element", IRType.unknown(), reported=True), IRType.unknown()
+                items_gen.append(sub_ir)
+                elem_t = sub_t if elem_t is None else unify_types(elem_t, sub_t)
+                if elem_t.kind == "unknown":
+                    env.diag("warning", "heterogeneous array literal is not supported in Slint", expr.span)
+                    return IRUnsupportedExpr("[...]", "heterogeneous array literal", IRType.unknown(), reported=True), IRType.unknown()
+            et = elem_t or IRType.unknown()
+            return IRListLiteralExpr(items_gen, et), IRType.list_of(et)
+
         env.diag(
             "warning",
             "object/array literals can only be used in static compile-time lookups or iterations",
@@ -1033,6 +1408,21 @@ def lower_js_expr(expr: JSExpr, env: JSLoweringEnv) -> tuple[IRExpr, IRType]:
                 IRType.unknown(),
             )
         if mapped_op in ("==", "!=", "<", "<=", ">", ">="):
+            if mapped_op in ("==", "!=") and (left_t.kind == "struct" or right_t.kind == "struct"):
+                env.diag(
+                    "warning",
+                    f"JavaScript object reference equality ('{expr.op}') cannot be translated to Slint structural struct equality",
+                    expr.span,
+                )
+                return (
+                    IRUnsupportedExpr(
+                        expr.op,
+                        "object reference equality unsupported",
+                        IRType.bool(),
+                        reported=True,
+                    ),
+                    IRType.bool(),
+                )
             res_t = IRType.bool()
         elif mapped_op == "+" and (left_t.kind == "string" or right_t.kind == "string"):
             res_t = IRType.string()
@@ -1118,6 +1508,37 @@ def lower_js_expr(expr: JSExpr, env: JSLoweringEnv) -> tuple[IRExpr, IRType]:
                             chain,
                         )
                     return chain, first_t
+        # Typed runtime list indexing: arr[i]
+        if expr.index_expr is not None:
+            obj_ir, obj_t = lower_js_expr(expr.obj, env)
+            if (
+                not contains_unsupported(obj_ir)
+                and obj_t.kind == "list"
+                and obj_t.element_type is not None
+                and obj_t.element_type.kind != "unknown"
+            ):
+                idx_ir, idx_t = lower_js_expr(expr.index_expr, env)
+                if not contains_unsupported(idx_ir) and idx_t.kind in ("int", "float"):
+                    if (
+                        isinstance(idx_ir, IRLiteralExpr)
+                        and isinstance(idx_ir.value, (int, float))
+                        and idx_ir.value < 0
+                    ):
+                        env.diag(
+                            "warning",
+                            "negative array index returns undefined in JavaScript and is not supported in Slint",
+                            expr.span,
+                        )
+                        return (
+                            IRUnsupportedExpr(
+                                f"[{expr.prop}]",
+                                "negative array index unsupported",
+                                IRType.unknown(),
+                                reported=True,
+                            ),
+                            IRType.unknown(),
+                        )
+                    return IRIndexExpr(obj_ir, idx_ir), obj_t.element_type
         env.diag(
             "warning",
             f"unsupported computed member access '[{expr.prop}]'",
@@ -1230,6 +1651,41 @@ def lower_js_expr(expr: JSExpr, env: JSLoweringEnv) -> tuple[IRExpr, IRType]:
                     ),
                     IRType.string(),
                 )
+
+        # Typed struct member access (shared between vanilla JS and React)
+        if env.struct_registry is not None:
+            prev_len = len(env.diagnostics)
+            prev_seen = set(env.seen_diagnostics)
+            obj_ir, obj_t = lower_js_expr(expr.obj, env)
+            if (
+                not contains_unsupported(obj_ir)
+                and obj_t.kind == "struct"
+                and obj_t.struct_name
+            ):
+                st_def = env.struct_registry.get(obj_t.struct_name)
+                if st_def is not None:
+                    fld_t = env.struct_registry.field_type(st_def.name, expr.prop)
+                    if fld_t is not None:
+                        return _extract_struct_field_ir(obj_ir, expr.prop), fld_t
+                    env.diag(
+                        "warning",
+                        f"unknown property '.{expr.prop}' on struct '{st_def.name}'",
+                        expr.span,
+                    )
+                    return (
+                        IRUnsupportedExpr(
+                            f".{expr.prop}",
+                            f"unknown struct field '.{expr.prop}'",
+                            IRType.unknown(),
+                            reported=True,
+                        ),
+                        IRType.unknown(),
+                    )
+            else:
+                # Roll back speculative diagnostics if the object wasn't a typed struct.
+                if contains_unsupported(obj_ir):
+                    del env.diagnostics[prev_len:]
+                    env.seen_diagnostics = prev_seen
 
         env.diag("warning", f"unsupported member access '.{expr.prop}'", expr.span)
         return (
@@ -1385,9 +1841,43 @@ def lower_js_expr(expr: JSExpr, env: JSLoweringEnv) -> tuple[IRExpr, IRType]:
                     )
                 pmap = {p: a for p, a in zip(fn.params, expr.args)}
                 env.call_stack.add(callee.name)
+                saved_locals = dict(env.local_exprs)
+                saved_static = dict(env.static_values)
                 try:
-                    return lower_js_expr(_substitute_expr(ret_expr, pmap), env)
+                    if fn.param_patterns:
+                        pat_map = dict(fn.param_patterns)
+                        for p_idx, (p_nm, arg_e) in enumerate(zip(fn.params, expr.args)):
+                            if p_idx not in pat_map:
+                                continue
+                            a_ir, a_t = lower_js_expr(arg_e, env)
+                            st_ok, st_val = try_eval_static(arg_e, env)
+                            bs, ok = bind_destructuring_pattern(
+                                pat_map[p_idx],
+                                a_ir,
+                                a_t,
+                                env.struct_registry,
+                                env.diag,
+                                expr.span,
+                                static_source=st_val,
+                                has_static=st_ok and a_t.kind not in ("struct", "list"),
+                                eval_default_fn=lambda de: (lambda r: (r[0], r[1], _static_to_ir(r[1])[0] if r[0] and _static_to_ir(r[1]) else None, _static_to_ir(r[1])[1] if r[0] and _static_to_ir(r[1]) else IRType.unknown()))(try_eval_static(de, env)),
+                            )
+                            if not ok:
+                                return IRUnsupportedExpr(callee.name, "invalid destructured argument", IRType.unknown(), reported=True), IRType.unknown()
+                            for b_nm, b_ir, b_t, b_sv, b_is_st in bs:
+                                if b_is_st:
+                                    env.static_values[b_nm] = b_sv
+                                env.local_exprs[b_nm] = (b_ir, b_t)
+                            pmap.pop(p_nm, None)
+                    return lower_js_expr(
+                        _substitute_expr(ret_expr, pmap),
+                        env,
+                        expected_type=expected_type,
+                        struct_hint=struct_hint,
+                    )
                 finally:
+                    env.local_exprs = saved_locals
+                    env.static_values = saved_static
                     env.call_stack.discard(callee.name)
 
         callee_label = (

@@ -3,9 +3,11 @@ from __future__ import annotations
 from ..ir import (
     Diagnostic,
     IRAssetExpr,
+    IRAssignTarget,
     IRBinaryExpr,
     IRCallExpr,
     IRExpr,
+    IRFieldAccessExpr,
     IRIndexExpr,
     IRListLiteralExpr,
     IRLiteralExpr,
@@ -161,6 +163,18 @@ def lower_expr(
             mapped_k = fmap.get(k, _to_kebab_ident(k, "field"))
             v_str, _ = lower_expr(v, ctx)
             parts.append(f"{mapped_k}: {v_str}")
+        if ctx.symbols is not None:
+            s_def = ctx.symbols.struct_defs.get(expr.struct_name)
+            if s_def is not None:
+                for f in s_def.fields:
+                    if f.name in expr.fields:
+                        continue
+                    mapped_k = fmap.get(f.name, _to_kebab_ident(f.name, "field"))
+                    if f.default_value is not None:
+                        v_str, _ = lower_expr(f.default_value, ctx)
+                        parts.append(f"{mapped_k}: {v_str}")
+                    elif f.field_type.kind == "list":
+                        parts.append(f"{mapped_k}: []")
         return "{ " + ", ".join(parts) + " }", s_type
 
     if isinstance(expr, IRListLiteralExpr):
@@ -216,6 +230,12 @@ def lower_expr(
                     return resolve_field_path(
                         loop_item[0], loop_item[1], expr.field_path, ctx
                     )
+            elif expr.scope == "local":
+                local_entry = scope.resolve_local(expr.name)
+                if local_entry is not None:
+                    return resolve_field_path(
+                        local_entry[0], local_entry[1], expr.field_path, ctx
+                    )
             elif expr.scope == "loop_index":
                 const_idx = scope.resolve_const_loop_index(expr.name)
                 if const_idx is not None:
@@ -246,6 +266,10 @@ def lower_expr(
             else IRType.unknown()
         )
         return f"{target_s}[{idx_s}]", elem_t
+
+    if isinstance(expr, IRFieldAccessExpr):
+        base_s, base_t = lower_expr(expr.target, ctx, top_level=False)
+        return resolve_field_path(base_s, base_t, (expr.field,), ctx)
 
     if isinstance(expr, IRUnaryExpr):
         op_s, op_t = lower_expr(expr.operand, ctx, top_level=False)
@@ -386,6 +410,168 @@ def lower_expr(
         )
     )
     return '""', IRType.unknown()
+
+
+def _validate_and_step_field(
+    base_s: str,
+    base_t: IRType,
+    field_name: str,
+    ctx: _ConvertContext,
+) -> tuple[str, IRType] | None:
+    if base_t.kind != "struct":
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="warning",
+                message=f"cannot access field '{field_name}' on non-struct target of type '{base_t.kind}'",
+            )
+        )
+        return None
+    if ctx.symbols is not None and base_t.struct_name:
+        fmap = ctx.symbols.struct_fields.get(base_t.struct_name, {})
+        if field_name not in fmap:
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"unknown field '{field_name}' on struct '{base_t.struct_name}'",
+                )
+            )
+            return None
+    return resolve_field_path(base_s, base_t, (field_name,), ctx)
+
+
+def lower_assign_target(
+    target: IRAssignTarget,
+    ctx: _ConvertContext,
+    field_path: tuple[str, ...] = (),
+) -> tuple[str, IRType, str | None] | None:
+    """Resolve a mutable assignment/collection target to (lvalue, type, root_prop)."""
+    scope = ctx.scope
+    mutated_root: str | None = None
+    if isinstance(target, IRVarRefExpr):
+        if target.scope == "state":
+            resolved = (
+                scope.resolve_member("state", target.name)
+                if scope is not None
+                else None
+            )
+            if resolved is None:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=f"unknown state target '{target.name}' in assignment",
+                    )
+                )
+                return None
+            mapped, st_type = resolved
+            expr_s, expr_t = f"root.{mapped}", st_type
+            mutated_root = mapped
+            for fld in target.field_path:
+                step = _validate_and_step_field(expr_s, expr_t, fld, ctx)
+                if step is None:
+                    return None
+                expr_s, expr_t = step
+        elif target.scope == "prop":
+            if scope is None or not scope.is_writable_prop(target.name):
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=f"cannot mutate read-only prop '{target.name}'",
+                    )
+                )
+                return None
+            resolved = scope.resolve_member("prop", target.name)
+            if resolved is None:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=f"cannot mutate read-only prop '{target.name}'",
+                    )
+                )
+                return None
+            mapped, p_type = resolved
+            expr_s, expr_t = f"root.{mapped}", p_type
+            mutated_root = mapped
+            for fld in target.field_path:
+                step = _validate_and_step_field(expr_s, expr_t, fld, ctx)
+                if step is None:
+                    return None
+                expr_s, expr_t = step
+        elif target.scope == "loop_item":
+            if scope is not None and scope.resolve_const_loop_item(target.name) is not None:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=f"cannot mutate compile-time constant loop item '{target.name}'",
+                    )
+                )
+                return None
+            loop_item = (
+                scope.resolve_loop_item(target.name) if scope is not None else None
+            )
+            if loop_item is None:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=f"unresolved loop_item reference '{target.name}' in assignment",
+                    )
+                )
+                return None
+            expr_s, expr_t = loop_item
+            mutated_root = None
+            for fld in target.field_path:
+                step = _validate_and_step_field(expr_s, expr_t, fld, ctx)
+                if step is None:
+                    return None
+                expr_s, expr_t = step
+        else:
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"cannot mutate {target.scope} reference '{target.name}'",
+                )
+            )
+            return None
+    elif isinstance(target, IRFieldAccessExpr):
+        base_res = lower_assign_target(target.target, ctx)  # type: ignore[arg-type]
+        if base_res is None:
+            return None
+        base_s, base_t, mutated_root = base_res
+        step = _validate_and_step_field(base_s, base_t, target.field, ctx)
+        if step is None:
+            return None
+        expr_s, expr_t = step
+    elif isinstance(target, IRIndexExpr):
+        base_res = lower_assign_target(target.target, ctx)  # type: ignore[arg-type]
+        if base_res is None:
+            return None
+        base_s, base_t, mutated_root = base_res
+        if base_t.kind != "list":
+            ctx.diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message=f"cannot index non-list target of type '{base_t.kind}'",
+                )
+            )
+            return None
+        idx_s, _ = lower_expr(target.index, ctx)
+        expr_s = f"{base_s}[{idx_s}]"
+        expr_t = base_t.element_type or IRType.unknown()
+    else:
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="warning",
+                message=f"invalid assignment target node {type(target).__name__}",
+            )
+        )
+        return None
+
+    for fld in field_path:
+        step = _validate_and_step_field(expr_s, expr_t, fld, ctx)
+        if step is None:
+            return None
+        expr_s, expr_t = step
+
+    return expr_s, expr_t, mutated_root
 
 
 def resolve_static_iterable(

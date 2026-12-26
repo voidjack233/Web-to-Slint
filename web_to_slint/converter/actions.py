@@ -3,14 +3,18 @@ from __future__ import annotations
 from ..ir import (
     Diagnostic,
     IRAction,
+    IRCollectionMutateAction,
     IREmitCallbackAction,
     IRIfAction,
+    IRLetAction,
+    IRSetFieldAction,
     IRSetStateAction,
     IRType,
     IRUnsupportedAction,
 )
 from .context import _ConvertContext
-from .expressions import lower_expr, lower_expr_as_string
+from .expressions import lower_assign_target, lower_expr, lower_expr_as_string
+from .symbols import _to_kebab_ident
 
 
 def lower_actions(
@@ -21,8 +25,10 @@ def lower_actions(
 ) -> list[str]:
     scope = ctx.scope
     prev_params = scope.event_params if scope is not None else {}
-    if scope is not None and event_params is not None:
-        scope.event_params = event_params
+    if scope is not None:
+        scope.push_local_scope()
+        if event_params is not None:
+            scope.event_params = event_params
     stmts: list[str] = []
     try:
         for action in actions:
@@ -48,6 +54,114 @@ def lower_actions(
                     val_s, _ = lower_expr(action.value, ctx)
                 stmts.append(f"root.{mapped_name} = {val_s};")
                 ctx.mutated_properties.add(mapped_name)
+            elif isinstance(action, IRLetAction):
+                # Evaluate initializer before declaring so shadowing reads outer bindings.
+                if action.value_type.kind == "string":
+                    val_s = lower_expr_as_string(action.value, ctx)
+                    inferred_t = IRType.string()
+                else:
+                    val_s, val_t = lower_expr(action.value, ctx)
+                    inferred_t = (
+                        action.value_type
+                        if action.value_type.kind != "unknown"
+                        else val_t
+                    )
+                mapped_local = (
+                    scope.declare_local(action.name, inferred_t)
+                    if scope is not None
+                    else _to_kebab_ident(action.name, "local")
+                )
+                stmts.append(f"let {mapped_local} = {val_s};")
+            elif isinstance(action, IRSetFieldAction):
+                resolved_target = lower_assign_target(
+                    action.target, ctx, action.field_path
+                )
+                if resolved_target is None:
+                    stmts.append("// Invalid assignment target")
+                    continue
+                target_s, target_t, mutated_root = resolved_target
+                if target_t.kind == "string":
+                    val_s = lower_expr_as_string(action.value, ctx)
+                else:
+                    val_s, _ = lower_expr(action.value, ctx)
+                stmts.append(f"{target_s} = {val_s};")
+                if mutated_root:
+                    ctx.mutated_properties.add(mutated_root)
+            elif isinstance(action, IRCollectionMutateAction):
+                resolved_target = lower_assign_target(action.target, ctx)
+                if resolved_target is None:
+                    stmts.append("// Invalid collection mutation target")
+                    continue
+                target_s, target_t, mutated_root = resolved_target
+                if target_t.kind != "list":
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="warning",
+                            message=(
+                                f"cannot perform '{action.op}' on non-list target "
+                                f"of type '{target_t.kind}'"
+                            ),
+                        )
+                    )
+                    stmts.append(f"// Invalid collection mutation: {action.op}")
+                    continue
+                elem_t = target_t.element_type or IRType.unknown()
+                if action.op == "push":
+                    if action.value is None:
+                        ctx.diagnostics.append(
+                            Diagnostic(
+                                level="warning",
+                                message="collection 'push' action requires a value",
+                            )
+                        )
+                        stmts.append("// Invalid collection mutation: push")
+                        continue
+                    val_s = (
+                        lower_expr_as_string(action.value, ctx)
+                        if elem_t.kind == "string"
+                        else lower_expr(action.value, ctx)[0]
+                    )
+                    stmts.append(f"{target_s}.push({val_s});")
+                elif action.op == "insert":
+                    if action.index is None or action.value is None:
+                        ctx.diagnostics.append(
+                            Diagnostic(
+                                level="warning",
+                                message="collection 'insert' action requires both index and value",
+                            )
+                        )
+                        stmts.append("// Invalid collection mutation: insert")
+                        continue
+                    idx_s, _ = lower_expr(action.index, ctx)
+                    val_s = (
+                        lower_expr_as_string(action.value, ctx)
+                        if elem_t.kind == "string"
+                        else lower_expr(action.value, ctx)[0]
+                    )
+                    stmts.append(f"{target_s}.insert({idx_s}, {val_s});")
+                elif action.op == "remove":
+                    if action.index is None:
+                        ctx.diagnostics.append(
+                            Diagnostic(
+                                level="warning",
+                                message="collection 'remove' action requires an index",
+                            )
+                        )
+                        stmts.append("// Invalid collection mutation: remove")
+                        continue
+                    idx_s, _ = lower_expr(action.index, ctx)
+                    stmts.append(f"{target_s}.remove({idx_s});")
+                else:
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="warning",
+                            message=f"unsupported collection mutation op '{action.op}'",
+                        )
+                    )
+                    stmts.append(f"// Unsupported collection mutation: {action.op}")
+                    continue
+                if mutated_root:
+                    ctx.mutated_properties.add(mutated_root)
             elif isinstance(action, IREmitCallbackAction):
                 resolved = (
                     scope.resolve_member("callback", action.callback_name)
@@ -92,6 +206,7 @@ def lower_actions(
                 stmts.append(f"// Unsupported action: {action.reason}")
     finally:
         if scope is not None:
+            scope.pop_local_scope()
             scope.event_params = prev_params
     return stmts
 
