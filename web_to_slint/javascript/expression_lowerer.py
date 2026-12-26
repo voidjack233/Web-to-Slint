@@ -23,12 +23,14 @@ from ..ir import (
 )
 from .registry import JSMappingRegistry, get_js_mapping_registry
 from .script_ast import (
+    JS_UNDEFINED,
     JSArrayLiteral,
     JSArrayPattern,
     JSArrowFunc,
     JSAssignExpr,
     JSBinaryExpr,
     JSCallExpr,
+    JSDestructVarDecl,
     JSExpr,
     JSFuncDecl,
     JSIdent,
@@ -43,6 +45,7 @@ from .script_ast import (
     JSUnaryExpr,
     JSUnsupportedExpr,
     JSUpdateExpr,
+    JSVarDecl,
     SourceSpan,
 )
 from .struct_types import StructRegistry, bind_destructuring_pattern, types_compatible
@@ -92,6 +95,7 @@ class JSLoweringEnv:
     active_event_target_type: IRType | None = None
     call_stack: set[str] = field(default_factory=set)
     in_foreach_callback: bool = False
+    non_empty_list_guards: set[str] = field(default_factory=set)
 
     # Hooks supplied by dom_lowerer (keeps expression/action lowerers decoupled from DOM indexing).
     ensure_dom_text_state: Callable[[IRNode], str] | None = None
@@ -173,8 +177,12 @@ def contains_unsupported(expr: IRExpr) -> bool:
     return False
 
 
+def _is_static_nullish(val: Any) -> bool:
+    return val is None or val is JS_UNDEFINED
+
+
 def _is_static_scalar(val: Any) -> bool:
-    return val is None or isinstance(val, (bool, int, float, str))
+    return _is_static_nullish(val) or isinstance(val, (bool, int, float, str))
 
 
 def _static_to_ir(val: Any) -> tuple[IRExpr, IRType] | None:
@@ -186,14 +194,24 @@ def _static_to_ir(val: Any) -> tuple[IRExpr, IRType] | None:
         return IRLiteralExpr(val, IRType.float()), IRType.float()
     if isinstance(val, str):
         return IRLiteralExpr(val, IRType.string()), IRType.string()
-    if val is None:
+    if _is_static_nullish(val):
         return IRLiteralExpr(None, IRType.void()), IRType.void()
     return None
 
 
+def _static_strict_eq(lv: Any, rv: Any) -> bool:
+    if lv is JS_UNDEFINED or rv is JS_UNDEFINED:
+        return lv is JS_UNDEFINED and rv is JS_UNDEFINED
+    if lv is None or rv is None:
+        return lv is None and rv is None
+    if isinstance(lv, bool) != isinstance(rv, bool):
+        return False
+    return bool(lv == rv)
+
+
 def is_static_truthy(val: Any) -> bool:
     """JavaScript truthiness for compile-time static values."""
-    if val is None or val is False:
+    if _is_static_nullish(val) or val is False:
         return False
     if isinstance(val, bool):
         return val
@@ -286,8 +304,10 @@ def _substitute_expr(expr: JSExpr, param_map: dict[str, JSExpr]) -> JSExpr:
 
 
 def _js_str(val: Any) -> str:
-    if val is None:
+    if val is JS_UNDEFINED:
         return "undefined"
+    if val is None:
+        return "null"
     if isinstance(val, bool):
         return "true" if val else "false"
     if isinstance(val, float) and val.is_integer():
@@ -295,9 +315,209 @@ def _js_str(val: Any) -> str:
     return str(val)
 
 
+def _eval_static_cb(
+    cb: JSArrowFunc,
+    args: list[Any],
+    env: JSLoweringEnv,
+) -> tuple[bool, Any]:
+    """Evaluate a pure compile-time callback over static collection elements."""
+    saved_static = dict(env.static_values)
+    saved_locals = dict(env.local_exprs)
+    saved_dom = dict(env.dom_refs)
+    saved_dom_lists = dict(env.dom_list_refs)
+    try:
+        pat_map = dict(cb.param_patterns) if cb.param_patterns else {}
+        for p_idx, p_name in enumerate(cb.params):
+            val = args[p_idx] if p_idx < len(args) else JS_UNDEFINED
+            if p_idx in pat_map:
+                if not isinstance(val, (dict, list)):
+                    return False, None
+                bs, ok = bind_destructuring_pattern(
+                    pat_map[p_idx],
+                    IRLiteralExpr(None, IRType.unknown()),
+                    IRType.unknown(),
+                    env.struct_registry,
+                    lambda *_a, **_kw: None,
+                    cb.span,
+                    static_source=val,
+                    has_static=True,
+                    eval_default_fn=lambda de: (
+                        lambda r: (
+                            r[0],
+                            r[1],
+                            _static_to_ir(r[1])[0] if r[0] and _static_to_ir(r[1]) else None,
+                            _static_to_ir(r[1])[1] if r[0] and _static_to_ir(r[1]) else IRType.unknown(),
+                        )
+                    )(try_eval_static(de, env)),
+                )
+                if not ok:
+                    return False, None
+                for b_nm, b_ir, b_t, b_sv, _ in bs:
+                    env.dom_refs.pop(b_nm, None)
+                    env.dom_list_refs.pop(b_nm, None)
+                    env.static_values[b_nm] = b_sv
+                    if b_t.kind != "unknown" and not _is_static_nullish(b_sv):
+                        env.local_exprs[b_nm] = (b_ir, b_t)
+                    else:
+                        env.local_exprs.pop(b_nm, None)
+            else:
+                env.dom_refs.pop(p_name, None)
+                env.dom_list_refs.pop(p_name, None)
+                env.static_values[p_name] = val
+                sc = _static_to_ir(val)
+                if sc is not None and not _is_static_nullish(val):
+                    env.local_exprs[p_name] = sc
+                else:
+                    env.local_exprs.pop(p_name, None)
+        if not isinstance(cb.body, list):
+            return try_eval_static(cb.body, env)
+        for st in cb.body:
+            if isinstance(st, JSVarDecl) and st.init is not None:
+                ok, sv = try_eval_static(st.init, env)
+                if not ok:
+                    return False, None
+                env.static_values[st.name] = sv
+                sc = _static_to_ir(sv)
+                if sc is not None and not _is_static_nullish(sv):
+                    env.local_exprs[st.name] = sc
+                else:
+                    env.local_exprs.pop(st.name, None)
+            elif isinstance(st, JSDestructVarDecl):
+                ok, sv = try_eval_static(st.init, env)
+                if not ok or not isinstance(sv, (dict, list)):
+                    return False, None
+                bs, b_ok = bind_destructuring_pattern(
+                    st.pattern,
+                    IRLiteralExpr(None, IRType.unknown()),
+                    IRType.unknown(),
+                    env.struct_registry,
+                    lambda *_a, **_kw: None,
+                    st.span,
+                    static_source=sv,
+                    has_static=True,
+                    eval_default_fn=lambda de: (
+                        lambda r: (
+                            r[0],
+                            r[1],
+                            _static_to_ir(r[1])[0] if r[0] and _static_to_ir(r[1]) else None,
+                            _static_to_ir(r[1])[1] if r[0] and _static_to_ir(r[1]) else IRType.unknown(),
+                        )
+                    )(try_eval_static(de, env)),
+                )
+                if not b_ok:
+                    return False, None
+                for b_nm, b_ir, b_t, b_sv, _ in bs:
+                    env.static_values[b_nm] = b_sv
+                    if b_t.kind != "unknown" and not _is_static_nullish(b_sv):
+                        env.local_exprs[b_nm] = (b_ir, b_t)
+                    else:
+                        env.local_exprs.pop(b_nm, None)
+            elif isinstance(st, JSReturnStmt):
+                if st.value is None:
+                    return True, JS_UNDEFINED
+                return try_eval_static(st.value, env)
+            else:
+                return False, None
+        return True, JS_UNDEFINED
+    finally:
+        env.static_values = saved_static
+        env.local_exprs = saved_locals
+        env.dom_refs = saved_dom
+        env.dom_list_refs = saved_dom_lists
+
+
+def _lift_static_list_to_ir(
+    st_val: list[Any],
+    env: JSLoweringEnv,
+    span: SourceSpan,
+    *,
+    expected_type: IRType | None = None,
+    struct_hint: str = "List",
+) -> tuple[IRExpr, IRType]:
+    if not st_val:
+        if (
+            expected_type is not None
+            and expected_type.kind == "list"
+            and expected_type.element_type is not None
+            and expected_type.element_type.kind != "unknown"
+        ):
+            if env.struct_registry is not None:
+                env.struct_registry.materialize_type(expected_type)
+            return IRListLiteralExpr([], expected_type.element_type), expected_type
+        env.diag(
+            "warning",
+            "empty array literal '[]' requires an explicit element type (e.g., useState<Item[]>([]))",
+            span,
+        )
+        return (
+            IRUnsupportedExpr("[]", "untyped empty array literal", IRType.unknown(), reported=True),
+            IRType.unknown(),
+        )
+    if env.struct_registry is None:
+        return (
+            IRUnsupportedExpr("JSArrayLiteral", "non-scalar literal unsupported at runtime", IRType.unknown(), reported=True),
+            IRType.unknown(),
+        )
+    reg = env.struct_registry
+    if all(isinstance(v, dict) for v in st_val):
+        first_keys = list(st_val[0].keys())
+        if any(list(v.keys()) != first_keys and set(v.keys()) != set(first_keys) for v in st_val[1:]):
+            env.diag("warning", "inconsistent object keys across array literal elements", span)
+            return (
+                IRUnsupportedExpr("[...]", "inconsistent object keys", IRType.unknown(), reported=True),
+                IRType.unknown(),
+            )
+        rows_typed: list[dict[str, tuple[IRExpr, IRType]]] = []
+        merged_types: dict[str, IRType] = {}
+        for row_d in st_val:
+            rt = _lower_static_dict_to_typed_fields(row_d, reg, struct_hint)
+            if rt is None:
+                env.diag("warning", "array element contains unsupported non-scalar value", span)
+                return (
+                    IRUnsupportedExpr("[...]", "unsupported array element", IRType.unknown(), reported=True),
+                    IRType.unknown(),
+                )
+            rows_typed.append(rt)
+            for k, (_, t) in rt.items():
+                merged_types[k] = t if k not in merged_types else unify_types(merged_types[k], t)
+        if (
+            expected_type is not None
+            and expected_type.kind == "list"
+            and expected_type.element_type
+            and expected_type.element_type.kind == "struct"
+            and expected_type.element_type.struct_name
+        ):
+            s_name = expected_type.element_type.struct_name
+            reg.materialize_type(expected_type)
+            for rt in rows_typed:
+                err = reg.validate_object_fields(s_name, rt)
+                if err is not None:
+                    env.diag("warning", err, span)
+                    return IRUnsupportedExpr("[...]", err, expected_type, reported=True), expected_type
+        else:
+            s_name = reg.register_inferred(struct_hint, {k: merged_types[k] for k in first_keys})
+        items_ir = [IRStructLiteralExpr(s_name, {k: rt[k][0] for k in first_keys}) for rt in rows_typed]
+        return IRListLiteralExpr(items_ir, IRType.struct_ref(s_name)), IRType.list_of(IRType.struct_ref(s_name))
+    items_sc: list[IRExpr] = []
+    elem_t: IRType | None = None
+    for v in st_val:
+        conv = _static_to_ir(v) if not _is_static_nullish(v) else None
+        if conv is None:
+            env.diag("warning", "unsupported element inside array literal", span)
+            return IRUnsupportedExpr("[...]", "unsupported array element", IRType.unknown(), reported=True), IRType.unknown()
+        items_sc.append(conv[0])
+        elem_t = conv[1] if elem_t is None else unify_types(elem_t, conv[1])
+    et = elem_t or IRType.unknown()
+    return IRListLiteralExpr(items_sc, et), IRType.list_of(et)
+
+
 def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
     """Attempt side-effect-free compile-time evaluation of a JSExpr."""
     if isinstance(expr, JSLiteral):
+        if expr.kind == "undefined":
+            return True, JS_UNDEFINED
+        if expr.kind == "null":
+            return True, None
         return True, expr.value
 
     if isinstance(expr, JSIdent):
@@ -396,18 +616,24 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
                 return True, lv is rv
             if not (_is_static_scalar(lv) and _is_static_scalar(rv)):
                 return False, None
-            if isinstance(lv, bool) != isinstance(rv, bool):
-                if op == "===":
-                    return True, False
+            if op == "===":
+                return True, _static_strict_eq(lv, rv)
+            if _is_static_nullish(lv) and _is_static_nullish(rv):
+                return True, True
+            if _is_static_nullish(lv) or _is_static_nullish(rv):
+                return True, False
             return True, lv == rv
         if op in ("!==", "!="):
             if isinstance(lv, IRNode) or isinstance(rv, IRNode):
                 return True, lv is not rv
             if not (_is_static_scalar(lv) and _is_static_scalar(rv)):
                 return False, None
-            if isinstance(lv, bool) != isinstance(rv, bool):
-                if op == "!==":
-                    return True, True
+            if op == "!==":
+                return True, not _static_strict_eq(lv, rv)
+            if _is_static_nullish(lv) and _is_static_nullish(rv):
+                return True, False
+            if _is_static_nullish(lv) or _is_static_nullish(rv):
+                return True, True
             return True, lv != rv
         if op == "+":
             if isinstance(lv, str) or isinstance(rv, str):
@@ -456,7 +682,7 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
             return False, None
         if not expr.computed:
             if isinstance(obj_val, dict):
-                return True, obj_val.get(expr.prop, None)
+                return True, obj_val.get(expr.prop, JS_UNDEFINED)
             if isinstance(obj_val, (str, list)) and expr.prop == "length":
                 return True, len(obj_val)
             if isinstance(obj_val, IRNode):
@@ -472,11 +698,11 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
         if not idx_ok:
             return False, None
         if isinstance(obj_val, dict):
-            return True, obj_val.get(_js_str(idx_val), None)
+            return True, obj_val.get(_js_str(idx_val), JS_UNDEFINED)
         if isinstance(obj_val, list) and isinstance(idx_val, int) and not isinstance(idx_val, bool):
             if 0 <= idx_val < len(obj_val):
                 return True, obj_val[idx_val]
-            return True, None
+            return True, JS_UNDEFINED
         return False, None
 
     if isinstance(expr, JSCallExpr):
@@ -514,6 +740,155 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
                         b_ok, b_val = try_eval_static(expr.args[1], env)
                         if a_ok and b_ok and isinstance(a_val, str) and isinstance(b_val, str):
                             return True, recv_val.replace(a_val, b_val)
+                # Static array collection methods (compile-time evaluation)
+                if isinstance(recv_val, list):
+                    m = callee.prop
+                    n = len(recv_val)
+                    if m == "includes" and len(expr.args) == 1:
+                        a_ok, a_val = try_eval_static(expr.args[0], env)
+                        if not a_ok or not _is_static_scalar(a_val):
+                            return False, None
+                        for el in recv_val:
+                            if _is_static_scalar(el) and _static_strict_eq(el, a_val):
+                                return True, True
+                        if any(not _is_static_scalar(el) for el in recv_val):
+                            return False, None
+                        return True, False
+                    if m == "indexOf" and len(expr.args) == 1:
+                        a_ok, a_val = try_eval_static(expr.args[0], env)
+                        if not a_ok or not _is_static_scalar(a_val):
+                            return False, None
+                        for i, el in enumerate(recv_val):
+                            if not _is_static_scalar(el):
+                                return False, None
+                            if _static_strict_eq(el, a_val):
+                                return True, i
+                        return True, -1
+                    if m == "join" and len(expr.args) <= 1:
+                        sep = ","
+                        if len(expr.args) == 1:
+                            a_ok, a_val = try_eval_static(expr.args[0], env)
+                            if not a_ok:
+                                return False, None
+                            sep = "," if a_val is JS_UNDEFINED else _js_str(a_val)
+                        parts: list[str] = []
+                        for el in recv_val:
+                            if _is_static_nullish(el):
+                                parts.append("")
+                            elif _is_static_scalar(el):
+                                parts.append(_js_str(el))
+                            else:
+                                return False, None
+                        return True, sep.join(parts)
+                    if m == "slice" and len(expr.args) <= 2:
+                        s_idx = 0
+                        e_idx = n
+                        if len(expr.args) >= 1:
+                            ok1, v1 = try_eval_static(expr.args[0], env)
+                            if not ok1:
+                                return False, None
+                            if v1 is not JS_UNDEFINED:
+                                if not isinstance(v1, int) or isinstance(v1, bool):
+                                    return False, None
+                                s_idx = max(n + v1, 0) if v1 < 0 else min(v1, n)
+                        if len(expr.args) == 2:
+                            ok2, v2 = try_eval_static(expr.args[1], env)
+                            if not ok2:
+                                return False, None
+                            if v2 is not JS_UNDEFINED:
+                                if not isinstance(v2, int) or isinstance(v2, bool):
+                                    return False, None
+                                e_idx = max(n + v2, 0) if v2 < 0 else min(v2, n)
+                        return True, list(recv_val[s_idx:e_idx]) if s_idx < e_idx else []
+                    if m == "concat":
+                        out_c = list(recv_val)
+                        for a in expr.args:
+                            ok_a, v_a = try_eval_static(a, env)
+                            if not ok_a:
+                                return False, None
+                            if isinstance(v_a, list):
+                                out_c.extend(v_a)
+                            else:
+                                out_c.append(v_a)
+                        return True, out_c
+                    if m == "at" and len(expr.args) == 1:
+                        ok_a, v_a = try_eval_static(expr.args[0], env)
+                        if not ok_a or not isinstance(v_a, int) or isinstance(v_a, bool):
+                            return False, None
+                        norm = n + v_a if v_a < 0 else v_a
+                        return True, recv_val[norm] if 0 <= norm < n else JS_UNDEFINED
+                    if m == "map" and len(expr.args) >= 1 and isinstance(expr.args[0], JSArrowFunc):
+                        cb = expr.args[0]
+                        out_m: list[Any] = []
+                        for i, el in enumerate(recv_val):
+                            ok_c, v_c = _eval_static_cb(cb, [el, i], env)
+                            if not ok_c:
+                                return False, None
+                            out_m.append(v_c)
+                        return True, out_m
+                    if m == "filter" and len(expr.args) >= 1 and isinstance(expr.args[0], JSArrowFunc):
+                        cb = expr.args[0]
+                        out_f: list[Any] = []
+                        for i, el in enumerate(recv_val):
+                            ok_c, v_c = _eval_static_cb(cb, [el, i], env)
+                            if not ok_c:
+                                return False, None
+                            if is_static_truthy(v_c):
+                                out_f.append(el)
+                        return True, out_f
+                    if m == "find" and len(expr.args) >= 1 and isinstance(expr.args[0], JSArrowFunc):
+                        cb = expr.args[0]
+                        for i, el in enumerate(recv_val):
+                            ok_c, v_c = _eval_static_cb(cb, [el, i], env)
+                            if not ok_c:
+                                return False, None
+                            if is_static_truthy(v_c):
+                                return True, el
+                        return True, JS_UNDEFINED
+                    if m == "findIndex" and len(expr.args) >= 1 and isinstance(expr.args[0], JSArrowFunc):
+                        cb = expr.args[0]
+                        for i, el in enumerate(recv_val):
+                            ok_c, v_c = _eval_static_cb(cb, [el, i], env)
+                            if not ok_c:
+                                return False, None
+                            if is_static_truthy(v_c):
+                                return True, i
+                        return True, -1
+                    if m == "some" and len(expr.args) >= 1 and isinstance(expr.args[0], JSArrowFunc):
+                        cb = expr.args[0]
+                        for i, el in enumerate(recv_val):
+                            ok_c, v_c = _eval_static_cb(cb, [el, i], env)
+                            if not ok_c:
+                                return False, None
+                            if is_static_truthy(v_c):
+                                return True, True
+                        return True, False
+                    if m == "every" and len(expr.args) >= 1 and isinstance(expr.args[0], JSArrowFunc):
+                        cb = expr.args[0]
+                        for i, el in enumerate(recv_val):
+                            ok_c, v_c = _eval_static_cb(cb, [el, i], env)
+                            if not ok_c:
+                                return False, None
+                            if not is_static_truthy(v_c):
+                                return True, False
+                        return True, True
+                    if m == "reduce" and len(expr.args) >= 1 and isinstance(expr.args[0], JSArrowFunc):
+                        cb = expr.args[0]
+                        if len(expr.args) >= 2:
+                            ok_i, acc = try_eval_static(expr.args[1], env)
+                            if not ok_i:
+                                return False, None
+                            start_i = 0
+                        elif n > 0:
+                            acc = recv_val[0]
+                            start_i = 1
+                        else:
+                            return False, None
+                        for i in range(start_i, n):
+                            ok_c, acc = _eval_static_cb(cb, [acc, recv_val[i], i], env)
+                            if not ok_c:
+                                return False, None
+                        return True, acc
         if isinstance(callee, JSIdent) and callee.name == "String" and len(expr.args) == 1:
             a_ok, a_val = try_eval_static(expr.args[0], env)
             if a_ok and _is_static_scalar(a_val):
@@ -855,9 +1230,9 @@ def lower_js_expr(
         if expr.name in env.static_values:
             sv = env.static_values[expr.name]
             conv = _static_to_ir(sv)
-            if conv is not None and sv is not None:
+            if conv is not None and not _is_static_nullish(sv):
                 return conv
-            if sv is None:
+            if _is_static_nullish(sv):
                 env.diag(
                     "warning",
                     f"identifier '{expr.name}' resolves to null/undefined",
@@ -919,10 +1294,12 @@ def lower_js_expr(
     # Constant-fold pure static expressions (member access, static dicts, getAttribute, static strings).
     if isinstance(expr, (JSMemberExpr, JSCallExpr, JSTemplateLiteral, JSUnaryExpr, JSBinaryExpr, JSTernaryExpr)):
         st_ok, st_val = try_eval_static(expr, env)
-        if st_ok and st_val is not None and _is_static_scalar(st_val):
+        if st_ok and not _is_static_nullish(st_val) and _is_static_scalar(st_val):
             conv = _static_to_ir(st_val)
             if conv is not None:
                 return conv
+        if st_ok and isinstance(st_val, list) and isinstance(expr, JSCallExpr) and env.struct_registry is not None:
+            return _lift_static_list_to_ir(st_val, env, expr.span, expected_type=expected_type, struct_hint=struct_hint)
 
     if isinstance(expr, JSObjectLiteral):
         if env.struct_registry is not None:
@@ -1054,81 +1431,14 @@ def lower_js_expr(
             if not (st_ok and isinstance(st_val, list)):
                 env.diag(
                     "warning",
-                    "runtime array spread is not supported in Milestone 5B (deferred to Milestone 5C)",
+                    "runtime array spread is only supported in recognized collection update idioms (append/prepend/splice)",
                     expr.span,
                 )
                 return (
                     IRUnsupportedExpr("[...]", "runtime array spread unsupported", IRType.unknown(), reported=True),
                     IRType.unknown(),
                 )
-            if not st_val:
-                if (
-                    expected_type is not None
-                    and expected_type.kind == "list"
-                    and expected_type.element_type is not None
-                    and expected_type.element_type.kind != "unknown"
-                ):
-                    if env.struct_registry is not None:
-                        env.struct_registry.materialize_type(expected_type)
-                    return IRListLiteralExpr([], expected_type.element_type), expected_type
-                env.diag(
-                    "warning",
-                    "empty array literal '[]' requires an explicit element type (e.g., useState<Item[]>([]))",
-                    expr.span,
-                )
-                return (
-                    IRUnsupportedExpr("[]", "untyped empty array literal", IRType.unknown(), reported=True),
-                    IRType.unknown(),
-                )
-            if env.struct_registry is None:
-                return (
-                    IRUnsupportedExpr("JSArrayLiteral", "non-scalar literal unsupported at runtime", IRType.unknown(), reported=True),
-                    IRType.unknown(),
-                )
-            reg = env.struct_registry
-            if all(isinstance(v, dict) for v in st_val):
-                first_keys = list(st_val[0].keys())
-                if any(list(v.keys()) != first_keys and set(v.keys()) != set(first_keys) for v in st_val[1:]):
-                    env.diag("warning", "inconsistent object keys across array literal elements", expr.span)
-                    return (
-                        IRUnsupportedExpr("[...]", "inconsistent object keys", IRType.unknown(), reported=True),
-                        IRType.unknown(),
-                    )
-                rows_typed: list[dict[str, tuple[IRExpr, IRType]]] = []
-                merged_types: dict[str, IRType] = {}
-                for row_d in st_val:
-                    rt = _lower_static_dict_to_typed_fields(row_d, reg, struct_hint)
-                    if rt is None:
-                        env.diag("warning", "array element contains unsupported non-scalar value", expr.span)
-                        return (
-                            IRUnsupportedExpr("[...]", "unsupported array element", IRType.unknown(), reported=True),
-                            IRType.unknown(),
-                        )
-                    rows_typed.append(rt)
-                    for k, (_, t) in rt.items():
-                        merged_types[k] = t if k not in merged_types else unify_types(merged_types[k], t)
-                if expected_type is not None and expected_type.kind == "list" and expected_type.element_type and expected_type.element_type.kind == "struct" and expected_type.element_type.struct_name:
-                    s_name = expected_type.element_type.struct_name
-                    for rt in rows_typed:
-                        err = reg.validate_object_fields(s_name, rt)
-                        if err is not None:
-                            env.diag("warning", err, expr.span)
-                            return IRUnsupportedExpr("[...]", err, expected_type, reported=True), expected_type
-                else:
-                    s_name = reg.register_inferred(struct_hint, {k: merged_types[k] for k in first_keys})
-                items_ir = [IRStructLiteralExpr(s_name, {k: rt[k][0] for k in first_keys}) for rt in rows_typed]
-                return IRListLiteralExpr(items_ir, IRType.struct_ref(s_name)), IRType.list_of(IRType.struct_ref(s_name))
-            items_sc: list[IRExpr] = []
-            elem_t: IRType | None = None
-            for v in st_val:
-                conv = _static_to_ir(v) if v is not None else None
-                if conv is None:
-                    env.diag("warning", "unsupported element inside spread array literal", expr.span)
-                    return IRUnsupportedExpr("[...]", "unsupported array element", IRType.unknown(), reported=True), IRType.unknown()
-                items_sc.append(conv[0])
-                elem_t = conv[1] if elem_t is None else unify_types(elem_t, conv[1])
-            et = elem_t or IRType.unknown()
-            return IRListLiteralExpr(items_sc, et), IRType.list_of(et)
+            return _lift_static_list_to_ir(st_val, env, expr.span, expected_type=expected_type, struct_hint=struct_hint)
 
         if not expr.elements:
             if (
@@ -1385,6 +1695,49 @@ def lower_js_expr(
                 ),
                 IRType.unknown(),
             )
+        # Runtime bounds check idiom: `arr[idx] === undefined` / `!== undefined` on typed dense lists.
+        if mapped_op in ("==", "!="):
+            idx_side: JSMemberExpr | None = None
+            if (
+                isinstance(expr.left, JSMemberExpr)
+                and expr.left.computed
+                and expr.left.index_expr is not None
+                and isinstance(expr.right, JSLiteral)
+                and expr.right.kind == "undefined"
+            ):
+                idx_side = expr.left
+            elif (
+                isinstance(expr.right, JSMemberExpr)
+                and expr.right.computed
+                and expr.right.index_expr is not None
+                and isinstance(expr.left, JSLiteral)
+                and expr.left.kind == "undefined"
+            ):
+                idx_side = expr.right
+            if idx_side is not None and idx_side.index_expr is not None:
+                arr_ir, arr_t = lower_js_expr(idx_side.obj, env)
+                if not contains_unsupported(arr_ir) and arr_t.kind == "list":
+                    idx_ir, idx_t = lower_js_expr(idx_side.index_expr, env)
+                    if not contains_unsupported(idx_ir) and idx_t.kind in ("int", "float"):
+                        zero_lit = IRLiteralExpr(0, IRType.int())
+                        len_call = IRCallExpr("len", [arr_ir])
+                        if mapped_op == "==":
+                            return (
+                                IRBinaryExpr(
+                                    "||",
+                                    IRBinaryExpr("<", idx_ir, zero_lit),
+                                    IRBinaryExpr(">=", idx_ir, len_call),
+                                ),
+                                IRType.bool(),
+                            )
+                        return (
+                            IRBinaryExpr(
+                                "&&",
+                                IRBinaryExpr(">=", idx_ir, zero_lit),
+                                IRBinaryExpr("<", idx_ir, len_call),
+                            ),
+                            IRType.bool(),
+                        )
         left_ir, left_t = lower_js_expr(expr.left, env)
         if contains_unsupported(left_ir):
             return (
@@ -1418,6 +1771,21 @@ def lower_js_expr(
                     IRUnsupportedExpr(
                         expr.op,
                         "object reference equality unsupported",
+                        IRType.bool(),
+                        reported=True,
+                    ),
+                    IRType.bool(),
+                )
+            if mapped_op in ("==", "!=") and (left_t.kind == "list" or right_t.kind == "list"):
+                env.diag(
+                    "warning",
+                    f"JavaScript array reference equality ('{expr.op}') cannot be translated to Slint structural array equality",
+                    expr.span,
+                )
+                return (
+                    IRUnsupportedExpr(
+                        expr.op,
+                        "array reference equality unsupported",
                         IRType.bool(),
                         reported=True,
                     ),
@@ -1522,17 +1890,50 @@ def lower_js_expr(
                     if (
                         isinstance(idx_ir, IRLiteralExpr)
                         and isinstance(idx_ir.value, (int, float))
-                        and idx_ir.value < 0
                     ):
+                        if isinstance(idx_ir.value, float) and not idx_ir.value.is_integer():
+                            env.diag(
+                                "warning",
+                                "fractional array index returns undefined in JavaScript and is not supported in Slint",
+                                expr.span,
+                            )
+                            return (
+                                IRUnsupportedExpr(
+                                    f"[{expr.prop}]",
+                                    "fractional array index unsupported",
+                                    IRType.unknown(),
+                                    reported=True,
+                                ),
+                                IRType.unknown(),
+                            )
+                        if idx_ir.value < 0:
+                            env.diag(
+                                "warning",
+                                "negative array index returns undefined in JavaScript and is not supported in Slint",
+                                expr.span,
+                            )
+                            return (
+                                IRUnsupportedExpr(
+                                    f"[{expr.prop}]",
+                                    "negative array index unsupported",
+                                    IRType.unknown(),
+                                    reported=True,
+                                ),
+                                IRType.unknown(),
+                            )
+                        if isinstance(idx_ir.value, float):
+                            idx_ir = IRLiteralExpr(int(idx_ir.value), IRType.int())
+                            idx_t = IRType.int()
+                    if idx_t.kind == "float":
                         env.diag(
                             "warning",
-                            "negative array index returns undefined in JavaScript and is not supported in Slint",
+                            "non-integer runtime float array index cannot preserve JavaScript 'undefined' for fractional values; use Math.floor() or an integer index",
                             expr.span,
                         )
                         return (
                             IRUnsupportedExpr(
                                 f"[{expr.prop}]",
-                                "negative array index unsupported",
+                                "runtime float array index unsupported",
                                 IRType.unknown(),
                                 reported=True,
                             ),

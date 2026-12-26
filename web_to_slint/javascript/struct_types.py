@@ -15,6 +15,7 @@ from ..ir import (
     IRVarRefExpr,
 )
 from .script_ast import (
+    JS_UNDEFINED,
     JSArrayPattern,
     JSObjectPattern,
     SourceSpan,
@@ -106,6 +107,45 @@ class StructRegistry:
                 return f.field_type
         return None
 
+    def promote_field_to_float(self, struct_name: str, field_name: str) -> bool:
+        """Promote an `int` struct field to `float` when fractional/division updates occur."""
+        changed = False
+        st = self.structs.get(struct_name)
+        if st is not None:
+            new_fields: list[IRStructField] = []
+            for f in st.fields:
+                if f.name == field_name and f.field_type.kind == "int":
+                    new_fields.append(IRStructField(f.name, IRType.float()))
+                    changed = True
+                else:
+                    new_fields.append(f)
+            if changed:
+                st.fields = new_fields
+        schema = self.ts_schemas.get(struct_name)
+        if schema is not None and field_name in schema and schema[field_name].kind == "int":
+            schema[field_name] = IRType.float()
+            changed = True
+        return changed
+
+    def fork_with_promoted_field(
+        self, struct_name: str, field_name: str, hint: str
+    ) -> str | None:
+        """Return a struct schema with `field_name` promoted to `float` without mutating `struct_name`."""
+        st = self.get(struct_name)
+        if st is None:
+            return None
+        new_fields: dict[str, IRType] = {}
+        promoted = False
+        for f in st.fields:
+            if f.name == field_name and f.field_type.kind == "int":
+                new_fields[f.name] = IRType.float()
+                promoted = True
+            else:
+                new_fields[f.name] = f.field_type
+        if not promoted:
+            return None
+        return self.register_inferred(hint, new_fields)
+
     def register_inferred(self, hint: str, field_types: dict[str, IRType]) -> str:
         clean = _clean_struct_name(hint)
         for ft in field_types.values():
@@ -168,6 +208,103 @@ class StructRegistry:
         return list(self.structs.values())
 
 
+def promote_ir_int_literals_to_float(expr: IRExpr) -> IRExpr:
+    """Upgrade integer literal values to float literals inside promoted IR initializers."""
+    from ..ir import IRListLiteralExpr
+
+    if isinstance(expr, IRLiteralExpr) and expr.value_type.kind == "int" and isinstance(expr.value, int) and not isinstance(expr.value, bool):
+        return IRLiteralExpr(float(expr.value), IRType.float())
+    if isinstance(expr, IRListLiteralExpr):
+        return IRListLiteralExpr(
+            [promote_ir_int_literals_to_float(it) for it in expr.items],
+            IRType.float() if expr.element_type.kind == "int" else expr.element_type,
+        )
+    return expr
+
+
+def promote_ir_struct_field_literals_to_float(expr: IRExpr, struct_name: str, field_name: str) -> IRExpr:
+    """Upgrade integer literal field values to float literals for a promoted struct field."""
+    from ..ir import IRListLiteralExpr
+
+    if isinstance(expr, IRStructLiteralExpr):
+        new_fields = {
+            k: (
+                promote_ir_int_literals_to_float(v)
+                if (expr.struct_name == struct_name and k == field_name)
+                else promote_ir_struct_field_literals_to_float(v, struct_name, field_name)
+            )
+            for k, v in expr.fields.items()
+        }
+        return IRStructLiteralExpr(expr.struct_name, new_fields)
+    if isinstance(expr, IRListLiteralExpr):
+        return IRListLiteralExpr(
+            [promote_ir_struct_field_literals_to_float(it, struct_name, field_name) for it in expr.items],
+            expr.element_type,
+        )
+    return expr
+
+
+def rewrite_ir_struct_field_to_float(
+    expr: IRExpr, old_struct: str, new_struct: str, field_name: str
+) -> IRExpr:
+    """Rewrite `old_struct` literals to `new_struct` while promoting `field_name` literals to `float`."""
+    from ..ir import IRListLiteralExpr
+
+    if isinstance(expr, IRStructLiteralExpr):
+        target_name = new_struct if expr.struct_name == old_struct else expr.struct_name
+        new_fields = {
+            k: (
+                promote_ir_int_literals_to_float(v)
+                if (expr.struct_name == old_struct and k == field_name)
+                else rewrite_ir_struct_field_to_float(v, old_struct, new_struct, field_name)
+            )
+            for k, v in expr.fields.items()
+        }
+        return IRStructLiteralExpr(target_name, new_fields)
+    if isinstance(expr, IRListLiteralExpr):
+        new_elem_t = expr.element_type
+        if new_elem_t.kind == "struct" and new_elem_t.struct_name == old_struct:
+            new_elem_t = IRType.struct_ref(new_struct)
+        return IRListLiteralExpr(
+            [rewrite_ir_struct_field_to_float(it, old_struct, new_struct, field_name) for it in expr.items],
+            new_elem_t,
+        )
+    return expr
+
+
+def expr_may_yield_float(
+    expr: Any,
+    float_idents: set[str],
+    float_struct_fields: set[tuple[str, str]] | None = None,
+) -> bool:
+    """Return True if a JS expression contains float literals, `/` division, or float operands."""
+    from .script_ast import JSBinaryExpr, JSIdent, JSLiteral, JSMemberExpr, JSTernaryExpr, JSUnaryExpr
+
+    if isinstance(expr, JSLiteral):
+        return expr.kind == "float" and isinstance(expr.value, float)
+    if isinstance(expr, JSIdent):
+        return expr.name in float_idents
+    if isinstance(expr, JSMemberExpr) and not expr.computed and float_struct_fields:
+        return any(f == expr.prop for _, f in float_struct_fields)
+    if isinstance(expr, JSUnaryExpr):
+        return expr.op in ("-", "+") and expr_may_yield_float(expr.arg, float_idents, float_struct_fields)
+    if isinstance(expr, JSBinaryExpr):
+        if expr.op == "/":
+            return True
+        if expr.op in ("+", "-", "*", "%"):
+            return (
+                expr_may_yield_float(expr.left, float_idents, float_struct_fields)
+                or expr_may_yield_float(expr.right, float_idents, float_struct_fields)
+            )
+        return False
+    if isinstance(expr, JSTernaryExpr):
+        return (
+            expr_may_yield_float(expr.consequent, float_idents, float_struct_fields)
+            or expr_may_yield_float(expr.alternate, float_idents, float_struct_fields)
+        )
+    return False
+
+
 def _static_scalar_to_ir(val: Any) -> tuple[IRExpr, IRType] | None:
     if isinstance(val, bool):
         return IRLiteralExpr(val, IRType.bool()), IRType.bool()
@@ -209,9 +346,20 @@ def bind_destructuring_pattern(
             consumed: set[str] = set()
             for entry in pattern.entries:
                 consumed.add(entry.key)
-                if entry.key in static_source and static_source[entry.key] is not None:
+                if entry.key in static_source and static_source[entry.key] is not JS_UNDEFINED:
                     val = static_source[entry.key]
-                    if entry.nested is not None:
+                    if val is None:
+                        if entry.nested is not None:
+                            diag_fn(
+                                "warning",
+                                f"cannot destructure null value for key '{entry.key}'",
+                                span,
+                            )
+                            ok = False
+                        else:
+                            # JS null does NOT trigger destructuring defaults (only undefined does).
+                            bindings.append((entry.local_name, IRLiteralExpr(None, IRType.void()), IRType.void(), None, True))
+                    elif entry.nested is not None:
                         sub_b, sub_ok = bind_destructuring_pattern(
                             entry.nested,
                             source_ir,
@@ -257,6 +405,8 @@ def bind_destructuring_pattern(
                     else:
                         diag_fn("warning", f"default value for destructured key '{entry.key}' could not be evaluated", span)
                         ok = False
+                elif entry.key in static_source:
+                    bindings.append((entry.local_name, IRLiteralExpr(None, IRType.void()), IRType.void(), JS_UNDEFINED, True))
                 else:
                     diag_fn("warning", f"destructured key '{entry.key}' not found on static object", span)
                     ok = False
@@ -336,9 +486,16 @@ def bind_destructuring_pattern(
         for idx, el in enumerate(pattern.elements):
             if el is None:
                 continue
-            if idx < len(static_source) and static_source[idx] is not None:
+            if idx < len(static_source) and static_source[idx] is not JS_UNDEFINED:
                 val = static_source[idx]
-                if isinstance(el, (JSArrayPattern, JSObjectPattern)):
+                if val is None:
+                    if isinstance(el, (JSArrayPattern, JSObjectPattern)):
+                        diag_fn("warning", f"cannot destructure null value at array index {idx}", span)
+                        ok = False
+                    else:
+                        # JS null does NOT trigger array destructuring defaults (only undefined does).
+                        bindings.append((el, IRLiteralExpr(None, IRType.void()), IRType.void(), None, True))
+                elif isinstance(el, (JSArrayPattern, JSObjectPattern)):
                     sub_b, sub_ok = bind_destructuring_pattern(
                         el,
                         source_ir,
@@ -384,6 +541,8 @@ def bind_destructuring_pattern(
                 else:
                     diag_fn("warning", f"default value for array element {idx} could not be evaluated", span)
                     ok = False
+            elif idx < len(static_source):
+                bindings.append((el, IRLiteralExpr(None, IRType.void()), IRType.void(), JS_UNDEFINED, True))
             else:
                 diag_fn("warning", f"array destructuring index {idx} out of bounds on static array", span)
                 ok = False

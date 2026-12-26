@@ -4897,8 +4897,9 @@ class TestPhase5ACollectionFoundation(unittest.TestCase):
             ),
         )
         res_mixed = compile_ir(doc_mixed)
-        self.assertIn("spacing: 8px;", res_mixed.code)
-        self.assertIn("padding-bottom: 8px;", res_mixed.code)
+        # Mixed container drops `spacing` and applies leading `padding-top` to filtered rows and trailing siblings.
+        self.assertNotIn("spacing: 8px;", res_mixed.code)
+        self.assertIn("padding-top: 8px;", res_mixed.code)
         self.assertNotIn("spacing: 0px;", res_mixed.code)
 
 
@@ -4994,7 +4995,7 @@ class TestPhase5BStructuredJS(unittest.TestCase):
             warnings,
         )
         self.assertTrue(
-            any("const variable 'frozen'" in m for m in warnings),
+            any("mutating 'frozen' declared with 'const'" in m and "compiler limitation" in m for m in warnings),
             warnings,
         )
         self.assertNotIn("root.a == root.b", res.code)
@@ -5022,6 +5023,544 @@ class TestPhase5BStructuredJS(unittest.TestCase):
         warnings = [d.message for d in res.diagnostics if d.level == "warning"]
         self.assertEqual(warnings, [], res.diagnostics)
         self.assertIn("first-third:fallback", res.code)
+
+
+class TestPhase5CDynamicCollectionsJS(unittest.TestCase):
+    def test_static_destructuring_distinguishes_null_from_undefined(self) -> None:
+        from web_to_slint.javascript.expression_lowerer import JSLoweringEnv, try_eval_static
+        from web_to_slint.javascript.script_ast import JS_UNDEFINED, parse_javascript
+        from web_to_slint.javascript.struct_types import bind_destructuring_pattern
+
+        prog, diags = parse_javascript(
+            "const obj = { a: null, b: undefined };"
+            "const { a = 'defA', b = 'defB', c = 'defC' } = obj;"
+            "const arr = [null, undefined];"
+            "const [x = 1, y = 2, z = 3] = arr;"
+        )
+        self.assertEqual(diags, [])
+        env = JSLoweringEnv()
+        ok, obj_val = try_eval_static(prog.body[0].init, env)  # type: ignore[union-attr]
+        self.assertTrue(ok)
+        self.assertIsNone(obj_val["a"])
+        self.assertIs(obj_val["b"], JS_UNDEFINED)
+        warns: list[str] = []
+        bs, b_ok = bind_destructuring_pattern(
+            prog.body[1].pattern,  # type: ignore[union-attr]
+            IRLiteralExpr(None, IRType.unknown()),
+            IRType.unknown(),
+            None,
+            lambda lvl, msg, _sp: warns.append(msg) if lvl == "warning" else None,
+            prog.body[1].span,  # type: ignore[union-attr]
+            static_source=obj_val,
+            has_static=True,
+            eval_default_fn=lambda de: (lambda r: (r[0], r[1], None, IRType.unknown()))(try_eval_static(de, env)),
+        )
+        self.assertTrue(b_ok)
+        self.assertEqual(warns, [])
+        bmap = {b[0]: b[3] for b in bs}
+        self.assertIsNone(bmap["a"])          # null MUST NOT trigger default
+        self.assertEqual(bmap["b"], "defB")   # undefined triggers default
+        self.assertEqual(bmap["c"], "defC")   # missing triggers default
+
+        ok_a, arr_val = try_eval_static(prog.body[2].init, env)  # type: ignore[union-attr]
+        self.assertTrue(ok_a)
+        bs_a, ba_ok = bind_destructuring_pattern(
+            prog.body[3].pattern,  # type: ignore[union-attr]
+            IRLiteralExpr(None, IRType.unknown()),
+            IRType.unknown(),
+            None,
+            lambda lvl, msg, _sp: warns.append(msg) if lvl == "warning" else None,
+            prog.body[3].span,  # type: ignore[union-attr]
+            static_source=arr_val,
+            has_static=True,
+            eval_default_fn=lambda de: (lambda r: (r[0], r[1], None, IRType.unknown()))(try_eval_static(de, env)),
+        )
+        self.assertTrue(ba_ok)
+        amap = {b[0]: b[3] for b in bs_a}
+        self.assertIsNone(amap["x"])          # null MUST NOT trigger default
+        self.assertEqual(amap["y"], 2)        # undefined triggers default
+        self.assertEqual(amap["z"], 3)        # OOB triggers default
+
+    def test_static_nested_null_destructuring_warns(self) -> None:
+        from web_to_slint.javascript.expression_lowerer import JSLoweringEnv, try_eval_static
+        from web_to_slint.javascript.script_ast import parse_javascript
+        from web_to_slint.javascript.struct_types import bind_destructuring_pattern
+
+        prog, _ = parse_javascript("const { meta: { role } } = { meta: null };")
+        env = JSLoweringEnv()
+        _, obj_val = try_eval_static(prog.body[0].init, env)  # type: ignore[union-attr]
+        warns: list[str] = []
+        _, ok = bind_destructuring_pattern(
+            prog.body[0].pattern,  # type: ignore[union-attr]
+            IRLiteralExpr(None, IRType.unknown()),
+            IRType.unknown(),
+            None,
+            lambda lvl, msg, _sp: warns.append(msg) if lvl == "warning" else None,
+            prog.body[0].span,  # type: ignore[union-attr]
+            static_source=obj_val,
+            has_static=True,
+        )
+        self.assertFalse(ok)
+        self.assertTrue(any("null" in w for w in warns), warns)
+
+    def test_js_reactive_arrays_push_unshift_pop_shift_splice_and_bounds(self) -> None:
+        html = """<!DOCTYPE html>
+<html><head><title>JSArrays</title></head><body>
+  <span id="out"></span>
+  <span id="len"></span>
+  <button id="pushBtn">Push</button>
+  <button id="unshiftBtn">Unshift</button>
+  <button id="popBtn">Pop</button>
+  <button id="shiftBtn">Shift</button>
+  <button id="spliceNeg">SpliceNeg</button>
+  <button id="spliceRep">SpliceRep</button>
+  <button id="extBtn">Extend</button>
+  <button id="clearBtn">Clear</button>
+  <button id="oobBtn">OOB</button>
+  <script>
+    let items = [];
+    let lastLen = 0;
+    let lastPopped = "";
+    const out = document.getElementById("out");
+    const lenEl = document.getElementById("len");
+
+    document.getElementById("pushBtn").addEventListener("click", () => {
+      const n = items.push("a", "b");
+      lastLen = n;
+      lenEl.textContent = String(n);
+    });
+    document.getElementById("unshiftBtn").addEventListener("click", () => {
+      const n = items.unshift("x", "y");
+      lastLen = n;
+      lenEl.textContent = String(n);
+    });
+    document.getElementById("popBtn").addEventListener("click", () => {
+      if (items.length > 0) {
+        const v = items.pop();
+        lastPopped = v;
+        out.textContent = v;
+      }
+    });
+    document.getElementById("shiftBtn").addEventListener("click", () => {
+      if (items.length > 0) {
+        const v = items.shift();
+        lastPopped = v;
+        out.textContent = v;
+      }
+    });
+    document.getElementById("spliceNeg").addEventListener("click", () => {
+      items.splice(-1, 1);
+    });
+    document.getElementById("spliceRep").addEventListener("click", () => {
+      items.splice(1, 1, "z");
+    });
+    document.getElementById("extBtn").addEventListener("click", () => {
+      items[items.length] = "end";
+    });
+    document.getElementById("clearBtn").addEventListener("click", () => {
+      items.length = 0;
+    });
+    document.getElementById("oobBtn").addEventListener("click", () => {
+      if (items[5] === undefined) { out.textContent = "missing"; }
+    });
+  </script>
+</body></html>"""
+        res = compile_html(html, enable_js=True)
+        warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+        self.assertEqual(warnings, [], res.diagnostics)
+        self.assertIn("in-out property <[string]> items: [];", res.code)
+        self.assertIn('root.items.push("a");', res.code)
+        self.assertIn('root.items.push("b");', res.code)
+        self.assertIn('root.items.insert(0, "x");', res.code)
+        self.assertIn('root.items.insert(1, "y");', res.code)
+        self.assertIn('root.items.push("end");', res.code)
+        self.assertIn("root.items = [];", res.code)
+        self.assertIn("max(root.items.length + -1, 0)", res.code)
+        self.assertIn("(5 < 0) || (5 >= root.items.length)", res.code)
+
+    def test_js_unguarded_pop_captured_splice_dynamic_dc_and_array_eq_rejected(self) -> None:
+        html = """<!DOCTYPE html>
+<html><head><title>JSErr</title></head><body>
+  <button id="b1">B1</button>
+  <script>
+    let items = ["a", "b"];
+    let other = ["a", "b"];
+    let k = 1;
+    let flag = false;
+    document.getElementById("b1").addEventListener("click", () => {
+      const p = items.pop();
+      const s = items.shift();
+      const r = items.splice(0, 1);
+      items.splice(0, k);
+      items.length = 5;
+      if (items === other) { flag = true; }
+    });
+  </script>
+</body></html>"""
+        res = compile_html(html, enable_js=True)
+        warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+        self.assertTrue(any(".pop()" in w and "length > 0" in w for w in warnings), warnings)
+        self.assertTrue(any(".shift()" in w and "length > 0" in w for w in warnings), warnings)
+        self.assertTrue(any(".splice()" in w and "removed-elements" in w for w in warnings), warnings)
+        self.assertTrue(any("deleteCount" in w for w in warnings), warnings)
+        self.assertTrue(any("non-zero '.length'" in w for w in warnings), warnings)
+        self.assertTrue(any("array reference equality" in w for w in warnings), warnings)
+
+    def test_static_array_methods_compile_time_evaluation(self) -> None:
+        html = """<!DOCTYPE html>
+<html><head><title>JSStatic</title></head><body>
+  <span id="out"></span>
+  <script>
+    const nums = [1, 2, 3, 4];
+    const summary = nums.filter(n => n % 2 === 0).map(n => n * 10).join("-");
+    const total = nums.reduce((acc, n) => acc + n, 0);
+    const tail = nums.at(-1);
+    const mid = nums.slice(-3, -1).join(",");
+    const has2 = nums.includes(2);
+    const idx3 = nums.indexOf(3);
+    const someBig = nums.some(n => n > 3);
+    const allPos = nums.every(n => n > 0);
+    const found = nums.find(n => n > 2);
+    const fidx = nums.findIndex(n => n > 2);
+    document.getElementById("out").textContent = `${summary}|${total}|${tail}|${mid}|${has2}|${idx3}|${someBig}|${allPos}|${found}|${fidx}`;
+  </script>
+</body></html>"""
+        res = compile_html(html, enable_js=True)
+        warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+        self.assertEqual(warnings, [], res.diagnostics)
+        self.assertIn('private property <string> summary: "20-40";', res.code)
+        self.assertIn("private property <int> total: 10;", res.code)
+        self.assertIn("private property <int> tail: 4;", res.code)
+        self.assertIn('private property <string> mid: "2,3";', res.code)
+        self.assertIn("private property <bool> has2: true;", res.code)
+        self.assertIn("private property <int> idx3: 2;", res.code)
+        self.assertIn("private property <bool> some-big: true;", res.code)
+        self.assertIn("private property <bool> all-pos: true;", res.code)
+        self.assertIn("private property <int> found: 3;", res.code)
+        self.assertIn("private property <int> fidx: 2;", res.code)
+
+    def test_static_includes_rejects_object_equality(self) -> None:
+        from web_to_slint.javascript.expression_lowerer import JSLoweringEnv, try_eval_static
+        from web_to_slint.javascript.script_ast import parse_javascript
+
+        prog, _ = parse_javascript("const items = [{ id: 1 }]; items.includes({ id: 1 });")
+        env = JSLoweringEnv()
+        _, items_val = try_eval_static(prog.body[0].init, env)  # type: ignore[union-attr]
+        env.static_values["items"] = items_val
+        ok, _ = try_eval_static(prog.body[1].expr, env)  # type: ignore[union-attr]
+        self.assertFalse(ok)
+
+    def test_filtered_repeater_leading_and_trailing_mixed_siblings(self) -> None:
+        todo_struct = IRStruct(
+            name="T",
+            fields=[IRStructField("done", IRType.bool())],
+        )
+        doc = IRDocument(
+            title="FiltLead",
+            structs=[todo_struct],
+            state=[IRStateDecl("items", IRType.list_of(IRType.struct_ref("T")), IRListLiteralExpr([], IRType.struct_ref("T")))],
+            root=IRNode(
+                tag="div",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                styles={"display": "flex", "flex-direction": "column", "gap": "8px"},
+                children=[
+                    IRRepeatNode(
+                        iterable=IRVarRefExpr("state", "items"),
+                        item_name="it",
+                        filter_condition=IRVarRefExpr("loop_item", "it", ("done",)),
+                        template=IRNode(tag="div", role="container", strategy=ConversionStrategy.COMPOSITE, styles={"height": "24px"}),
+                    ),
+                    IRNode(tag="p", role="text", strategy=ConversionStrategy.DIRECT, text="Footer"),
+                ],
+            ),
+        )
+        res = compile_ir(doc)
+        self.assertNotIn("spacing: 8px;", res.code)
+        self.assertIn("padding-bottom: 8px;", res.code)
+
+    def test_js_push_rejects_missing_required_struct_fields(self) -> None:
+        html = """<!DOCTYPE html>
+<html><head><title>JSReq</title></head><body>
+  <button id="b">Add</button>
+  <script>
+    let items = [{ id: 1, title: "A", done: false }];
+    document.getElementById("b").addEventListener("click", () => {
+      items.push({ id: 2 });
+    });
+  </script>
+</body></html>"""
+        res = compile_html(html, enable_js=True)
+        warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+        self.assertTrue(any("missing" in w for w in warnings), warnings)
+        self.assertNotIn("root.items.push(", res.code)
+
+
+class TestPhase5DEdgeCaseHardening(unittest.TestCase):
+    def test_fractional_literal_and_runtime_float_indices_in_js(self) -> None:
+        html = """<!DOCTYPE html>
+<html><head><title>JSFracIdx</title></head><body>
+  <span id="out"></span>
+  <button id="b1">BadRead</button>
+  <button id="b2">BadWrite</button>
+  <button id="b3">BadSplice</button>
+  <button id="b4">FloatRead</button>
+  <script>
+    let nums = [10, 20, 30];
+    let fi = 1.5;
+    document.getElementById("b1").addEventListener("click", () => {
+      document.getElementById("out").textContent = String(nums[1.5]);
+    });
+    document.getElementById("b2").addEventListener("click", () => {
+      nums[1.5] = 99;
+    });
+    document.getElementById("b3").addEventListener("click", () => {
+      nums.splice(1.5, 1);
+    });
+    document.getElementById("b4").addEventListener("click", () => {
+      document.getElementById("out").textContent = String(nums[fi]);
+    });
+  </script>
+</body></html>"""
+        res = compile_html(html, enable_js=True)
+        warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+        self.assertTrue(any("fractional array index" in w for w in warnings), warnings)
+        self.assertTrue(any("fractional '.splice()'" in w for w in warnings), warnings)
+        self.assertTrue(any("runtime float array index" in w for w in warnings), warnings)
+        self.assertNotIn("root.nums[1.5]", res.code)
+        self.assertNotIn("root.nums[root.fi]", res.code)
+
+    def test_runtime_float_write_and_splice_guarded_in_js(self) -> None:
+        html = """<!DOCTYPE html>
+<html><head><title>JSFloatW</title></head><body>
+  <button id="bw">Write</button>
+  <button id="bs">Splice</button>
+  <script>
+    let nums = [10, 20, 30];
+    let fi = 1.5;
+    document.getElementById("bw").addEventListener("click", () => {
+      nums[fi] = 99;
+    });
+    document.getElementById("bs").addEventListener("click", () => {
+      nums.splice(fi, 1, 77);
+    });
+  </script>
+</body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertIn("Math.floor(", res.code)
+        self.assertIn("Math.ceil(", res.code)
+        self.assertNotIn("root.nums[root.fi]", res.code)
+
+    def test_js_type_mismatch_rejected_without_partial_mutation(self) -> None:
+        html = """<!DOCTYPE html>
+<html><head><title>JSTypeMis</title></head><body>
+  <button id="bp">Push</button>
+  <button id="bs">Splice</button>
+  <button id="ba">Assign</button>
+  <script>
+    let nums = [1, 2, 3];
+    document.getElementById("bp").addEventListener("click", () => {
+      nums.push("bad");
+    });
+    document.getElementById("bs").addEventListener("click", () => {
+      nums.splice(0, 1, "bad");
+    });
+    document.getElementById("ba").addEventListener("click", () => {
+      nums[0] = "bad";
+    });
+  </script>
+</body></html>"""
+        res = compile_html(html, enable_js=True)
+        warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+        self.assertGreaterEqual(sum(1 for w in warnings if "incompatible" in w), 3, warnings)
+        self.assertNotIn('push("bad")', res.code)
+        self.assertNotIn('.remove(', res.code)
+        self.assertNotIn('= "bad"', res.code)
+
+    def test_js_float_promotion_and_sparse_info(self) -> None:
+        html = """<!DOCTYPE html>
+<html><head><title>JSFloatPromo</title></head><body>
+  <button id="bd">Div</button>
+  <button id="bp">PushF</button>
+  <button id="bs">Sparse</button>
+  <script>
+    let val = 1;
+    let scores = [1, 2];
+    document.getElementById("bd").addEventListener("click", () => {
+      val = val / 2;
+    });
+    document.getElementById("bp").addEventListener("click", () => {
+      scores.push(2.5);
+    });
+    document.getElementById("bs").addEventListener("click", () => {
+      scores[9] = 4.0;
+    });
+  </script>
+</body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertIn("in-out property <float> val: 1;", res.code)
+        self.assertIn("in-out property <[float]> scores: [1, 2];", res.code)
+        infos = [d.message for d in res.diagnostics if d.level == "info"]
+        self.assertTrue(any("does not extend sparse arrays" in m for m in infos), infos)
+
+    def test_js_unguarded_empty_pop_and_shift_rejected(self) -> None:
+        html = """<!DOCTYPE html>
+<html><head><title>JSEmptyPop</title></head><body>
+  <span id="out"></span>
+  <button id="bp">Pop</button>
+  <button id="bs">Shift</button>
+  <script>
+    let nums = [1];
+    document.getElementById("bp").addEventListener("click", () => {
+      const x = nums.pop();
+      document.getElementById("out").textContent = String(x);
+    });
+    document.getElementById("bs").addEventListener("click", () => {
+      const y = nums.shift();
+      document.getElementById("out").textContent = String(y);
+    });
+  </script>
+</body></html>"""
+        res = compile_html(html, enable_js=True)
+        warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+        self.assertTrue(any(".pop()" in w and "undefined" in w for w in warnings), warnings)
+        self.assertTrue(any(".shift()" in w and "undefined" in w for w in warnings), warnings)
+
+    def test_external_prop_models_and_loop_items_reject_collection_mutation(self) -> None:
+        row_s = IRStruct(
+            name="Bucket",
+            fields=[
+                IRStructField("label", IRType.string()),
+                IRStructField("tags", IRType.list_of(IRType.string())),
+            ],
+        )
+        comp = IRComponent(
+            name="ExtView",
+            props=[
+                IRPropDecl("in_items", IRType.list_of(IRType.struct_ref("Bucket")), visibility="in"),
+                IRPropDecl("inout_items", IRType.list_of(IRType.struct_ref("Bucket")), visibility="in-out"),
+            ],
+            root=IRNode(
+                tag="div",
+                role="container",
+                strategy=ConversionStrategy.COMPOSITE,
+                children=[
+                    IRNode(
+                        tag="button",
+                        role="widget",
+                        strategy=ConversionStrategy.DIRECT,
+                        text="MutIn",
+                        events={
+                            "click": [
+                                IRCollectionMutateAction(
+                                    IRVarRefExpr("prop", "in_items"),
+                                    "push",
+                                    value=IRStructLiteralExpr(
+                                        "Bucket",
+                                        {
+                                            "label": IRLiteralExpr("x", IRType.string()),
+                                            "tags": IRListLiteralExpr([], IRType.string()),
+                                        },
+                                    ),
+                                )
+                            ]
+                        },
+                    ),
+                    IRNode(
+                        tag="button",
+                        role="widget",
+                        strategy=ConversionStrategy.DIRECT,
+                        text="MutInOut",
+                        events={
+                            "click": [
+                                IRCollectionMutateAction(
+                                    IRVarRefExpr("prop", "inout_items"),
+                                    "remove",
+                                    index=IRLiteralExpr(0, IRType.int()),
+                                )
+                            ]
+                        },
+                    ),
+                    IRRepeatNode(
+                        iterable=IRVarRefExpr("prop", "inout_items"),
+                        item_name="b",
+                        template=IRNode(
+                            tag="button",
+                            role="widget",
+                            strategy=ConversionStrategy.DIRECT,
+                            text="MutItem",
+                            events={
+                                "click": [
+                                    IRSetFieldAction(
+                                        IRVarRefExpr("loop_item", "b", ("label",)),
+                                        IRLiteralExpr("hack", IRType.string()),
+                                    ),
+                                    IRCollectionMutateAction(
+                                        IRVarRefExpr("loop_item", "b", ("tags",)),
+                                        "push",
+                                        value=IRLiteralExpr("t", IRType.string()),
+                                    ),
+                                ]
+                            },
+                        ),
+                    ),
+                ],
+            ),
+        )
+        doc = IRDocument(
+            title="ExtModelTest",
+            structs=[row_s],
+            components=[comp],
+            root=IRNode(tag="div", role="container", strategy=ConversionStrategy.COMPOSITE),
+        )
+        res = compile_ir(doc)
+        warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+        self.assertTrue(any("externally supplied prop model 'in_items'" in w for w in warnings), warnings)
+        self.assertTrue(any("externally supplied prop model 'inout_items'" in w for w in warnings), warnings)
+        self.assertTrue(any("loop item 'b'" in w and "read-only or externally supplied" in w for w in warnings), warnings)
+        self.assertNotIn(".push(", res.code)
+        self.assertNotIn(".remove(", res.code)
+        self.assertNotIn('"hack"', res.code)
+
+    def test_float_model_push_insert_emits_slint_1191_codegen_warning(self) -> None:
+        html = """<!DOCTYPE html>
+<html><head><title>FloatPush</title></head><body>
+  <button id="bp">Push</button>
+  <button id="bu">Unshift</button>
+  <script>
+    let scores = [1, 2];
+    document.getElementById("bp").addEventListener("click", () => {
+      scores.push(2.5);
+    });
+    document.getElementById("bu").addEventListener("click", () => {
+      scores.unshift(0.5);
+    });
+  </script>
+</body></html>"""
+        res = compile_html(html, enable_js=True)
+        warnings = [d.message for d in res.diagnostics if d.level == "warning"]
+        self.assertTrue(
+            any("Slint 1.19.1 upstream Rust-codegen limitation" in w and "[float]" in w for w in warnings),
+            warnings,
+        )
+
+    def test_js_float_promotion_forks_shared_struct_schema(self) -> None:
+        html = """<!DOCTYPE html>
+<html><head><title>JSFork</title></head><body>
+  <button id="b">Div</button>
+  <script>
+    let a = [{ id: 1, val: 1 }];
+    let b = [{ id: 1, val: 1 }];
+    document.getElementById("b").addEventListener("click", () => {
+      a[0].val = a[0].val / 2;
+    });
+  </script>
+</body></html>"""
+        res = compile_html(html, enable_js=True)
+        self.assertIn("in-out property <[A]> a:", res.code)
+        self.assertIn("in-out property <[B]> b:", res.code)
+        self.assertIn("val: float,", res.code)
+        self.assertIn("val: int,", res.code)
 
 
 if __name__ == "__main__":

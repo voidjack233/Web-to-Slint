@@ -24,6 +24,7 @@ from ..javascript.script_ast import (
     JSLiteral,
     JSMemberExpr,
     JSObjectLiteral,
+    JSObjectPattern,
     JSReturnStmt,
     JSSpreadElement,
     JSStmt,
@@ -44,6 +45,7 @@ from .react_ast import (
     ReactExpr,
     ReactExprChild,
     ReactFragmentNode,
+    ReactPropParam,
     ReactReturnBranch,
     ReactStateHook,
     ReactTextNode,
@@ -890,6 +892,18 @@ class _BundleNormalizer:
             else:
                 body = self._rewrite_expr_with_jsx(expr.body)
             return JSArrowFunc(expr.params, body, expr.span, param_patterns=expr.param_patterns)
+        if isinstance(expr, JSMemberExpr):
+            return JSMemberExpr(
+                self._rewrite_hook_expr(expr.obj),
+                expr.prop,
+                expr.computed,
+                expr.span,
+                index_expr=(
+                    self._rewrite_hook_expr(expr.index_expr)
+                    if expr.index_expr is not None
+                    else None
+                ),
+            )
         if isinstance(expr, JSSpreadElement):
             return JSSpreadElement(self._rewrite_hook_expr(expr.argument), expr.span)
         if isinstance(expr, JSObjectLiteral):
@@ -943,6 +957,18 @@ class _BundleNormalizer:
             else:
                 body = self._rewrite_expr_with_jsx(expr.body)
             return JSArrowFunc(expr.params, body, expr.span, param_patterns=expr.param_patterns)  # type: ignore[arg-type]
+        if isinstance(expr, JSMemberExpr):
+            return JSMemberExpr(
+                self._rewrite_expr_with_jsx(expr.obj),  # type: ignore[arg-type]
+                expr.prop,
+                expr.computed,
+                expr.span,
+                index_expr=(
+                    self._rewrite_expr_with_jsx(expr.index_expr)  # type: ignore[arg-type]
+                    if expr.index_expr is not None
+                    else None
+                ),
+            )
         if isinstance(expr, JSSpreadElement):
             return JSSpreadElement(self._rewrite_expr_with_jsx(expr.argument), expr.span)  # type: ignore[arg-type]
         if isinstance(expr, JSObjectLiteral):
@@ -990,10 +1016,26 @@ class _BundleNormalizer:
     ) -> ReactComponentDef:
         raw_body = fn.body if isinstance(fn.body, list) else [JSReturnStmt(fn.body, fn.span)]
         rewritten_body = [self._rewrite_stmt(s) for s in raw_body]
+        prop_params: list[ReactPropParam] = []
+        props_obj_name: str | None = fn.params[0] if fn.params else None
+        if fn.param_patterns:
+            pat_map = dict(fn.param_patterns)
+            if 0 in pat_map and isinstance(pat_map[0], JSObjectPattern):
+                props_obj_name = None
+                for entry in pat_map[0].entries:
+                    prop_params.append(
+                        ReactPropParam(
+                            name=entry.key,
+                            local_name=entry.local_name,
+                            default_expr=entry.default,
+                            is_children=(entry.key == "children"),
+                            span=fn.span,
+                        )
+                    )
         comp = _try_extract_component_def(
             name=name,
-            prop_params=[],
-            props_obj_name=fn.params[0] if fn.params else None,
+            prop_params=prop_params,
+            props_obj_name=props_obj_name,
             body_stmts=rewritten_body,
             prop_hints={},
             cb_hints={},

@@ -41,6 +41,7 @@ from .script_ast import (
     JSArrayLiteral,
     JSArrowFunc,
     JSAssignExpr,
+    JSBinaryExpr,
     JSCallExpr,
     JSDestructVarDecl,
     JSExportDecl,
@@ -59,8 +60,15 @@ from .script_ast import (
     JSVarDecl,
     SourceSpan,
 )
-from .struct_types import StructRegistry, bind_destructuring_pattern
-from .type_infer import infer_expr_type
+from .struct_types import (
+    StructRegistry,
+    bind_destructuring_pattern,
+    expr_may_yield_float,
+    promote_ir_int_literals_to_float,
+    promote_ir_struct_field_literals_to_float,
+    rewrite_ir_struct_field_to_float,
+)
+from .type_infer import infer_expr_type, unify_types
 
 _UNSUPPORTED_SELECTOR_RE = re.compile(r"\[[^\]]+\]|[:]{2}|[+~]|:(?:not|has|is|where)\(")
 _SUPPORTED_EVENTS = frozenset({"click", "input", "change"})
@@ -592,6 +600,7 @@ def _process_top_level_stmt(
     ir_doc: IRDocument,
     binder: _DOMStateBinder,
     env: JSLoweringEnv,
+    all_stmts: list[JSStmt] | None = None,
 ) -> None:
     if isinstance(stmt, JSImportDecl):
         from .module_graph import resolve_import_path
@@ -675,7 +684,7 @@ def _process_top_level_stmt(
         return
 
     if isinstance(stmt, JSVarDecl):
-        _process_var_decl(stmt, all_style_nodes, node_to_style, ir_doc, binder, env)
+        _process_var_decl(stmt, all_style_nodes, node_to_style, ir_doc, binder, env, all_stmts=all_stmts)
         return
 
     if isinstance(stmt, JSDestructVarDecl):
@@ -817,6 +826,7 @@ def _process_top_level_stmt(
                         ir_doc,
                         binder,
                         env,
+                        all_stmts=cb_stmts,
                     )
                 env.diag(
                     "info",
@@ -934,6 +944,7 @@ def _process_top_level_stmt(
                         ir_doc,
                         binder,
                         env,
+                        all_stmts=cb_stmts,
                     )
             if prev_ref is not None:
                 env.dom_refs[clean_var] = prev_ref
@@ -950,6 +961,187 @@ def _process_top_level_stmt(
     ir_doc.init_actions.extend(lower_js_stmts([stmt], env))
 
 
+def _infer_empty_array_element_type(
+    var_name: str,
+    stmts: list[JSStmt],
+    env: JSLoweringEnv,
+) -> IRType | None:
+    """Scan statements for push/unshift/splice/assignment into `var_name` to infer element type."""
+    elem_t: IRType | None = None
+    reg = env.struct_registry
+    seen_struct_keys: set[str] | None = None
+    struct_field_types: dict[str, IRType] = {}
+
+    def _observe_expr(e: JSExpr) -> None:
+        nonlocal elem_t, seen_struct_keys
+        if isinstance(e, JSObjectLiteral) and reg is not None:
+            row_types: dict[str, IRType] = {}
+            for k, v in e.entries:
+                if k is None:
+                    return
+                vt = infer_expr_type(v, env.var_types())
+                if vt.kind == "unknown":
+                    return
+                row_types[k] = vt
+            if not row_types:
+                return
+            cur_keys = set(row_types.keys())
+            if seen_struct_keys is None:
+                seen_struct_keys = cur_keys
+                struct_field_types.update(row_types)
+                s_nm = reg.register_inferred(f"{var_name}Item", row_types)
+                cand_t = IRType.struct_ref(s_nm)
+            elif cur_keys == seen_struct_keys:
+                for k, vt in row_types.items():
+                    struct_field_types[k] = unify_types(struct_field_types[k], vt)
+                    if struct_field_types[k].kind == "unknown":
+                        elem_t = IRType.unknown()
+                        return
+                return
+            else:
+                elem_t = IRType.unknown()
+                return
+        else:
+            cand_t = infer_expr_type(e, env.var_types())
+            if cand_t.kind == "unknown":
+                return
+        if elem_t is None:
+            elem_t = cand_t
+        else:
+            elem_t = unify_types(elem_t, cand_t)
+
+    def _walk_expr(e: JSExpr | None) -> None:
+        if e is None:
+            return
+        if isinstance(e, JSCallExpr):
+            if (
+                isinstance(e.callee, JSMemberExpr)
+                and not e.callee.computed
+                and isinstance(e.callee.obj, JSIdent)
+                and e.callee.obj.name == var_name
+            ):
+                if e.callee.prop in ("push", "unshift"):
+                    for a in e.args:
+                        _observe_expr(a)
+                elif e.callee.prop == "splice" and len(e.args) >= 3:
+                    for a in e.args[2:]:
+                        _observe_expr(a)
+            _walk_expr(e.callee)
+            for a in e.args:
+                _walk_expr(a)
+        elif isinstance(e, JSArrowFunc):
+            if isinstance(e.body, list):
+                _walk_stmts(e.body)
+            else:
+                _walk_expr(e.body)
+        elif isinstance(e, JSAssignExpr):
+            if (
+                isinstance(e.left, JSIdent)
+                and e.left.name == var_name
+                and isinstance(e.right, JSArrayLiteral)
+                and e.right.elements
+            ):
+                for el in e.right.elements:
+                    _observe_expr(el)
+            _walk_expr(e.right)
+        elif isinstance(e, JSObjectLiteral):
+            for _, v in e.entries:
+                _walk_expr(v)
+        elif isinstance(e, JSArrayLiteral):
+            for el in e.elements:
+                _walk_expr(el)
+        elif isinstance(e, JSTernaryExpr):
+            _walk_expr(e.test)
+            _walk_expr(e.consequent)
+            _walk_expr(e.alternate)
+        elif isinstance(e, JSMemberExpr):
+            _walk_expr(e.obj)
+            _walk_expr(e.index_expr)
+
+    def _walk_stmts(s_list: list[JSStmt]) -> None:
+        for s in s_list:
+            if isinstance(s, JSExprStmt):
+                _walk_expr(s.expr)
+            elif isinstance(s, JSVarDecl):
+                _walk_expr(s.init)
+            elif isinstance(s, JSDestructVarDecl):
+                _walk_expr(s.init)
+            elif isinstance(s, JSIfStmt):
+                _walk_expr(s.test)
+                _walk_stmts(s.consequent)
+                _walk_stmts(s.alternate)
+            elif isinstance(s, JSFuncDecl):
+                _walk_stmts(s.body)
+            elif isinstance(s, JSForOfStmt):
+                _walk_expr(s.iterable)
+                _walk_stmts(s.body)
+
+    _walk_stmts(stmts)
+    if elem_t is not None and elem_t.kind != "unknown":
+        return elem_t
+    return None
+
+
+def _prescan_float_promotions(
+    all_stmts: list[JSStmt],
+) -> tuple[set[str], dict[str, set[str]]]:
+    """Identify `let` numeric variables, list elements, and struct fields updated with floats or `/`."""
+    float_vars: set[str] = set()
+    float_fields: dict[str, set[str]] = {}
+
+    def _collect_stmts(stmts: list[JSStmt]) -> None:
+        for st in stmts:
+            if isinstance(st, JSVarDecl) and st.init is not None:
+                if isinstance(st.init, JSArrowFunc):
+                    b = st.init.body if isinstance(st.init.body, list) else [JSExprStmt(st.init.body, st.init.span)]
+                    _collect_stmts(b)
+                elif expr_may_yield_float(st.init, float_vars):
+                    float_vars.add(st.name)
+            elif isinstance(st, JSFuncDecl):
+                _collect_stmts(st.body)
+            elif isinstance(st, JSExportDecl) and isinstance(st.declaration, JSFuncDecl):
+                _collect_stmts(st.declaration.body)
+            elif isinstance(st, JSIfStmt):
+                _collect_stmts(st.consequent)
+                _collect_stmts(st.alternate)
+            elif isinstance(st, JSForOfStmt):
+                _collect_stmts(st.body)
+            elif isinstance(st, JSExprStmt):
+                e = st.expr
+                if isinstance(e, JSAssignExpr):
+                    is_div = e.op == "/=" or expr_may_yield_float(e.right, float_vars)
+                    if is_div:
+                        if isinstance(e.left, JSIdent):
+                            float_vars.add(e.left.name)
+                        elif isinstance(e.left, JSMemberExpr):
+                            if e.left.computed and isinstance(e.left.obj, JSIdent):
+                                float_vars.add(e.left.obj.name)
+                            elif not e.left.computed:
+                                root = e.left.obj
+                                while isinstance(root, JSMemberExpr):
+                                    root = root.obj
+                                if isinstance(root, JSIdent):
+                                    float_fields.setdefault(root.name, set()).add(e.left.prop)
+                elif isinstance(e, JSCallExpr):
+                    if isinstance(e.callee, JSMemberExpr) and not e.callee.computed:
+                        if e.callee.prop in ("push", "unshift", "splice") and isinstance(e.callee.obj, JSIdent):
+                            items = e.args[2:] if e.callee.prop == "splice" else e.args
+                            for it in items:
+                                if expr_may_yield_float(it, float_vars):
+                                    float_vars.add(e.callee.obj.name)
+                                elif isinstance(it, JSObjectLiteral):
+                                    for k, v in it.entries:
+                                        if k is not None and expr_may_yield_float(v, float_vars):
+                                            float_fields.setdefault(e.callee.obj.name, set()).add(k)
+                    for a in e.args:
+                        if isinstance(a, JSArrowFunc):
+                            b = a.body if isinstance(a.body, list) else [JSExprStmt(a.body, a.span)]
+                            _collect_stmts(b)
+
+    _collect_stmts(all_stmts)
+    return float_vars, float_fields
+
+
 def _process_var_decl(
     stmt: JSVarDecl,
     all_style_nodes: list[IRStyleNode],
@@ -957,6 +1149,7 @@ def _process_var_decl(
     ir_doc: IRDocument,
     binder: _DOMStateBinder,
     env: JSLoweringEnv,
+    all_stmts: list[JSStmt] | None = None,
 ) -> None:
     if stmt.init is None:
         env.diag(
@@ -1015,6 +1208,25 @@ def _process_var_decl(
             if st_ok:
                 env.static_values[stmt.name] = st_val
                 return
+        if (
+            stmt.kind != "const"
+            and isinstance(stmt.init, JSArrayLiteral)
+            and not stmt.init.elements
+            and all_stmts
+        ):
+            inferred_el = _infer_empty_array_element_type(stmt.name, all_stmts, env)
+            if inferred_el is not None:
+                list_t = IRType.list_of(inferred_el)
+                ir_doc.state.append(
+                    IRStateDecl(
+                        name=stmt.name,
+                        value_type=list_t,
+                        initial_value=IRListLiteralExpr([], inferred_el),
+                        visibility="in-out",
+                    )
+                )
+                env.state_vars[stmt.name] = list_t
+                return
         val_ir, val_t = lower_js_expr(stmt.init, env, struct_hint=stmt.name)
         if contains_unsupported(val_ir) or val_t.kind == "unknown":
             env.unsupported_locals.add(stmt.name)
@@ -1023,6 +1235,58 @@ def _process_var_decl(
             ir_doc.constants.append(IRConstDecl(name=stmt.name, value_type=val_t, value=val_ir))
             env.const_vars[stmt.name] = val_t
         else:
+            if all_stmts:
+                fv, ff = _prescan_float_promotions(all_stmts)
+                if val_t.kind == "list" and val_t.element_type is not None:
+                    if val_t.element_type.kind == "int" and stmt.name in fv:
+                        val_t = IRType.list_of(IRType.float())
+                        val_ir = promote_ir_int_literals_to_float(val_ir)
+                    elif (
+                        val_t.element_type.kind == "struct"
+                        and val_t.element_type.struct_name
+                        and stmt.name in ff
+                        and env.struct_registry is not None
+                    ):
+                        def _js_struct_shared(sn: str) -> bool:
+                            for sd in ir_doc.state:
+                                et = sd.value_type.element_type if sd.value_type.kind == "list" else sd.value_type
+                                if et is not None and et.kind == "struct" and et.struct_name == sn:
+                                    return True
+                            for cd in ir_doc.constants:
+                                et = cd.value_type.element_type if cd.value_type.kind == "list" else cd.value_type
+                                if et is not None and et.kind == "struct" and et.struct_name == sn:
+                                    return True
+                            return False
+                        cur_sn = val_t.element_type.struct_name
+                        for fk in ff[stmt.name]:
+                            if _js_struct_shared(cur_sn):
+                                forked = env.struct_registry.fork_with_promoted_field(cur_sn, fk, f"{stmt.name}Item")
+                                if forked is not None:
+                                    val_ir = rewrite_ir_struct_field_to_float(val_ir, cur_sn, forked, fk)
+                                    val_t = IRType.list_of(IRType.struct_ref(forked))
+                                    cur_sn = forked
+                            elif env.struct_registry.promote_field_to_float(cur_sn, fk):
+                                val_ir = promote_ir_struct_field_literals_to_float(val_ir, cur_sn, fk)
+                elif (
+                    val_t.kind == "struct"
+                    and val_t.struct_name
+                    and stmt.name in ff
+                    and env.struct_registry is not None
+                ):
+                    cur_sn = val_t.struct_name
+                    shared_names = {
+                        (d.value_type.element_type.struct_name if d.value_type.kind == "list" and d.value_type.element_type else d.value_type.struct_name)
+                        for d in (*ir_doc.state, *ir_doc.constants)
+                    }
+                    for fk in ff[stmt.name]:
+                        if cur_sn in shared_names:
+                            forked = env.struct_registry.fork_with_promoted_field(cur_sn, fk, f"{stmt.name}Item")
+                            if forked is not None:
+                                val_ir = rewrite_ir_struct_field_to_float(val_ir, cur_sn, forked, fk)
+                                val_t = IRType.struct_ref(forked)
+                                cur_sn = forked
+                        elif env.struct_registry.promote_field_to_float(cur_sn, fk):
+                            val_ir = promote_ir_struct_field_literals_to_float(val_ir, cur_sn, fk)
             ir_doc.state.append(
                 IRStateDecl(
                     name=stmt.name,
@@ -1067,6 +1331,11 @@ def _process_var_decl(
             )
             env.const_vars[stmt.name] = inferred_t
         else:
+            if inferred_t.kind == "int" and all_stmts:
+                fv, _ = _prescan_float_promotions(all_stmts)
+                if stmt.name in fv:
+                    inferred_t = IRType.float()
+                    init_ir = promote_ir_int_literals_to_float(init_ir)
             ir_doc.state.append(
                 IRStateDecl(
                     name=stmt.name,
@@ -1486,6 +1755,9 @@ def lower_javascript_into_ir(
     for c in ir_doc.constants:
         env.const_vars[c.name] = c.value_type
 
+    all_entry_stmts: list[JSStmt] = []
+    for entry_mod in graph.entry_scripts:
+        all_entry_stmts.extend(entry_mod.program.body)
     for entry_mod in graph.entry_scripts:
         for stmt in entry_mod.program.body:
             if isinstance(stmt, JSFuncDecl):
@@ -1507,6 +1779,7 @@ def lower_javascript_into_ir(
                 ir_doc,
                 binder,
                 env,
+                all_stmts=all_entry_stmts,
             )
 
     # Register any materialized structured types created during JS lowering.

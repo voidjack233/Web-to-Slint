@@ -213,7 +213,7 @@ class _ComponentScope:
         self.member_names: dict[tuple[str, str], str] = {}
         self.member_types: dict[tuple[str, str], IRType] = {}
         self.const_values: dict[str, IRExpr] = {}
-        self._loop_stack: list[tuple[str, str, IRType, str | None, str | None]] = []
+        self._loop_stack: list[tuple[str, str, IRType, str | None, str | None, bool]] = []
         self._const_loop_bindings: list[tuple[str, IRExpr, IRType, str | None, int | None]] = []
         self._local_scopes: list[dict[str, tuple[str, IRType]]] = []
         self._local_allocated: list[list[str]] = []
@@ -258,18 +258,23 @@ class _ComponentScope:
         return None
 
     def push_loop(
-        self, item_raw: str, item_type: IRType, index_raw: str | None
+        self,
+        item_raw: str,
+        item_type: IRType,
+        index_raw: str | None,
+        *,
+        writable: bool = True,
     ) -> tuple[str, str | None]:
         mapped_item = self._alloc(item_raw, "item")
         mapped_index = self._alloc(index_raw, "idx") if index_raw else None
         self._loop_stack.append(
-            (item_raw, mapped_item, item_type, index_raw, mapped_index)
+            (item_raw, mapped_item, item_type, index_raw, mapped_index, writable)
         )
         return mapped_item, mapped_index
 
     def pop_loop(self) -> None:
         if self._loop_stack:
-            _, mapped_item, _, _, mapped_index = self._loop_stack.pop()
+            _, mapped_item, _, _, mapped_index, _ = self._loop_stack.pop()
             self._used.discard(_norm_ident_key(mapped_item))
             if mapped_index:
                 self._used.discard(_norm_ident_key(mapped_index))
@@ -303,13 +308,19 @@ class _ComponentScope:
         return None
 
     def resolve_loop_item(self, raw_name: str) -> tuple[str, IRType] | None:
-        for item_raw, mapped_item, item_type, _, _ in reversed(self._loop_stack):
+        for item_raw, mapped_item, item_type, _, _, _ in reversed(self._loop_stack):
             if item_raw == raw_name:
                 return mapped_item, item_type
         return None
 
+    def is_loop_item_writable(self, raw_name: str) -> bool:
+        for item_raw, _, _, _, _, writable in reversed(self._loop_stack):
+            if item_raw == raw_name:
+                return writable
+        return False
+
     def resolve_loop_index(self, raw_name: str) -> str | None:
-        for _, _, _, idx_raw, mapped_idx in reversed(self._loop_stack):
+        for _, _, _, idx_raw, mapped_idx, _ in reversed(self._loop_stack):
             if idx_raw == raw_name and mapped_idx is not None:
                 return mapped_idx
         return None

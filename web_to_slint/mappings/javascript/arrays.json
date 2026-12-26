@@ -36,7 +36,7 @@
       "strategy": "native_expression",
       "handler": "array_length",
       "status": "exact",
-      "limitations": "Static arrays fold to int literal; runtime Slint lists use .length."
+      "limitations": "Static arrays fold to int literal; runtime Slint lists use .length. Assigning length = 0 clears the array; non-zero assignment is unsupported."
     },
     "Array.prototype.index": {
       "operation": "[]",
@@ -44,10 +44,214 @@
       "args": [{"name": "index", "type": "int"}],
       "return_type": "any",
       "overloads": [],
-      "strategy": "compile_time",
+      "strategy": "native_expression",
       "handler": "array_index",
+      "status": "approximate",
+      "limitations": "Static arrays resolve compile-time indices (OOB yields undefined). Runtime typed list writes are bounds-guarded (arr[arr.length] pushes); sparse extension and negative indices are unsupported."
+    },
+    "Array.prototype.push": {
+      "operation": "push",
+      "receiver_type": "array",
+      "args": [{"name": "items", "type": "any"}],
+      "return_type": "int",
+      "overloads": [],
+      "strategy": "native_mutation",
+      "handler": "array_push",
       "status": "exact",
-      "limitations": "Static arrays resolve compile-time integer indices; out-of-bounds returns undefined (null)."
+      "limitations": "Supports single and multi-argument push on mutable typed Slint lists and returns the new length."
+    },
+    "Array.prototype.unshift": {
+      "operation": "unshift",
+      "receiver_type": "array",
+      "args": [{"name": "items", "type": "any"}],
+      "return_type": "int",
+      "overloads": [],
+      "strategy": "native_mutation",
+      "handler": "array_unshift",
+      "status": "exact",
+      "limitations": "Inserts arguments in order at the front of mutable typed Slint lists and returns the new length."
+    },
+    "Array.prototype.pop": {
+      "operation": "pop",
+      "receiver_type": "array",
+      "args": [],
+      "return_type": "any",
+      "overloads": [],
+      "strategy": "native_mutation",
+      "handler": "array_pop",
+      "status": "approximate",
+      "limitations": "Statement form guards length > 0 (no-op when empty). Capturing the return value requires a proven length > 0 guard because Slint has no undefined."
+    },
+    "Array.prototype.shift": {
+      "operation": "shift",
+      "receiver_type": "array",
+      "args": [],
+      "return_type": "any",
+      "overloads": [],
+      "strategy": "native_mutation",
+      "handler": "array_shift",
+      "status": "approximate",
+      "limitations": "Statement form guards length > 0 (no-op when empty). Capturing the return value requires a proven length > 0 guard because Slint has no undefined."
+    },
+    "Array.prototype.splice": {
+      "operation": "splice",
+      "receiver_type": "array",
+      "args": [
+        {"name": "start", "type": "int"},
+        {"name": "deleteCount", "type": "int"}
+      ],
+      "return_type": "array",
+      "overloads": [],
+      "strategy": "native_mutation",
+      "handler": "array_splice",
+      "status": "approximate",
+      "limitations": "Normalizes negative start indices and clamps to [0, length]. Supports splice(0) clear and compile-time constant deleteCount (0..16) with arbitrary inserted items. Capturing the removed array is unsupported."
+    },
+    "Array.prototype.includes": {
+      "operation": "includes",
+      "receiver_type": "array",
+      "args": [{"name": "value", "type": "any"}],
+      "return_type": "bool",
+      "overloads": [],
+      "strategy": "compile_time",
+      "handler": "array_includes",
+      "status": "approximate",
+      "limitations": "Evaluated at compile time for static scalar arrays only; object/array reference equality is rejected."
+    },
+    "Array.prototype.indexOf": {
+      "operation": "indexOf",
+      "receiver_type": "array",
+      "args": [{"name": "value", "type": "any"}],
+      "return_type": "int",
+      "overloads": [],
+      "strategy": "compile_time",
+      "handler": "array_index_of",
+      "status": "approximate",
+      "limitations": "Evaluated at compile time for static scalar arrays only using strict === semantics."
+    },
+    "Array.prototype.join": {
+      "operation": "join",
+      "receiver_type": "array",
+      "args": [{"name": "separator", "type": "string"}],
+      "return_type": "string",
+      "overloads": [],
+      "strategy": "compile_time",
+      "handler": "array_join",
+      "status": "approximate",
+      "limitations": "Evaluated at compile time for static scalar arrays (null and undefined stringify as empty)."
+    },
+    "Array.prototype.slice": {
+      "operation": "slice",
+      "receiver_type": "array",
+      "args": [
+        {"name": "start", "type": "int"},
+        {"name": "end", "type": "int"}
+      ],
+      "return_type": "array",
+      "overloads": [],
+      "strategy": "compile_time",
+      "handler": "array_slice",
+      "status": "approximate",
+      "limitations": "Evaluated at compile time for static arrays. In React state updates, slice-based single-index remove/replace/insert idioms lower to native model mutations."
+    },
+    "Array.prototype.concat": {
+      "operation": "concat",
+      "receiver_type": "array",
+      "args": [{"name": "items", "type": "any"}],
+      "return_type": "array",
+      "overloads": [],
+      "strategy": "compile_time",
+      "handler": "array_concat",
+      "status": "approximate",
+      "limitations": "Evaluated at compile time for static arrays. In React state updates, item-append concat idioms lower to native model push."
+    },
+    "Array.prototype.at": {
+      "operation": "at",
+      "receiver_type": "array",
+      "args": [{"name": "index", "type": "int"}],
+      "return_type": "any",
+      "overloads": [],
+      "strategy": "compile_time",
+      "handler": "array_at",
+      "status": "approximate",
+      "limitations": "Evaluated at compile time for static arrays with negative index support (OOB yields undefined)."
+    },
+    "Array.prototype.map": {
+      "operation": "map",
+      "receiver_type": "array",
+      "args": [{"name": "callback", "type": "function"}],
+      "return_type": "array",
+      "overloads": [],
+      "strategy": "idiom_lowering",
+      "handler": "array_map",
+      "status": "approximate",
+      "limitations": "Evaluated at compile time for static arrays. In React JSX lowers to native repeaters; in React state updates lowers single-index replacement/field update idioms. General runtime transformations are unsupported."
+    },
+    "Array.prototype.filter": {
+      "operation": "filter",
+      "receiver_type": "array",
+      "args": [{"name": "callback", "type": "function"}],
+      "return_type": "array",
+      "overloads": [],
+      "strategy": "idiom_lowering",
+      "handler": "array_filter",
+      "status": "approximate",
+      "limitations": "Evaluated at compile time for static arrays. In React JSX lowers to conditional repeaters; in React state updates lowers single-index removal idioms. General runtime filtering and filtered .length are unsupported."
+    },
+    "Array.prototype.find": {
+      "operation": "find",
+      "receiver_type": "array",
+      "args": [{"name": "callback", "type": "function"}],
+      "return_type": "any",
+      "overloads": [],
+      "strategy": "compile_time",
+      "handler": "array_find",
+      "status": "approximate",
+      "limitations": "Evaluated at compile time for static arrays only; runtime find is unsupported."
+    },
+    "Array.prototype.findIndex": {
+      "operation": "findIndex",
+      "receiver_type": "array",
+      "args": [{"name": "callback", "type": "function"}],
+      "return_type": "int",
+      "overloads": [],
+      "strategy": "compile_time",
+      "handler": "array_find_index",
+      "status": "approximate",
+      "limitations": "Evaluated at compile time for static arrays only; runtime findIndex is unsupported."
+    },
+    "Array.prototype.some": {
+      "operation": "some",
+      "receiver_type": "array",
+      "args": [{"name": "callback", "type": "function"}],
+      "return_type": "bool",
+      "overloads": [],
+      "strategy": "compile_time",
+      "handler": "array_some",
+      "status": "approximate",
+      "limitations": "Evaluated at compile time for static arrays only; runtime some is unsupported."
+    },
+    "Array.prototype.every": {
+      "operation": "every",
+      "receiver_type": "array",
+      "args": [{"name": "callback", "type": "function"}],
+      "return_type": "bool",
+      "overloads": [],
+      "strategy": "compile_time",
+      "handler": "array_every",
+      "status": "approximate",
+      "limitations": "Evaluated at compile time for static arrays only; runtime every is unsupported."
+    },
+    "Array.prototype.reduce": {
+      "operation": "reduce",
+      "receiver_type": "array",
+      "args": [{"name": "callback", "type": "function"}],
+      "return_type": "any",
+      "overloads": [],
+      "strategy": "compile_time",
+      "handler": "array_reduce",
+      "status": "approximate",
+      "limitations": "Evaluated at compile time for static arrays only; runtime reduction is unsupported."
     },
     "Array.from": {
       "operation": "from",
@@ -70,50 +274,6 @@
       "handler": "unsupported",
       "status": "unsupported",
       "limitations": "In-place runtime array sorting is not supported in native Slint expressions."
-    },
-    "Array.prototype.push": {
-      "operation": "push",
-      "receiver_type": "array",
-      "args": [{"name": "item", "type": "any"}],
-      "return_type": "int",
-      "overloads": [],
-      "strategy": "unsupported",
-      "handler": "unsupported",
-      "status": "unsupported",
-      "limitations": "Arbitrary mutable array resizing is not yet supported."
-    },
-    "Array.prototype.map": {
-      "operation": "map",
-      "receiver_type": "array",
-      "args": [{"name": "callback", "type": "function"}],
-      "return_type": "array",
-      "overloads": [],
-      "strategy": "unsupported",
-      "handler": "unsupported",
-      "status": "unsupported",
-      "limitations": "Higher-order runtime array transformation is not yet supported."
-    },
-    "Array.prototype.filter": {
-      "operation": "filter",
-      "receiver_type": "array",
-      "args": [{"name": "callback", "type": "function"}],
-      "return_type": "array",
-      "overloads": [],
-      "strategy": "unsupported",
-      "handler": "unsupported",
-      "status": "unsupported",
-      "limitations": "Higher-order runtime array filtering is not yet supported."
-    },
-    "Array.prototype.reduce": {
-      "operation": "reduce",
-      "receiver_type": "array",
-      "args": [{"name": "callback", "type": "function"}],
-      "return_type": "any",
-      "overloads": [],
-      "strategy": "unsupported",
-      "handler": "unsupported",
-      "status": "unsupported",
-      "limitations": "Higher-order runtime array reduction is not yet supported."
     }
   }
 }

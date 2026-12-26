@@ -88,7 +88,9 @@ def lower_actions(
                 if mutated_root:
                     ctx.mutated_properties.add(mutated_root)
             elif isinstance(action, IRCollectionMutateAction):
-                resolved_target = lower_assign_target(action.target, ctx)
+                resolved_target = lower_assign_target(
+                    action.target, ctx, for_collection_mutate=True
+                )
                 if resolved_target is None:
                     stmts.append("// Invalid collection mutation target")
                     continue
@@ -106,6 +108,18 @@ def lower_actions(
                     stmts.append(f"// Invalid collection mutation: {action.op}")
                     continue
                 elem_t = target_t.element_type or IRType.unknown()
+                if action.op in ("push", "insert") and elem_t.kind == "float":
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="warning",
+                            message=(
+                                "Slint 1.19.1 upstream Rust-codegen limitation: "
+                                "'.push()'/'.insert()' on a '[float]' model emits uncast "
+                                "f64/i32 arguments in i-slint-compiler Rust output (E0308); "
+                                "use '[int]' or a '[Struct]' containing float fields for Rust compilation"
+                            ),
+                        )
+                    )
                 if action.op == "push":
                     if action.value is None:
                         ctx.diagnostics.append(

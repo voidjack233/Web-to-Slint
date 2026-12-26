@@ -443,6 +443,8 @@ def lower_assign_target(
     target: IRAssignTarget,
     ctx: _ConvertContext,
     field_path: tuple[str, ...] = (),
+    *,
+    for_collection_mutate: bool = False,
 ) -> tuple[str, IRType, str | None] | None:
     """Resolve a mutable assignment/collection target to (lvalue, type, root_prop)."""
     scope = ctx.scope
@@ -471,6 +473,17 @@ def lower_assign_target(
                     return None
                 expr_s, expr_t = step
         elif target.scope == "prop":
+            if for_collection_mutate:
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=(
+                            f"cannot mutate externally supplied prop model '{target.name}' "
+                            "(external Slint models are not guaranteed writable)"
+                        ),
+                    )
+                )
+                return None
             if scope is None or not scope.is_writable_prop(target.name):
                 ctx.diagnostics.append(
                     Diagnostic(
@@ -505,6 +518,14 @@ def lower_assign_target(
                     )
                 )
                 return None
+            if scope is not None and not scope.is_loop_item_writable(target.name):
+                ctx.diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=f"cannot mutate loop item '{target.name}' from read-only or externally supplied model",
+                    )
+                )
+                return None
             loop_item = (
                 scope.resolve_loop_item(target.name) if scope is not None else None
             )
@@ -532,7 +553,9 @@ def lower_assign_target(
             )
             return None
     elif isinstance(target, IRFieldAccessExpr):
-        base_res = lower_assign_target(target.target, ctx)  # type: ignore[arg-type]
+        base_res = lower_assign_target(
+            target.target, ctx, for_collection_mutate=for_collection_mutate  # type: ignore[arg-type]
+        )
         if base_res is None:
             return None
         base_s, base_t, mutated_root = base_res
@@ -541,7 +564,9 @@ def lower_assign_target(
             return None
         expr_s, expr_t = step
     elif isinstance(target, IRIndexExpr):
-        base_res = lower_assign_target(target.target, ctx)  # type: ignore[arg-type]
+        base_res = lower_assign_target(
+            target.target, ctx, for_collection_mutate=for_collection_mutate  # type: ignore[arg-type]
+        )
         if base_res is None:
             return None
         base_s, base_t, mutated_root = base_res

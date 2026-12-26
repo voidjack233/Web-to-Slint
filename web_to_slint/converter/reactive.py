@@ -11,6 +11,9 @@ from ..ir import (
     IRConstDecl,
     IRDerivedDecl,
     IRDocument,
+    IRExpr,
+    IRFieldAccessExpr,
+    IRIndexExpr,
     IRNode,
     IRPropDecl,
     IRRepeatNode,
@@ -97,12 +100,27 @@ def convert_conditional_node(
     return out
 
 
+def _is_writable_collection_expr(
+    expr: IRExpr, scope: _ComponentScope | None
+) -> bool:
+    if isinstance(expr, IRVarRefExpr):
+        if expr.scope == "state":
+            return True
+        if expr.scope == "loop_item":
+            return scope is not None and scope.is_loop_item_writable(expr.name)
+        return False
+    if isinstance(expr, (IRFieldAccessExpr, IRIndexExpr)):
+        return _is_writable_collection_expr(expr.target, scope)
+    return False
+
+
 def convert_repeat_node(
     converter: ConverterProtocol,
     child: IRRepeatNode,
     ctx: _ConvertContext,
     parent_layout: str = "VerticalLayout",
     parent_spacing: str | None = None,
+    parent_spacing_prop: str | None = None,
 ) -> list[SlintNode | SlintComment | SlintSlot]:
     iter_s, iter_t = lower_expr(child.iterable, ctx)
     item_t = (
@@ -119,7 +137,10 @@ def convert_repeat_node(
         )
     if ctx.scope is not None:
         mapped_item, mapped_idx = ctx.scope.push_loop(
-            child.item_name, item_t, child.index_name
+            child.item_name,
+            item_t,
+            child.index_name,
+            writable=_is_writable_collection_expr(child.iterable, ctx.scope),
         )
     else:
         mapped_item = _to_kebab_ident(child.item_name, "item")
@@ -150,7 +171,7 @@ def convert_repeat_node(
             "HorizontalLayout" if parent_layout == "HorizontalLayout" else "VerticalLayout"
         )
         if parent_spacing:
-            pad_prop = (
+            pad_prop = parent_spacing_prop or (
                 "padding-right" if wrapper_el == "HorizontalLayout" else "padding-bottom"
             )
             inner_cond = SlintNode(

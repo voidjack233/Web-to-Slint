@@ -18,6 +18,16 @@ class SourceSpan:
         return f"{self.file}:{self.line}:{self.column}"
 
 
+class _JSUndefinedType:
+    """Singleton sentinel distinguishing static JS `undefined` from `null` (None)."""
+
+    def __repr__(self) -> str:
+        return "JS_UNDEFINED"
+
+
+JS_UNDEFINED = _JSUndefinedType()
+
+
 # ---------------------------------------------------------------------------
 # Framework-agnostic internal JS AST (zero Tree-sitter types leak past here)
 # ---------------------------------------------------------------------------

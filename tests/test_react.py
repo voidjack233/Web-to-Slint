@@ -937,5 +937,579 @@ class TestPhase5BStructuredReact(unittest.TestCase):
             self.assertIn("count: root.u.count + 1", dist_res.code)
 
 
+class TestPhase5CDynamicCollectionsReact(unittest.TestCase):
+    def test_task_list_source_and_bundle_equivalence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tsx_dir = Path(tmp) / "src_app"
+            dist_dir = Path(tmp) / "dist_app"
+            _write_files(
+                tsx_dir,
+                {
+                    "index.html": '<html><head><title>Tasks</title></head><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/main.tsx": (
+                        "import { createRoot } from 'react-dom/client';\n"
+                        "import App from './App';\n"
+                        "createRoot(document.getElementById('root')!).render(<App />);\n"
+                    ),
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "interface Task { id: number; title: string; done: boolean; }\n"
+                        "function TaskRow({ task, onToggle, onDelete }: { task: Task; onToggle: () => void; onDelete: () => void }) {\n"
+                        "  return <div><span>{task.title}</span><button onClick={onToggle}>Toggle</button><button onClick={onDelete}>Del</button></div>;\n"
+                        "}\n"
+                        "export default function App() {\n"
+                        "  const [tasks, setTasks] = useState<Task[]>([]);\n"
+                        "  const [draft, setDraft] = useState('');\n"
+                        "  const [filter, setFilter] = useState('all');\n"
+                        "  const [nextId, setNextId] = useState(1);\n"
+                        "  const addTask = () => {\n"
+                        "    if (draft === '') return;\n"
+                        "    setTasks(prev => [...prev, { id: nextId, title: draft, done: false }]);\n"
+                        "    setNextId(n => n + 1);\n"
+                        "    setDraft('');\n"
+                        "  };\n"
+                        "  const prependTask = () => {\n"
+                        "    setTasks(prev => [{ id: nextId, title: 'Top', done: false }, ...prev]);\n"
+                        "    setNextId(n => n + 1);\n"
+                        "  };\n"
+                        "  const toggleTask = (idx: number) => {\n"
+                        "    setTasks(prev => prev.map((t, i) => i === idx ? { ...t, done: !t.done } : t));\n"
+                        "  };\n"
+                        "  const deleteTask = (idx: number) => {\n"
+                        "    setTasks(prev => prev.filter((_, i) => i !== idx));\n"
+                        "  };\n"
+                        "  const clearAll = () => setTasks([]);\n"
+                        "  return (\n"
+                        "    <div>\n"
+                        "      <input value={draft} onChange={e => setDraft(e.target.value)} />\n"
+                        "      <button onClick={addTask}>Add</button>\n"
+                        "      <button onClick={prependTask}>Prepend</button>\n"
+                        "      <button onClick={clearAll}>Clear</button>\n"
+                        "      <button onClick={() => setFilter('done')}>DoneOnly</button>\n"
+                        "      {tasks.length === 0 && <span>Empty</span>}\n"
+                        "      {tasks.map((t, i) => (filter === 'all' || (filter === 'done' && t.done)) ? <TaskRow key={t.id} task={t} onToggle={() => toggleTask(i)} onDelete={() => deleteTask(i)} /> : null)}\n"
+                        "    </div>\n"
+                        "  );\n"
+                        "}\n"
+                    ),
+                },
+            )
+            bundle_js = (
+                "var w=(a,b)=>()=>(b||(a((b={exports:{}}).exports,b,b.exports),a=null),b.exports);"
+                "var r=w(e=>{var s=Symbol.for('react.transitional.element');e.useState=()=>[];});"
+                "var re=w((e,m)=>{m.exports=r();});"
+                "var rd=w(e=>{e.createRoot=()=>({render:()=>{}});});"
+                "var rde=w((e,m)=>{m.exports=rd();});"
+                "var j=w(e=>{var s=Symbol.for('react.transitional.element');e.jsx=()=>{};e.jsxs=()=>{};});"
+                "var je=w((e,m)=>{m.exports=j();})();"
+                "var R=re(),D=rde();"
+                "function TaskRow({task,onToggle,onDelete}){"
+                "return je.jsxs('div',{children:[je.jsx('span',{children:task.title}),je.jsx('button',{onClick:onToggle,children:'Toggle'}),je.jsx('button',{onClick:onDelete,children:'Del'})]});}"
+                "function App(){const[tasks,setTasks]=R.useState([]);const[draft,setDraft]=R.useState('');"
+                "const[filter,setFilter]=R.useState('all');const[nextId,setNextId]=R.useState(1);"
+                "const addTask=()=>{if(draft==='')return;setTasks(p=>[...p,{id:nextId,title:draft,done:false}]);setNextId(n=>n+1);setDraft('');};"
+                "const prependTask=()=>{setTasks(p=>[{id:nextId,title:'Top',done:false},...p]);setNextId(n=>n+1);};"
+                "const toggleTask=idx=>{setTasks(p=>p.map((t,i)=>i===idx?{...t,done:!t.done}:t));};"
+                "const deleteTask=idx=>{setTasks(p=>p.filter((_,i)=>i!==idx));};"
+                "const clearAll=()=>setTasks([]);"
+                "return je.jsxs('div',{children:["
+                "je.jsx('input',{value:draft,onChange:e=>setDraft(e.target.value)}),"
+                "je.jsx('button',{onClick:addTask,children:'Add'}),"
+                "je.jsx('button',{onClick:prependTask,children:'Prepend'}),"
+                "je.jsx('button',{onClick:clearAll,children:'Clear'}),"
+                "je.jsx('button',{onClick:()=>setFilter('done'),children:'DoneOnly'}),"
+                "tasks.length===0&&je.jsx('span',{children:'Empty'}),"
+                "tasks.map((t,i)=>(filter==='all'||(filter==='done'&&t.done))?je.jsx(TaskRow,{task:t,onToggle:()=>toggleTask(i),onDelete:()=>deleteTask(i)},t.id):null)"
+                "]});}"
+                "D.createRoot(document.getElementById('root')).render(je.jsx(App,{}));"
+            )
+            _write_files(
+                dist_dir,
+                {
+                    "index.html": '<html><head><title>Tasks</title></head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>',
+                    "app.js": bundle_js,
+                },
+            )
+            src_res = compile_file(tsx_dir / "index.html", enable_react=True, output_dir=tsx_dir)
+            dist_res = compile_file(dist_dir / "index.html", enable_react=True, output_dir=dist_dir)
+            self.assertEqual([d for d in src_res.diagnostics if d.level == "warning"], [], src_res.diagnostics)
+            self.assertEqual([d for d in dist_res.diagnostics if d.level == "warning"], [], dist_res.diagnostics)
+            for res in (src_res, dist_res):
+                self.assertIn(".push(", res.code)
+                self.assertIn(".insert(0,", res.code)
+                self.assertIn(".remove(", res.code)
+                self.assertIn(".done = !", res.code)
+                self.assertIn("root.tasks = [];", res.code)
+                self.assertIn("component TaskRow {", res.code)
+
+    def test_ownership_rejects_aliased_escaped_shallow_spread_and_stateful_child(self) -> None:
+        cases = [
+            (
+                "state_alias",
+                "const [items, setItems] = useState<Item[]>([{ id: 1, label: 'A' }]);"
+                "const [backup, setBackup] = useState<Item[]>([]);"
+                "const go = () => { setBackup(items); setItems(p => [...p, { id: 2, label: 'B' }]); };",
+                "aliased into state 'backup'",
+            ),
+            (
+                "callback_escape",
+                "const [items, setItems] = useState<Item[]>([{ id: 1, label: 'A' }]);"
+                "const go = () => { onExport(items); setItems(p => [...p, { id: 2, label: 'B' }]); };",
+                "escapes through callback 'onExport()'",
+            ),
+            (
+                "captured_handle_escape",
+                "const [items, setItems] = useState<Item[]>([{ id: 1, label: 'A' }]);"
+                "const go = () => { const snap = items; onExport(snap); setItems(p => [...p, { id: 2, label: 'B' }]); };",
+                "escapes through callback 'onExport()'",
+            ),
+            (
+                "shallow_spread_nested_list",
+                "interface Bucket { title: string; tags: string[]; }"
+                "const [items, setItems] = useState<Bucket[]>([{ title: 'A', tags: ['x'] }]);"
+                "const [holder, setHolder] = useState<Bucket>({ title: 'H', tags: [] });"
+                "const go = () => { setHolder({ ...items[0], title: 'Copy' }); setItems(p => [...p, { title: 'B', tags: [] }]); };",
+                "aliased into state 'holder'",
+            ),
+        ]
+        for label, body_js, expected_sub in cases:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    d = Path(tmp)
+                    _write_files(
+                        d,
+                        {
+                            "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                            "src/main.tsx": "import { createRoot } from 'react-dom/client'; import App from './App'; createRoot(document.getElementById('root')!).render(<App onExport={() => {}} />);",
+                            "src/App.tsx": (
+                                "import { useState } from 'react';\n"
+                                "interface Item { id: number; label: string; }\n"
+                                "export default function App({ onExport }: { onExport: (xs: any) => void }) {\n"
+                                f"  {body_js}\n"
+                                "  return <button onClick={go}>Go</button>;\n"
+                                "}\n"
+                            ),
+                        },
+                    )
+                    res = compile_file(d / "index.html", enable_react=True, output_dir=d)
+                    warnings = [diag.message for diag in res.diagnostics if diag.level == "warning"]
+                    self.assertTrue(any(expected_sub in w for w in warnings), f"{label}: {warnings}")
+                    self.assertNotIn("root.items.push(", res.code)
+
+    def test_ownership_child_prop_read_only_vs_stateful_and_structural_independence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            _write_files(
+                d,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/main.tsx": "import { createRoot } from 'react-dom/client'; import App from './App'; createRoot(document.getElementById('root')!).render(<App />);",
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "interface Item { id: number; label: string; }\n"
+                        "function ReadOnlyList({ list }: { list: Item[] }) {\n"
+                        "  return <div>{list.map(x => <span>{x.label}</span>)}</div>;\n"
+                        "}\n"
+                        "function StatefulCopy({ list }: { list: Item[] }) {\n"
+                        "  const [saved] = useState(list);\n"
+                        "  return <span>{saved.length}</span>;\n"
+                        "}\n"
+                        "export default function App() {\n"
+                        "  const [owned, setOwned] = useState<Item[]>([{ id: 1, label: 'A' }]);\n"
+                        "  const [shared, setShared] = useState<Item[]>([{ id: 1, label: 'S' }]);\n"
+                        "  const goOwned = () => setOwned(p => [...p, { id: 2, label: 'B' }]);\n"
+                        "  const goShared = () => setShared(p => [...p, { id: 2, label: 'T' }]);\n"
+                        "  return (<div><ReadOnlyList list={owned} /><StatefulCopy list={shared} />"
+                        "    <button onClick={goOwned}>Owned</button><button onClick={goShared}>Shared</button></div>);\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = compile_file(d / "index.html", enable_react=True, output_dir=d)
+            warnings = [diag.message for diag in res.diagnostics if diag.level == "warning"]
+            self.assertIn("root.owned.push(", res.code)
+            self.assertNotIn("root.shared.push(", res.code)
+            self.assertTrue(any("shared" in w and "StatefulCopy" in w for w in warnings), warnings)
+
+    def test_queued_functional_vs_non_functional_and_mixed_scalar_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            _write_files(
+                d,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/main.tsx": "import { createRoot } from 'react-dom/client'; import App from './App'; createRoot(document.getElementById('root')!).render(<App />);",
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "interface T { id: number; }\n"
+                        "export default function App() {\n"
+                        "  const [items, setItems] = useState<T[]>([]);\n"
+                        "  const [lastLen, setLastLen] = useState(0);\n"
+                        "  const chain = () => {\n"
+                        "    setItems(p => [...p, { id: p.length }]);\n"
+                        "    setItems(p => [...p, { id: p.length }]);\n"
+                        "    setLastLen(items.length);\n"
+                        "  };\n"
+                        "  const replace = () => {\n"
+                        "    setItems([...items, { id: 1 }]);\n"
+                        "    setItems([...items, { id: 2 }]);\n"
+                        "  };\n"
+                        "  const overrideClear = () => {\n"
+                        "    setItems(p => [...p, { id: 9 }]);\n"
+                        "    setItems([]);\n"
+                        "  };\n"
+                        "  return (<div><button onClick={chain}>Chain</button><button onClick={replace}>Replace</button><button onClick={overrideClear}>Clear</button></div>);\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = compile_file(d / "index.html", enable_react=True, output_dir=d)
+            warnings = [diag.message for diag in res.diagnostics if diag.level == "warning"]
+            self.assertEqual(warnings, [], res.diagnostics)
+            # `chain` records pre-mutation length BEFORE pushing 2 items, and each push uses live length.
+            chain_idx = res.code.index('text: "Chain";')
+            replace_idx = res.code.index('text: "Replace";')
+            clear_idx = res.code.index('text: "Clear";')
+            chain_block = res.code[chain_idx:replace_idx]
+            replace_block = res.code[replace_idx:clear_idx]
+            clear_block = res.code[clear_idx:]
+            self.assertLess(chain_block.index("root.last-len = root.items.length;"), chain_block.index("root.items.push("))
+            self.assertEqual(chain_block.count("root.items.push("), 2)
+            # Non-functional replacement drops `{ id: 1 }` and emits only `{ id: 2 }`.
+            self.assertNotIn("id: 1", replace_block)
+            self.assertIn("id: 2", replace_block)
+            # `setItems([])` after queued functional push clears directly.
+            self.assertNotIn("id: 9", clear_block)
+            self.assertIn("root.items = [];", clear_block)
+
+    def test_filtered_index_warning_and_derived_filter_length_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            _write_files(
+                d,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/main.tsx": "import { createRoot } from 'react-dom/client'; import App from './App'; createRoot(document.getElementById('root')!).render(<App />);",
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "interface T { label: string; done: boolean; }\n"
+                        "export default function App() {\n"
+                        "  const [items] = useState<T[]>([{ label: 'A', done: true }]);\n"
+                        "  const visible = items.filter(t => t.done);\n"
+                        "  return <div><span>{visible.length}</span>{visible.map((t, i) => <span>{i}:{t.label}</span>)}</div>;\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = compile_file(d / "index.html", enable_react=True, output_dir=d)
+            warnings = [diag.message for diag in res.diagnostics if diag.level == "warning"]
+            self.assertTrue(any(".filter().length" in w for w in warnings), warnings)
+            self.assertTrue(any("source model index" in w for w in warnings), warnings)
+
+    def test_required_field_and_unknown_field_validation_in_collection_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            _write_files(
+                d,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/main.tsx": "import { createRoot } from 'react-dom/client'; import App from './App'; createRoot(document.getElementById('root')!).render(<App />);",
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "interface Task { id: number; title: string; done: boolean; }\n"
+                        "export default function App() {\n"
+                        "  const [tasks, setTasks] = useState<Task[]>([{ id: 1, title: 'A', done: false }]);\n"
+                        "  const badAdd = () => setTasks(prev => [...prev, { id: 2, title: 'B' }]);\n"
+                        "  const badUpd = () => setTasks(prev => prev.map((t, i) => i === 0 ? { ...t, bogus: true } : t));\n"
+                        "  return <div><button onClick={badAdd}>BadAdd</button><button onClick={badUpd}>BadUpd</button></div>;\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = compile_file(d / "index.html", enable_react=True, output_dir=d)
+            warnings = [diag.message for diag in res.diagnostics if diag.level == "warning"]
+            self.assertTrue(any("missing" in w for w in warnings), warnings)
+            self.assertTrue(any("unknown property 'bogus'" in w for w in warnings), warnings)
+            self.assertNotIn("root.tasks.push(", res.code)
+            self.assertNotIn(".bogus", res.code)
+
+
+class TestPhase5DEdgeCaseHardening(unittest.TestCase):
+    def test_transitive_branch_alias_nested_bucket_child_escape_and_non_fresh_init(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            _write_files(
+                d,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/main.tsx": "import { createRoot } from 'react-dom/client'; import App from './App'; createRoot(document.getElementById('root')!).render(<App />);",
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "interface Bucket { id: number; tags: string[]; }\n"
+                        "function Leaker(props: { buckets: Bucket[]; onExport: (t: string[]) => void }) {\n"
+                        "  const { buckets } = props;\n"
+                        "  return <button onClick={() => props.onExport(buckets[0].tags)}>Leak</button>;\n"
+                        "}\n"
+                        "export default function App() {\n"
+                        "  const [flag] = useState(true);\n"
+                        "  const [items, setItems] = useState<string[]>(['a']);\n"
+                        "  const [buckets, setBuckets] = useState<Bucket[]>([{ id: 1, tags: ['x'] }]);\n"
+                        "  const shared: Bucket = { id: 2, tags: ['y'] };\n"
+                        "  const [nonFresh, setNonFresh] = useState<Bucket[]>([shared]);\n"
+                        "  const [saved, setSaved] = useState<string[]>([]);\n"
+                        "  const [savedB, setSavedB] = useState<Bucket>({ id: 0, tags: [] });\n"
+                        "  const escapeBranch = () => {\n"
+                        "    let alias: string[] = [];\n"
+                        "    if (flag) { alias = items; }\n"
+                        "    setSaved(alias);\n"
+                        "  };\n"
+                        "  const escapeNested = () => {\n"
+                        "    const b = buckets[0];\n"
+                        "    setSavedB({ ...b });\n"
+                        "  };\n"
+                        "  return (\n"
+                        "    <div>\n"
+                        "      <Leaker buckets={buckets} onExport={(t: string[]) => setSaved(t)} />\n"
+                        "      <button onClick={() => { escapeBranch(); setItems(p => [...p, 'b']); }}>BranchAlias</button>\n"
+                        "      <button onClick={() => { escapeNested(); setBuckets(p => [...p, { id: 3, tags: ['z'] }]); }}>NestedAlias</button>\n"
+                        "      <button onClick={() => setNonFresh(p => [...p, { id: 4, tags: ['w'] }])}>NonFresh</button>\n"
+                        "      <span>{saved.length}:{savedB.id}:{nonFresh.length}</span>\n"
+                        "    </div>\n"
+                        "  );\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = compile_file(d / "index.html", enable_react=True, output_dir=d)
+            warnings = [diag.message for diag in res.diagnostics if diag.level == "warning"]
+            self.assertTrue(any("items" in w and "refusing" in w for w in warnings), warnings)
+            self.assertTrue(any("buckets" in w and "refusing" in w for w in warnings), warnings)
+            self.assertTrue(any("nonFresh" in w and "fresh literal" in w for w in warnings), warnings)
+            self.assertNotIn("root.items.push(", res.code)
+            self.assertNotIn("root.buckets.push(", res.code)
+            self.assertNotIn("root.non-fresh.push(", res.code)
+
+    def test_partial_mutation_prevented_on_failed_setter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            _write_files(
+                d,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/main.tsx": "import { createRoot } from 'react-dom/client'; import App from './App'; createRoot(document.getElementById('root')!).render(<App />);",
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "export default function App() {\n"
+                        "  const [tasks, setTasks] = useState<string[]>(['a']);\n"
+                        "  const broken = () => {\n"
+                        "    setTasks(p => [...p, 'b']);\n"
+                        "    setTasks(p => p.filter(x => x.length > 0));\n"
+                        "  };\n"
+                        "  return <div><button onClick={broken}>Broken</button><span>{tasks.length}</span></div>;\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = compile_file(d / "index.html", enable_react=True, output_dir=d)
+            warnings = [diag.message for diag in res.diagnostics if diag.level == "warning"]
+            self.assertTrue(any(".filter()" in w for w in warnings), warnings)
+            self.assertNotIn("root.tasks.push(", res.code)
+
+    def test_prepend_append_eval_order_and_common_prefix_factoring(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            _write_files(
+                d,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/main.tsx": "import { createRoot } from 'react-dom/client'; import App from './App'; createRoot(document.getElementById('root')!).render(<App />);",
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "export default function App() {\n"
+                        "  const [flag] = useState(true);\n"
+                        "  const [nums, setNums] = useState<number[]>([5]);\n"
+                        "  const wrap = () => setNums(p => [p.length, ...p, p.length + 100]);\n"
+                        "  const condSeq = () => {\n"
+                        "    setNums(p => [...p, 10]);\n"
+                        "    if (flag) { setNums(p => [...p, 20]); }\n"
+                        "  };\n"
+                        "  return <div><button onClick={wrap}>Wrap</button><button onClick={condSeq}>CondSeq</button><span>{nums.length}</span></div>;\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = compile_file(d / "index.html", enable_react=True, output_dir=d)
+            warnings = [diag.message for diag in res.diagnostics if diag.level == "warning"]
+            self.assertEqual(warnings, [], res.diagnostics)
+            wrap_idx = res.code.index('text: "Wrap";')
+            cond_idx = res.code.index('text: "CondSeq";')
+            wrap_block = res.code[wrap_idx:cond_idx]
+            cond_block = res.code[cond_idx:]
+            # Wrap must snapshot pre-mutation length items BEFORE inserting at index 0.
+            self.assertLess(wrap_block.index("let "), wrap_block.index("root.nums.insert("))
+            # CondSeq must emit push(10) only ONCE outside the `if (root.flag)` branch.
+            self.assertEqual(cond_block.count("root.nums.push(10)"), 1)
+            self.assertEqual(cond_block.count("root.nums.push(20)"), 1)
+
+    def test_fractional_literal_rejected_and_runtime_float_index_guarded_in_react(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            _write_files(
+                d,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/main.tsx": "import { createRoot } from 'react-dom/client'; import App from './App'; createRoot(document.getElementById('root')!).render(<App />);",
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "export default function App() {\n"
+                        "  const [nums, setNums] = useState<number[]>([10, 20, 30]);\n"
+                        "  const [idx] = useState(1.5);\n"
+                        "  const bad = () => setNums(p => p.filter((_, i) => i !== 1.5));\n"
+                        "  const dyn = () => setNums(p => p.map((v, i) => i === idx ? 99 : v));\n"
+                        "  return <div><button onClick={bad}>Bad</button><button onClick={dyn}>Dyn</button><span>{nums.length}</span></div>;\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = compile_file(d / "index.html", enable_react=True, output_dir=d)
+            warnings = [diag.message for diag in res.diagnostics if diag.level == "warning"]
+            self.assertTrue(any("fractional array index" in w for w in warnings), warnings)
+            self.assertIn("Math.floor(", res.code)
+            self.assertIn("== ", res.code)
+
+    def test_tsx_and_bundle_numeric_float_promotion_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d_src = Path(tmp) / "src_app"
+            d_dist = Path(tmp) / "dist_app"
+            _write_files(
+                d_src,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/main.tsx": "import { createRoot } from 'react-dom/client'; import App from './App'; createRoot(document.getElementById('root')!).render(<App />);",
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "interface Item { id: number; score: number; }\n"
+                        "export default function App() {\n"
+                        "  const [val, setVal] = useState<number>(1);\n"
+                        "  const [items, setItems] = useState<Item[]>([{ id: 1, score: 1 }]);\n"
+                        "  return (\n"
+                        "    <div>\n"
+                        "      <span>{val}:{items[0].score}</span>\n"
+                        "      <button onClick={() => setVal(v => v / 2)}>Halve</button>\n"
+                        "      <button onClick={() => setVal(v => v + 0.5)}>AddHalf</button>\n"
+                        "      <button onClick={() => setItems(p => p.map((m, i) => i === 0 ? { ...m, score: m.score / 2 } : m))}>HalveScore</button>\n"
+                        "    </div>\n"
+                        "  );\n"
+                        "}\n"
+                    ),
+                },
+            )
+            bundle_js = (
+                "var w=(a,b)=>()=>(b||(a((b={exports:{}}).exports,b,b.exports),a=null),b.exports);"
+                "var r=w(e=>{var s=Symbol.for('react.transitional.element');e.useState=()=>[];});"
+                "var re=w((e,m)=>{m.exports=r();});"
+                "var rd=w(e=>{e.createRoot=()=>({render:()=>{}});});"
+                "var rde=w((e,m)=>{m.exports=rd();});"
+                "var j=w(e=>{var s=Symbol.for('react.transitional.element');e.jsx=()=>{};e.jsxs=()=>{};});"
+                "var je=w((e,m)=>{m.exports=j();})();"
+                "var R=re(),D=rde();"
+                "function App(){"
+                "const[val,setVal]=R.useState(1);"
+                "const[items,setItems]=R.useState([{id:1,score:1}]);"
+                "return je.jsxs('div',{children:["
+                "je.jsx('span',{children:val+':'+items[0].score}),"
+                "je.jsx('button',{onClick:()=>setVal(v=>v/2),children:'Halve'}),"
+                "je.jsx('button',{onClick:()=>setVal(v=>v+0.5),children:'AddHalf'}),"
+                "je.jsx('button',{onClick:()=>setItems(p=>p.map((m,i)=>i===0?{...m,score:m.score/2}:m)),children:'HalveScore'}),"
+                "]});}"
+                "D.createRoot(document.getElementById('root')).render(je.jsx(App,{}));"
+            )
+            _write_files(
+                d_dist,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/assets/app.js"></script></body></html>',
+                    "assets/app.js": bundle_js,
+                },
+            )
+            res_src = compile_file(d_src / "index.html", enable_react=True, output_dir=d_src)
+            res_dist = compile_file(d_dist / "index.html", enable_react=True, output_dir=d_dist)
+            self.assertEqual([d.message for d in res_src.diagnostics if d.level == "warning"], [], res_src.diagnostics)
+            self.assertEqual([d.message for d in res_dist.diagnostics if d.level == "warning"], [], res_dist.diagnostics)
+            self.assertIn("in-out property <float> val: 1;", res_src.code)
+            self.assertIn("in-out property <float> val: 1;", res_dist.code)
+            self.assertIn("score: float,", res_src.code)
+            self.assertIn("score: float,", res_dist.code)
+
+    def test_react_float_promotion_forks_shared_schema_and_tracks_local_floats(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            _write_files(
+                d,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/main.tsx": "import { createRoot } from 'react-dom/client'; import App from './App'; createRoot(document.getElementById('root')!).render(<App />);",
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "export default function App() {\n"
+                        "  const [a, setA] = useState([{ id: 1, val: 1 }]);\n"
+                        "  const [b] = useState([{ id: 1, val: 1 }]);\n"
+                        "  const [x, setX] = useState(1);\n"
+                        "  const halveLocal = () => {\n"
+                        "    const half = x / 2;\n"
+                        "    setX(half);\n"
+                        "  };\n"
+                        "  return (\n"
+                        "    <div>\n"
+                        "      <span>{a[0].val}:{b[0].val}:{x}</span>\n"
+                        "      <button onClick={() => setA(p => p.map((m, i) => i === 0 ? { ...m, val: m.val / 2 } : m))}>HalveA</button>\n"
+                        "      <button onClick={halveLocal}>HalveX</button>\n"
+                        "    </div>\n"
+                        "  );\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = compile_file(d / "index.html", enable_react=True, output_dir=d)
+            warnings = [diag.message for diag in res.diagnostics if diag.level == "warning"]
+            self.assertEqual(warnings, [], res.diagnostics)
+            self.assertIn("in-out property <float> state-x: 1;", res.code)
+            self.assertIn("in-out property <[Aitem]> a:", res.code)
+            self.assertIn("in-out property <[A]> b:", res.code)
+            self.assertIn("val: float,", res.code)
+            self.assertIn("val: int,", res.code)
+
+    def test_failed_collection_setter_suppresses_dependent_scalar_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            _write_files(
+                d,
+                {
+                    "index.html": '<html><body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>',
+                    "src/main.tsx": "import { createRoot } from 'react-dom/client'; import App from './App'; createRoot(document.getElementById('root')!).render(<App />);",
+                    "src/App.tsx": (
+                        "import { useState } from 'react';\n"
+                        "export default function App() {\n"
+                        "  const [tasks, setTasks] = useState<string[]>(['a']);\n"
+                        "  const [lastLen, setLastLen] = useState(0);\n"
+                        "  const [count, setCount] = useState(0);\n"
+                        "  const broken = () => {\n"
+                        "    setTasks(p => [...p, 'b']);\n"
+                        "    setLastLen(tasks.length);\n"
+                        "    setCount(c => c + 1);\n"
+                        "    setTasks(p => p.filter(t => t.length > 0));\n"
+                        "  };\n"
+                        "  return <div><button onClick={broken}>Broken</button><span>{tasks.length}:{lastLen}:{count}</span></div>;\n"
+                        "}\n"
+                    ),
+                },
+            )
+            res = compile_file(d / "index.html", enable_react=True, output_dir=d)
+            warnings = [diag.message for diag in res.diagnostics if diag.level == "warning"]
+            self.assertTrue(any(".filter()" in w for w in warnings), warnings)
+            self.assertNotIn("root.tasks.push(", res.code)
+            self.assertNotIn("root.last-len =", res.code)
+            self.assertNotIn("root.count =", res.code)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ from ..ir import (
     IRAssignTarget,
     IRBinaryExpr,
     IRCallExpr,
+    IRCollectionMutateAction,
     IRExpr,
     IRFieldAccessExpr,
     IRIfAction,
@@ -61,7 +62,7 @@ from .script_ast import (
     JSVarDecl,
     SourceSpan,
 )
-from .struct_types import bind_destructuring_pattern
+from .struct_types import bind_destructuring_pattern, types_compatible
 
 # CSS camelCase DOM style property -> canonical kebab-case CSS property name
 DOM_STYLE_PROP_MAP: dict[str, str] = {
@@ -128,7 +129,7 @@ def _resolve_state_assign_target(
         if expr.name in env.const_vars or expr.name in env.static_values:
             env.diag(
                 "warning",
-                f"cannot mutate fields of const variable '{expr.name}'; declare with 'let' for mutable state",
+                f"mutating '{expr.name}' declared with 'const' is not supported (compiler limitation: JavaScript 'const' only prevents rebinding, not property or element mutation; declare with 'let' for mutable Slint state)",
                 span,
             )
             return None
@@ -177,14 +178,32 @@ def _resolve_state_assign_target(
         idx_ir, idx_t = lower_js_expr(expr.index_expr, env)
         if contains_unsupported(idx_ir) or idx_t.kind not in ("int", "float"):
             return None
-        if isinstance(idx_ir, IRLiteralExpr) and isinstance(idx_ir.value, (int, float)) and idx_ir.value < 0:
-            env.diag(
-                "warning",
-                "negative array index returns undefined in JavaScript and is not supported in Slint",
-                span,
-            )
-            return None
-        return IRIndexExpr(base_target, idx_ir), base_t.element_type, root_name
+        if isinstance(idx_ir, IRLiteralExpr) and isinstance(idx_ir.value, (int, float)):
+            if isinstance(idx_ir.value, float) and not idx_ir.value.is_integer():
+                env.diag(
+                    "warning",
+                    "fractional array index is not supported in Slint",
+                    span,
+                )
+                return None
+            if idx_ir.value < 0:
+                env.diag(
+                    "warning",
+                    "negative array index returns undefined in JavaScript and is not supported in Slint",
+                    span,
+                )
+                return None
+            if isinstance(idx_ir.value, float):
+                idx_ir = IRLiteralExpr(int(idx_ir.value), IRType.int())
+                idx_t = IRType.int()
+        idx_node = IRIndexExpr(base_target, idx_ir)
+        if idx_t.kind == "float":
+            float_idx_ids = getattr(env, "_float_idx_targets", None)
+            if float_idx_ids is None:
+                float_idx_ids = set()
+                setattr(env, "_float_idx_targets", float_idx_ids)
+            float_idx_ids.add(id(idx_node))
+        return idx_node, base_t.element_type, root_name
     return None
 
 
@@ -945,6 +964,493 @@ def _dispatch_static_dict_guard(
     return result
 
 
+_ARRAY_MUTATE_METHODS = frozenset({"push", "pop", "shift", "unshift", "splice"})
+_MAX_SPLICE_DELETE_UNROLL = 16
+
+
+def _target_guard_key(expr: JSExpr) -> str | None:
+    if isinstance(expr, JSIdent):
+        return expr.name
+    if isinstance(expr, JSMemberExpr) and not expr.computed:
+        base = _target_guard_key(expr.obj)
+        return f"{base}.{expr.prop}" if base else None
+    return None
+
+
+def _is_zero_lit(expr: JSExpr) -> bool:
+    return isinstance(expr, JSLiteral) and expr.kind in ("int", "float") and expr.value == 0
+
+
+def _is_one_lit(expr: JSExpr) -> bool:
+    return isinstance(expr, JSLiteral) and expr.kind in ("int", "float") and expr.value == 1
+
+
+def _extract_length_target(expr: JSExpr) -> str | None:
+    if isinstance(expr, JSMemberExpr) and not expr.computed and expr.prop == "length":
+        return _target_guard_key(expr.obj)
+    return None
+
+
+def _extract_non_empty_guard_target(test: JSExpr) -> str | None:
+    """Return canonical list path if `test` guarantees `list.length > 0`."""
+    from .script_ast import JSBinaryExpr as _JSBin
+
+    k = _extract_length_target(test)
+    if k is not None:
+        return k
+    if isinstance(test, _JSBin):
+        lk = _extract_length_target(test.left)
+        rk = _extract_length_target(test.right)
+        if lk is not None:
+            if test.op == ">" and _is_zero_lit(test.right):
+                return lk
+            if test.op == ">=" and _is_one_lit(test.right):
+                return lk
+            if test.op in ("!==", "!=") and _is_zero_lit(test.right):
+                return lk
+        if rk is not None:
+            if test.op == "<" and _is_zero_lit(test.left):
+                return rk
+            if test.op == "<=" and _is_one_lit(test.left):
+                return rk
+            if test.op in ("!==", "!=") and _is_zero_lit(test.left):
+                return rk
+    return None
+
+
+def _extract_empty_guard_target(test: JSExpr) -> str | None:
+    """Return canonical list path if `test` guarantees `list.length == 0`."""
+    from .script_ast import JSBinaryExpr as _JSBin
+
+    if isinstance(test, JSUnaryExpr) and test.op == "!":
+        return _extract_length_target(test.arg)
+    if isinstance(test, _JSBin):
+        lk = _extract_length_target(test.left)
+        rk = _extract_length_target(test.right)
+        if lk is not None:
+            if test.op in ("===", "==") and _is_zero_lit(test.right):
+                return lk
+            if test.op == "<=" and _is_zero_lit(test.right):
+                return lk
+            if test.op == "<" and _is_one_lit(test.right):
+                return lk
+        if rk is not None:
+            if test.op in ("===", "==") and _is_zero_lit(test.left):
+                return rk
+            if test.op == ">=" and _is_zero_lit(test.left):
+                return rk
+            if test.op == ">" and _is_one_lit(test.left):
+                return rk
+    return None
+
+
+def _ir_same_target(a: IRAssignTarget, b: IRExpr) -> bool:
+    if isinstance(a, IRVarRefExpr) and isinstance(b, IRVarRefExpr):
+        return a.scope == b.scope and a.name == b.name and a.field_path == b.field_path
+    if isinstance(a, IRFieldAccessExpr) and isinstance(b, IRFieldAccessExpr):
+        return a.field == b.field and _ir_same_target(a.target, b.target)  # type: ignore[arg-type]
+    if isinstance(a, IRIndexExpr) and isinstance(b, IRIndexExpr):
+        return a.index == b.index and _ir_same_target(a.target, b.target)  # type: ignore[arg-type]
+    return False
+
+
+def _lower_array_mutation_call(
+    callee_obj: JSExpr,
+    method: str,
+    args: list[JSExpr],
+    env: JSLoweringEnv,
+    span: SourceSpan,
+    *,
+    capture_value: bool,
+    promote_fn: Any,
+    next_tmp: Any,
+) -> tuple[list[IRAction], tuple[IRExpr, IRType] | None] | None:
+    """Lower push/unshift/pop/shift/splice on mutable typed state lists.
+
+    Returns None when callee_obj is not a mutable list state target so callers
+    can fall through to normal handling/diagnostics.
+    """
+    if isinstance(callee_obj, JSIdent) and (callee_obj.name in env.dom_refs or callee_obj.name in env.dom_list_refs):
+        return None
+    target_info = _resolve_state_assign_target(callee_obj, env, span)
+    if target_info is None:
+        return None
+    target_ir, target_t, root_state = target_info
+    if target_t.kind != "list" or target_t.element_type is None or target_t.element_type.kind == "unknown":
+        env.diag(
+            "warning",
+            f"cannot call '.{method}()' on non-list or untyped target of type '{target_t.kind}'",
+            span,
+        )
+        return [IRUnsupportedAction(f".{method}()", "non-list mutation target", reported=True)], None
+
+    elem_t = target_t.element_type
+    guard_key = _target_guard_key(callee_obj)
+    out: list[IRAction] = []
+
+    if method in ("push", "unshift"):
+        arg_vals: list[tuple[IRExpr, IRType]] = []
+        for a in args:
+            a_ir, a_t = lower_js_expr(a, env, expected_type=elem_t)
+            if contains_unsupported(a_ir):
+                return [IRUnsupportedAction(f".{method}()", f"unsupported '.{method}()' argument", reported=True)], None
+            if a_t.kind != "unknown" and not types_compatible(a_t, elem_t):
+                env.diag(
+                    "warning",
+                    f"'.{method}()' argument of type '{a_t.kind}' is incompatible with element type '{elem_t.kind}'",
+                    getattr(a, "span", span),
+                )
+                return [IRUnsupportedAction(f".{method}()", "incompatible array element type", reported=True)], None
+            arg_vals.append((a_ir, a_t))
+        promote_fn(root_state)
+        need_snap = len(arg_vals) > 1 or any(root_state in _collect_state_deps(a_ir) for a_ir, _ in arg_vals)
+        final_args: list[IRExpr] = []
+        for a_ir, _ in arg_vals:
+            if need_snap and not isinstance(a_ir, IRLiteralExpr):
+                tmp_nm = next_tmp("arr_arg")
+                out.append(IRLetAction(tmp_nm, elem_t, a_ir))
+                final_args.append(IRVarRefExpr("local", tmp_nm))
+            else:
+                final_args.append(a_ir)
+        if method == "push":
+            for v_ir in final_args:
+                out.append(IRCollectionMutateAction(target_ir, "push", value=v_ir))
+        else:
+            for k, v_ir in enumerate(final_args):
+                out.append(
+                    IRCollectionMutateAction(
+                        target_ir,
+                        "insert",
+                        index=IRLiteralExpr(k, IRType.int()),
+                        value=v_ir,
+                    )
+                )
+        if capture_value:
+            return out, (IRCallExpr("len", [target_ir]), IRType.int())
+        return out, None
+
+    if method in ("pop", "shift"):
+        if args:
+            env.diag("warning", f"'.{method}()' ignores extra arguments", span)
+        len_expr = IRCallExpr("len", [target_ir])
+        idx_expr: IRExpr = (
+            IRBinaryExpr("-", len_expr, IRLiteralExpr(1, IRType.int()))
+            if method == "pop"
+            else IRLiteralExpr(0, IRType.int())
+        )
+        if capture_value:
+            if guard_key is None or guard_key not in env.non_empty_list_guards:
+                env.diag(
+                    "warning",
+                    f"capturing return value of '.{method}()' without guarding '.length > 0' cannot preserve JavaScript 'undefined' on empty arrays; guard with 'if ({guard_key or 'arr'}.length > 0)'",
+                    span,
+                )
+                return [IRUnsupportedAction(f".{method}()", f"unguarded '.{method}()' return value", reported=True)], None
+            promote_fn(root_state)
+            tmp_nm = next_tmp(method)
+            out.append(IRLetAction(tmp_nm, elem_t, IRIndexExpr(target_ir, idx_expr)))
+            out.append(IRCollectionMutateAction(target_ir, "remove", index=idx_expr))
+            env.non_empty_list_guards.discard(guard_key)
+            return out, (IRVarRefExpr("local", tmp_nm), elem_t)
+        promote_fn(root_state)
+        out.append(
+            IRIfAction(
+                IRBinaryExpr(">", len_expr, IRLiteralExpr(0, IRType.int())),
+                [IRCollectionMutateAction(target_ir, "remove", index=idx_expr)],
+                [],
+            )
+        )
+        if guard_key:
+            env.non_empty_list_guards.discard(guard_key)
+        return out, None
+
+    if method == "splice":
+        if capture_value:
+            env.diag(
+                "warning",
+                "capturing the removed-elements array returned by '.splice()' is not supported in native Slint",
+                span,
+            )
+            return [IRUnsupportedAction(".splice()", "captured splice return unsupported", reported=True)], None
+        if not args:
+            return [], None
+        if len(args) == 1:
+            st_ok, st_val = try_eval_static(args[0], env)
+            if st_ok and st_val == 0:
+                promote_fn(root_state)
+                if isinstance(target_ir, IRVarRefExpr) and target_ir.scope == "state" and not target_ir.field_path:
+                    out.append(IRSetStateAction(target_ir.name, IRListLiteralExpr([], elem_t)))
+                else:
+                    out.append(IRSetFieldAction(target_ir, IRListLiteralExpr([], elem_t)))
+                if guard_key:
+                    env.non_empty_list_guards.discard(guard_key)
+                return out, None
+            env.diag(
+                "warning",
+                "single-argument '.splice(start)' with non-zero start requires a runtime loop and is not supported in native Slint",
+                span,
+            )
+            return [IRUnsupportedAction(".splice()", "non-zero single-arg splice unsupported", reported=True)], None
+
+        dc_ok, dc_val = try_eval_static(args[1], env)
+        if not dc_ok or not isinstance(dc_val, int) or isinstance(dc_val, bool):
+            env.diag(
+                "warning",
+                "'.splice()' requires a compile-time constant deleteCount (0..16) because native Slint handlers do not support imperative loops",
+                span,
+            )
+            return [IRUnsupportedAction(".splice()", "dynamic deleteCount unsupported", reported=True)], None
+        dc = max(dc_val, 0)
+        if dc > _MAX_SPLICE_DELETE_UNROLL:
+            env.diag(
+                "warning",
+                f"'.splice()' deleteCount {dc} exceeds compile-time unroll limit ({_MAX_SPLICE_DELETE_UNROLL})",
+                span,
+            )
+            return [IRUnsupportedAction(".splice()", "deleteCount exceeds limit", reported=True)], None
+
+        start_ir, start_t = lower_js_expr(args[0], env)
+        if contains_unsupported(start_ir) or start_t.kind not in ("int", "float"):
+            env.diag("warning", "'.splice()' start index must be a numeric expression", span)
+            return [IRUnsupportedAction(".splice()", "non-numeric splice start", reported=True)], None
+        if isinstance(start_ir, IRLiteralExpr) and isinstance(start_ir.value, float):
+            if not start_ir.value.is_integer():
+                env.diag(
+                    "warning",
+                    "fractional '.splice()' start index is not supported in Slint",
+                    span,
+                )
+                return [IRUnsupportedAction(".splice()", "fractional splice start", reported=True)], None
+            start_ir = IRLiteralExpr(int(start_ir.value), IRType.int())
+            start_t = IRType.int()
+
+        ins_items: list[IRExpr] = []
+        for ins_arg in args[2:]:
+            i_ir, i_t = lower_js_expr(ins_arg, env, expected_type=elem_t)
+            if contains_unsupported(i_ir):
+                return [IRUnsupportedAction(".splice()", "unsupported splice item", reported=True)], None
+            if i_t.kind != "unknown" and not types_compatible(i_t, elem_t):
+                env.diag(
+                    "warning",
+                    f"'.splice()' item of type '{i_t.kind}' is incompatible with element type '{elem_t.kind}'",
+                    getattr(ins_arg, "span", span),
+                )
+                return [IRUnsupportedAction(".splice()", "incompatible splice item type", reported=True)], None
+            ins_items.append(i_ir)
+
+        promote_fn(root_state)
+        item_refs: list[IRExpr] = []
+        for i_ir in ins_items:
+            if isinstance(i_ir, IRLiteralExpr):
+                item_refs.append(i_ir)
+            else:
+                tmp_it = next_tmp("splice_item")
+                out.append(IRLetAction(tmp_it, elem_t, i_ir))
+                item_refs.append(IRVarRefExpr("local", tmp_it))
+
+        len_expr = IRCallExpr("len", [target_ir])
+        zero_lit = IRLiteralExpr(0, IRType.int())
+        if isinstance(start_ir, IRLiteralExpr) and isinstance(start_ir.value, (int, float)):
+            sv = int(start_ir.value)
+            if sv == 0:
+                start_ref: IRExpr = zero_lit
+            elif sv > 0:
+                norm_expr: IRExpr = IRCallExpr("math.min", [IRLiteralExpr(sv, IRType.int()), len_expr])
+                tmp_s = next_tmp("splice_start")
+                out.append(IRLetAction(tmp_s, IRType.int(), norm_expr))
+                start_ref = IRVarRefExpr("local", tmp_s)
+            else:
+                norm_expr = IRCallExpr(
+                    "math.max",
+                    [IRBinaryExpr("+", len_expr, IRLiteralExpr(sv, IRType.int())), zero_lit],
+                )
+                tmp_s = next_tmp("splice_start")
+                out.append(IRLetAction(tmp_s, IRType.int(), norm_expr))
+                start_ref = IRVarRefExpr("local", tmp_s)
+        else:
+            tmp_s = next_tmp("splice_start")
+            if start_t.kind == "float":
+                tmp_raw_f = next_tmp("splice_raw_f")
+                raw_f_ref = IRVarRefExpr("local", tmp_raw_f)
+                out.append(IRLetAction(tmp_raw_f, IRType.float(), start_ir))
+                trunc_e: IRExpr = IRTernaryExpr(
+                    IRBinaryExpr("<", raw_f_ref, IRLiteralExpr(0.0, IRType.float())),
+                    IRCallExpr("math.ceil", [raw_f_ref]),
+                    IRCallExpr("math.floor", [raw_f_ref]),
+                )
+                tmp_raw = next_tmp("splice_raw")
+                out.append(IRLetAction(tmp_raw, IRType.int(), trunc_e))
+            else:
+                tmp_raw = next_tmp("splice_raw")
+                out.append(IRLetAction(tmp_raw, IRType.int(), start_ir))
+            raw_ref = IRVarRefExpr("local", tmp_raw)
+            norm_expr = IRTernaryExpr(
+                IRBinaryExpr("<", raw_ref, zero_lit),
+                IRCallExpr("math.max", [IRBinaryExpr("+", len_expr, raw_ref), zero_lit]),
+                IRCallExpr("math.min", [raw_ref, len_expr]),
+            )
+            out.append(IRLetAction(tmp_s, IRType.int(), norm_expr))
+            start_ref = IRVarRefExpr("local", tmp_s)
+
+        for _ in range(dc):
+            out.append(
+                IRIfAction(
+                    IRBinaryExpr("<", start_ref, IRCallExpr("len", [target_ir])),
+                    [IRCollectionMutateAction(target_ir, "remove", index=start_ref)],
+                    [],
+                )
+            )
+        for j, it_ref in enumerate(item_refs):
+            ins_idx: IRExpr = (
+                start_ref if j == 0 else IRBinaryExpr("+", start_ref, IRLiteralExpr(j, IRType.int()))
+            )
+            out.append(IRCollectionMutateAction(target_ir, "insert", index=ins_idx, value=it_ref))
+        if dc > 0 and guard_key:
+            env.non_empty_list_guards.discard(guard_key)
+        return out, None
+
+    return None
+
+
+def _build_bounds_guarded_write(
+    target_ir: IRAssignTarget,
+    val_ir: IRExpr,
+    next_tmp: Any,
+    env: JSLoweringEnv,
+    span: SourceSpan,
+    *,
+    is_root_element: bool,
+) -> list[IRAction]:
+    """Wrap indexed array element or nested field writes in a runtime bounds guard."""
+    if is_root_element and isinstance(target_ir, IRIndexExpr):
+        base_t = target_ir.target
+        idx_ir = target_ir.index
+        len_expr = IRCallExpr("len", [base_t])
+        if isinstance(idx_ir, IRLiteralExpr) and isinstance(idx_ir.value, (int, float)) and idx_ir.value >= 0:
+            env.diag(
+                "info",
+                "indexed array assignment updates existing indices (0 <= i < length) and does not extend sparse arrays in Slint",
+                span,
+            )
+            return [
+                IRIfAction(
+                    IRBinaryExpr("<", idx_ir, len_expr),
+                    [IRSetFieldAction(IRIndexExpr(base_t, idx_ir), val_ir)],
+                    [],
+                )
+            ]
+        float_idx_ids = getattr(env, "_float_idx_targets", set())
+        if id(target_ir) in float_idx_ids:
+            tmp_raw = next_tmp("idx_raw")
+            tmp_i = next_tmp("idx")
+            raw_ref = IRVarRefExpr("local", tmp_raw)
+            idx_ref = IRVarRefExpr("local", tmp_i)
+            env.diag(
+                "info",
+                "indexed array assignment updates existing indices (0 <= i < length) and does not extend sparse arrays in Slint",
+                span,
+            )
+            return [
+                IRLetAction(tmp_raw, IRType.float(), idx_ir),
+                IRLetAction(tmp_i, IRType.int(), IRCallExpr("math.floor", [raw_ref])),
+                IRIfAction(
+                    IRBinaryExpr(
+                        "&&",
+                        IRBinaryExpr("==", idx_ref, raw_ref),
+                        IRBinaryExpr(
+                            "&&",
+                            IRBinaryExpr(">=", idx_ref, IRLiteralExpr(0, IRType.int())),
+                            IRBinaryExpr("<", idx_ref, len_expr),
+                        ),
+                    ),
+                    [IRSetFieldAction(IRIndexExpr(base_t, idx_ref), val_ir)],
+                    [],
+                ),
+            ]
+        tmp_i = next_tmp("idx")
+        idx_ref = IRVarRefExpr("local", tmp_i)
+        env.diag(
+            "info",
+            "indexed array assignment updates existing indices (0 <= i < length) and does not extend sparse arrays in Slint",
+            span,
+        )
+        return [
+            IRLetAction(tmp_i, IRType.int(), idx_ir),
+            IRIfAction(
+                IRBinaryExpr(
+                    "&&",
+                    IRBinaryExpr(">=", idx_ref, IRLiteralExpr(0, IRType.int())),
+                    IRBinaryExpr("<", idx_ref, len_expr),
+                ),
+                [IRSetFieldAction(IRIndexExpr(base_t, idx_ref), val_ir)],
+                [],
+            ),
+        ]
+    # Nested field access inside an indexed element (e.g. items[i].done = true).
+    cur: Any = target_ir
+    path_rev: list[str] = []
+    while isinstance(cur, IRFieldAccessExpr):
+        path_rev.append(cur.field)
+        cur = cur.target
+    if isinstance(cur, IRIndexExpr):
+        base_t = cur.target
+        idx_ir = cur.index
+        len_expr = IRCallExpr("len", [base_t])
+        path_rev.reverse()
+        if isinstance(idx_ir, IRLiteralExpr) and isinstance(idx_ir.value, (int, float)) and idx_ir.value >= 0:
+            return [
+                IRIfAction(
+                    IRBinaryExpr("<", idx_ir, len_expr),
+                    [IRSetFieldAction(target_ir, val_ir)],
+                    [],
+                )
+            ]
+        float_idx_ids = getattr(env, "_float_idx_targets", set())
+        if id(cur) in float_idx_ids:
+            tmp_raw = next_tmp("idx_raw")
+            tmp_i = next_tmp("idx")
+            raw_ref = IRVarRefExpr("local", tmp_raw)
+            idx_ref = IRVarRefExpr("local", tmp_i)
+            rebuilt_f: IRAssignTarget = IRIndexExpr(base_t, idx_ref)
+            for fld in path_rev:
+                rebuilt_f = IRFieldAccessExpr(rebuilt_f, fld)
+            return [
+                IRLetAction(tmp_raw, IRType.float(), idx_ir),
+                IRLetAction(tmp_i, IRType.int(), IRCallExpr("math.floor", [raw_ref])),
+                IRIfAction(
+                    IRBinaryExpr(
+                        "&&",
+                        IRBinaryExpr("==", idx_ref, raw_ref),
+                        IRBinaryExpr(
+                            "&&",
+                            IRBinaryExpr(">=", idx_ref, IRLiteralExpr(0, IRType.int())),
+                            IRBinaryExpr("<", idx_ref, len_expr),
+                        ),
+                    ),
+                    [IRSetFieldAction(rebuilt_f, val_ir)],
+                    [],
+                ),
+            ]
+        tmp_i = next_tmp("idx")
+        idx_ref = IRVarRefExpr("local", tmp_i)
+        rebuilt: IRAssignTarget = IRIndexExpr(base_t, idx_ref)
+        for fld in path_rev:
+            rebuilt = IRFieldAccessExpr(rebuilt, fld)
+        return [
+            IRLetAction(tmp_i, IRType.int(), idx_ir),
+            IRIfAction(
+                IRBinaryExpr(
+                    "&&",
+                    IRBinaryExpr(">=", idx_ref, IRLiteralExpr(0, IRType.int())),
+                    IRBinaryExpr("<", idx_ref, len_expr),
+                ),
+                [IRSetFieldAction(rebuilt, val_ir)],
+                [],
+            ),
+        ]
+    return [IRSetFieldAction(target_ir, val_ir)]
+
+
 def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
     """Lower a sequential list of JS statements into ordered IRActions."""
     # Guard against partial mutations that depend on an unsupported async continuation (e.g., setTimeout).
@@ -977,6 +1483,7 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
     saved_dom = dict(env.dom_refs)
     saved_dom_lists = dict(env.dom_list_refs)
     saved_funcs = dict(env.functions)
+    saved_guards = set(env.non_empty_list_guards)
 
     def _promote_locals_depending_on(mutated_state: str) -> None:
         for local_name, deps in list(env.local_mutated_deps.items()):
@@ -992,6 +1499,11 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                     env.local_mutated_deps.pop(local_name, None)
 
     snap_counter = 0
+
+    def _next_tmp(prefix: str) -> str:
+        nonlocal snap_counter
+        snap_counter += 1
+        return f"__{prefix}_{snap_counter}"
 
     try:
         # Hoist nested function declarations within this block.
@@ -1134,6 +1646,36 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                     env.dom_list_refs[stmt.name] = env.dom_list_refs[stmt.init.name]
                     continue
 
+                # Capture return value from mutating array method (e.g. `const n = arr.push(x)` or guarded `const x = arr.pop()`).
+                if (
+                    isinstance(stmt.init, JSCallExpr)
+                    and isinstance(stmt.init.callee, JSMemberExpr)
+                    and not stmt.init.callee.computed
+                    and stmt.init.callee.prop in _ARRAY_MUTATE_METHODS
+                ):
+                    mut_res = _lower_array_mutation_call(
+                        stmt.init.callee.obj,
+                        stmt.init.callee.prop,
+                        stmt.init.args,
+                        env,
+                        stmt.span,
+                        capture_value=True,
+                        promote_fn=_promote_locals_depending_on,
+                        next_tmp=_next_tmp,
+                    )
+                    if mut_res is not None:
+                        m_acts, m_ret = mut_res
+                        actions.extend(m_acts)
+                        if m_ret is not None:
+                            ret_ir, ret_t = m_ret
+                            tmp_ret = _next_tmp(stmt.name)
+                            actions.append(IRLetAction(tmp_ret, ret_t, ret_ir))
+                            env.local_exprs[stmt.name] = (IRVarRefExpr("local", tmp_ret), ret_t)
+                            env.local_mutated_deps[stmt.name] = set()
+                        else:
+                            env.unsupported_locals.add(stmt.name)
+                        continue
+
                 # Compile-time static value (objects, arrays, getAttribute, static strings, NAV_META[hash])
                 st_ok, st_val = try_eval_static(stmt.init, env)
                 if st_ok:
@@ -1220,6 +1762,30 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                             )
                             continue
                         _promote_locals_depending_on(left.name)
+                        if (
+                            expr.op == "="
+                            and isinstance(expr.right, JSCallExpr)
+                            and isinstance(expr.right.callee, JSMemberExpr)
+                            and not expr.right.callee.computed
+                            and expr.right.callee.prop in _ARRAY_MUTATE_METHODS
+                        ):
+                            mut_res = _lower_array_mutation_call(
+                                expr.right.callee.obj,
+                                expr.right.callee.prop,
+                                expr.right.args,
+                                env,
+                                stmt.span,
+                                capture_value=True,
+                                promote_fn=_promote_locals_depending_on,
+                                next_tmp=_next_tmp,
+                            )
+                            if mut_res is not None:
+                                m_acts, m_ret = mut_res
+                                actions.extend(m_acts)
+                                if m_ret is not None:
+                                    actions.append(IRSetStateAction(left.name, m_ret[0]))
+                                env.non_empty_list_guards.discard(left.name)
+                                continue
                         rhs_ir, rhs_t = lower_js_expr(
                             expr.right,
                             env,
@@ -1248,6 +1814,7 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                         ):
                             env.state_vars[left.name] = IRType.float()
                         actions.append(IRSetStateAction(left.name, val_ir))
+                        env.non_empty_list_guards.discard(left.name)
                         continue
 
                     # el.style.<prop> = expr
@@ -1322,9 +1889,45 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                         and not left.computed
                         and (dom_node := _resolve_dom_target(left.obj, env)) is not None
                     ):
+                        rhs_override: JSExpr = expr.right
+                        if (
+                            expr.op == "="
+                            and isinstance(expr.right, JSCallExpr)
+                            and isinstance(expr.right.callee, JSMemberExpr)
+                            and not expr.right.callee.computed
+                            and expr.right.callee.prop in _ARRAY_MUTATE_METHODS
+                        ):
+                            mut_res = _lower_array_mutation_call(
+                                expr.right.callee.obj,
+                                expr.right.callee.prop,
+                                expr.right.args,
+                                env,
+                                stmt.span,
+                                capture_value=True,
+                                promote_fn=_promote_locals_depending_on,
+                                next_tmp=_next_tmp,
+                            )
+                            if mut_res is not None:
+                                m_acts, m_ret = mut_res
+                                actions.extend(m_acts)
+                                if m_ret is None:
+                                    continue
+                                tmp_nm = _next_tmp("mut_ret")
+                                actions.append(IRLetAction(tmp_nm, m_ret[1], m_ret[0]))
+                                prev_le = dict(env.local_exprs)
+                                try:
+                                    env.local_exprs[tmp_nm] = (IRVarRefExpr("local", tmp_nm), m_ret[1])
+                                    actions.extend(
+                                        _lower_dom_mutation(
+                                            dom_node, left.prop, expr.op, JSIdent(tmp_nm, stmt.span), env, stmt.span
+                                        )
+                                    )
+                                finally:
+                                    env.local_exprs = prev_le
+                                continue
                         actions.extend(
                             _lower_dom_mutation(
-                                dom_node, left.prop, expr.op, expr.right, env, stmt.span
+                                dom_node, left.prop, expr.op, rhs_override, env, stmt.span
                             )
                         )
                         continue
@@ -1344,13 +1947,40 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                         )
                         continue
 
+                    # Array length assignment: `arr.length = 0` clears typed list; non-zero rejected.
+                    if isinstance(left, JSMemberExpr) and not left.computed and left.prop == "length":
+                        target_info = _resolve_state_assign_target(left.obj, env, stmt.span)
+                        if target_info is not None and target_info[1].kind == "list":
+                            t_ir, t_type, root_state = target_info
+                            st_ok, st_val = try_eval_static(expr.right, env)
+                            if expr.op == "=" and st_ok and st_val == 0 and t_type.element_type is not None:
+                                _promote_locals_depending_on(root_state)
+                                empty_lit = IRListLiteralExpr([], t_type.element_type)
+                                if isinstance(t_ir, IRVarRefExpr) and t_ir.scope == "state" and not t_ir.field_path:
+                                    actions.append(IRSetStateAction(t_ir.name, empty_lit))
+                                else:
+                                    actions.append(IRSetFieldAction(t_ir, empty_lit))
+                                gk = _target_guard_key(left.obj)
+                                if gk:
+                                    env.non_empty_list_guards.discard(gk)
+                                continue
+                            env.diag(
+                                "warning",
+                                "assigning non-zero '.length' to truncate or extend arrays is not supported in Slint",
+                                stmt.span,
+                            )
+                            actions.append(
+                                IRUnsupportedAction(".length =", "non-zero array length assignment unsupported", reported=True)
+                            )
+                            continue
+
                     # Structured state field / indexed element mutation (e.g., user.meta.role = ...).
                     if isinstance(left, JSMemberExpr):
                         target_info = _resolve_state_assign_target(left, env, stmt.span)
                         if target_info is not None:
                             target_ir, target_t, root_state = target_info
                             _promote_locals_depending_on(root_state)
-                            rhs_ir, _ = lower_js_expr(
+                            rhs_ir, rhs_t = lower_js_expr(
                                 expr.right,
                                 env,
                                 expected_type=target_t,
@@ -1364,12 +1994,53 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                                     )
                                 )
                                 continue
+                            if (
+                                expr.op == "="
+                                and rhs_t.kind != "unknown"
+                                and target_t.kind != "unknown"
+                                and not types_compatible(rhs_t, target_t)
+                            ):
+                                env.diag(
+                                    "warning",
+                                    f"assignment value of type '{rhs_t.kind}' is incompatible with target type '{target_t.kind}'",
+                                    stmt.span,
+                                )
+                                actions.append(
+                                    IRUnsupportedAction(
+                                        "field assignment",
+                                        "incompatible assignment type",
+                                        reported=True,
+                                    )
+                                )
+                                continue
                             if expr.op == "=":
                                 val_ir = rhs_ir
                             else:
                                 bin_op = expr.op[0]
                                 val_ir = IRBinaryExpr(bin_op, target_ir, rhs_ir)  # type: ignore[arg-type]
-                            actions.append(IRSetFieldAction(target_ir, val_ir))
+                            # `arr[arr.length] = val` lowers directly to native `.push(val)`.
+                            if (
+                                expr.op == "="
+                                and isinstance(target_ir, IRIndexExpr)
+                                and isinstance(target_ir.index, IRCallExpr)
+                                and target_ir.index.callee == "len"
+                                and len(target_ir.index.args) == 1
+                                and _ir_same_target(target_ir.target, target_ir.index.args[0])  # type: ignore[arg-type]
+                            ):
+                                actions.append(IRCollectionMutateAction(target_ir.target, "push", value=val_ir))  # type: ignore[arg-type]
+                                continue
+                            if isinstance(target_ir, IRIndexExpr):
+                                actions.extend(
+                                    _build_bounds_guarded_write(
+                                        target_ir, val_ir, _next_tmp, env, stmt.span, is_root_element=True
+                                    )
+                                )
+                                continue
+                            actions.extend(
+                                _build_bounds_guarded_write(
+                                    target_ir, val_ir, _next_tmp, env, stmt.span, is_root_element=False
+                                )
+                            )
                             continue
 
                     env.diag(
@@ -1443,6 +2114,26 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                         and callee.obj.name == env.active_event_param
                     ):
                         continue
+
+                    # Mutable array methods: push, unshift, pop, shift, splice
+                    if (
+                        isinstance(callee, JSMemberExpr)
+                        and not callee.computed
+                        and callee.prop in _ARRAY_MUTATE_METHODS
+                    ):
+                        mut_res = _lower_array_mutation_call(
+                            callee.obj,
+                            callee.prop,
+                            expr.args,
+                            env,
+                            stmt.span,
+                            capture_value=False,
+                            promote_fn=_promote_locals_depending_on,
+                            next_tmp=_next_tmp,
+                        )
+                        if mut_res is not None:
+                            actions.extend(mut_res[0])
+                            continue
 
                     # collection.forEach((item, idx) => { ... }) inside actions/functions
                     if (
@@ -1632,11 +2323,18 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
 
                 # Dynamic early-return guard wraps the remainder in `if (!cond) { ... }`.
                 if guard is not None and idx < n:
-                    rest_actions = lower_js_stmts(stmts[idx:], env)
                     pre_actions = lower_js_stmts(
                         [s for s in stmt.consequent if not isinstance(s, JSReturnStmt)],
                         env,
                     )
+                    emp_g = _extract_empty_guard_target(stmt.test)
+                    prev_g = set(env.non_empty_list_guards)
+                    if emp_g is not None:
+                        env.non_empty_list_guards.add(emp_g)
+                    try:
+                        rest_actions = lower_js_stmts(stmts[idx:], env)
+                    finally:
+                        env.non_empty_list_guards = prev_g
                     if pre_actions or rest_actions:
                         actions.append(
                             IRIfAction(cond_ir, pre_actions, rest_actions)
@@ -1645,10 +2343,23 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                         )
                     break
 
-                then_actions = lower_js_stmts(stmt.consequent, env)
-                else_actions = (
-                    lower_js_stmts(stmt.alternate, env) if stmt.alternate else []
-                )
+                then_g = _extract_non_empty_guard_target(stmt.test)
+                else_g = _extract_empty_guard_target(stmt.test)
+                prev_g = set(env.non_empty_list_guards)
+                if then_g is not None:
+                    env.non_empty_list_guards.add(then_g)
+                try:
+                    then_actions = lower_js_stmts(stmt.consequent, env)
+                finally:
+                    env.non_empty_list_guards = set(prev_g)
+                if else_g is not None:
+                    env.non_empty_list_guards.add(else_g)
+                try:
+                    else_actions = (
+                        lower_js_stmts(stmt.alternate, env) if stmt.alternate else []
+                    )
+                finally:
+                    env.non_empty_list_guards = prev_g
                 if then_actions or else_actions:
                     actions.append(IRIfAction(cond_ir, then_actions, else_actions))
                 continue
@@ -1686,4 +2397,5 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
         env.dom_refs = saved_dom
         env.dom_list_refs = saved_dom_lists
         env.functions = saved_funcs
+        env.non_empty_list_guards = saved_guards
     return actions

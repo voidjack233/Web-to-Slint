@@ -569,8 +569,53 @@ def build_flex_or_box_layout(
                             ),
                         )
                     )
+                layout_props = [p for p in layout_props if p.name != "spacing"]
                 if all_filtered_repeaters:
-                    layout_props = [p for p in layout_props if p.name != "spacing"]
+                    ctx.diagnostics.append(
+                        Diagnostic(
+                            level="info",
+                            message=(
+                                "standalone filtered repeater includes one spacing unit of "
+                                "trailing padding after the last visible item (0px when empty)"
+                            ),
+                        )
+                    )
+
+    pad_before = "padding-left" if is_row else "padding-top"
+    pad_after = "padding-right" if is_row else "padding-bottom"
+    wrap_el = "HorizontalLayout" if is_row else "VerticalLayout"
+    seen_preceding_item = False
+
+    def _wrap_with_leading_gap(
+        nodes: list[SlintNode | SlintComment | SlintSlot],
+        gap_val: str,
+        *,
+        is_conditional: bool = False,
+    ) -> list[SlintNode | SlintComment | SlintSlot]:
+        if is_conditional:
+            out_c: list[SlintNode | SlintComment | SlintSlot] = []
+            for n in nodes:
+                if isinstance(n, SlintNode) and n.condition is not None:
+                    cond_s = n.condition
+                    n.condition = None
+                    out_c.append(
+                        SlintNode(
+                            element=wrap_el,
+                            condition=cond_s,
+                            properties=[SlintProperty(pad_before, gap_val, "raw")],
+                            children=[n],
+                        )
+                    )
+                else:
+                    out_c.append(n)
+            return out_c
+        return [
+            SlintNode(
+                element=wrap_el,
+                properties=[SlintProperty(pad_before, gap_val, "raw")],
+                children=nodes,
+            )
+        ]
 
     for idx, child in enumerate(flow_children):
         if not isinstance(child, IRNode):
@@ -578,23 +623,30 @@ def build_flex_or_box_layout(
                 isinstance(child, IRRepeatNode) and child.filter_condition is not None
             )
             if is_filt_rep and filtered_spacing is not None:
+                use_prop = pad_before if seen_preceding_item else pad_after
                 rendered_rep = converter._convert_child(
                     child,
                     ctx,
                     parent_layout=layout_type,
                     parent_spacing=filtered_spacing,
+                    parent_spacing_prop=use_prop,
                 )
-                if all_filtered_repeaters:
-                    built_children.extend(rendered_rep)
-                else:
-                    wrap_el = "HorizontalLayout" if is_row else "VerticalLayout"
-                    built_children.append(
-                        SlintNode(element=wrap_el, children=rendered_rep)
-                    )
+                built_children.extend(rendered_rep)
             else:
-                built_children.extend(
-                    converter._convert_child(child, ctx, parent_layout=layout_type)
+                rendered_other = converter._convert_child(
+                    child, ctx, parent_layout=layout_type
                 )
+                if filtered_spacing is not None and seen_preceding_item:
+                    built_children.extend(
+                        _wrap_with_leading_gap(
+                            rendered_other,
+                            filtered_spacing,
+                            is_conditional=(child.__class__.__name__ == "IRConditionalNode"),
+                        )
+                    )
+                else:
+                    built_children.extend(rendered_other)
+                seen_preceding_item = True
             continue
         rendered = converter._convert_node(child, ctx)
         if not rendered:
@@ -615,6 +667,11 @@ def build_flex_or_box_layout(
         for gc in child_resp_grows:
             if gc not in resp_growing_conds:
                 resp_growing_conds.append(gc)
+
+        if filtered_spacing is not None:
+            if seen_preceding_item:
+                rendered = _wrap_with_leading_gap(rendered, filtered_spacing)
+            seen_preceding_item = True
 
         if use_space_between_for_auto and idx == 1:
             built_children.extend(rendered)
