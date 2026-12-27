@@ -688,6 +688,9 @@ def allocate_targets(
                             continue
                     if isinstance(arg, IRVarRefExpr) and arg.scope == "event" and param_map and arg.name in param_map:
                         target_state = param_map[arg.name]
+                        if arg.field_path:
+                            _record_state_uses(target_state, {arg.field_path[:1]})
+                            continue
                         sub_map[pname] = target_state
                         uses = param_field_uses(fn.body, pname)
                         if uses:
@@ -867,19 +870,36 @@ def allocate_targets(
             tuple(sorted(read_paths)),
         )
 
-    if frontend_numeric:
-        for ref in walk(ir.root):
-            if isinstance(ref, (IRSetStateAction, IRSetFieldAction)) and (
-                state_writes(ref) & numeric_states or has_numeric(ref)
-            ):
-                pending.update(item.name for item in walk(ref)
-                               if isinstance(item, IRVarRefExpr) and item.scope == "derived")
-
     for d in ir.derived:
         reject_int64_boundary(d.value_type, f"derived value '{d.name}'")
-        if d.name in pending or _needs_rust_eval(d.expression, fn_map, set(known), set(), int64_states,
-                                                 numeric if frontend_numeric else None):
+        if _needs_rust_eval(d.expression, fn_map, set(known), set(), int64_states,
+                           numeric if frontend_numeric else None):
             host_derived(d)
+
+    if frontend_numeric:
+        hosted_changed = True
+        while hosted_changed:
+            hosted_changed = False
+            rust_written = sources | criteria | domain_states
+            to_host: set[str] = set()
+            for node in walk(ir.root):
+                if not isinstance(node, (IRNode, IRComponentInstance)):
+                    continue
+                handlers = node.events if isinstance(node, IRNode) else node.event_handlers
+                for raw_handler in handlers.values():
+                    actions = raw_handler.actions if isinstance(raw_handler, IRCallbackHandler) else raw_handler
+                    if state_writes(actions) & rust_written or has_numeric(actions):
+                        for item in walk(actions):
+                            if (isinstance(item, IRVarRefExpr) and item.scope == "derived"
+                                    and item.name in derived_by_name and item.name not in hosted_derived_names):
+                                to_host.add(item.name)
+            for d in ir.derived:
+                if d.name not in hosted_derived_names and (
+                    d.name in to_host
+                    or _needs_rust_eval(d.expression, fn_map, set(known), set(), int64_states, numeric)
+                ):
+                    host_derived(d)
+                    hosted_changed = True
 
     by_name = {c.name: c for c in collections}
     scheduled = {**dependencies, **{d.name: d.dependencies for d in hosted_derived}}

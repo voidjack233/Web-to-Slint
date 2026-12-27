@@ -259,12 +259,15 @@ class RustLowerer:
         if isinstance(expr, IRLiteralExpr):
             return expr.value_type
         if isinstance(expr, IRVarRefExpr):
-            if expr.scope == "const" and not expr.field_path and expr.name in self.constants and expr.name not in _seen_consts:
-                return self._infer_simple_type(self.constants[expr.name].value, Scope({}), _seen_consts | {expr.name})
-            entry = scope.values.get((expr.scope, expr.name))
-            if entry is None:
-                return None
-            _, t = entry
+            if expr.scope == "const" and expr.name in self.constants and expr.name not in _seen_consts:
+                t = self._infer_simple_type(self.constants[expr.name].value, Scope({}), _seen_consts | {expr.name})
+                if t is None:
+                    t = self.constants[expr.name].value_type
+            else:
+                entry = scope.values.get((expr.scope, expr.name))
+                if entry is None:
+                    return None
+                _, t = entry
             for field in expr.field_path:
                 if t.kind == "nullable":
                     t = IRType.int() if field == "tag" else t.element_type
@@ -273,6 +276,12 @@ class RustLowerer:
                 else:
                     return None
             return t
+        if isinstance(expr, IRTernaryExpr):
+            yt = self._infer_simple_type(expr.when_true, scope, _seen_consts)
+            nt = self._infer_simple_type(expr.when_false, scope, _seen_consts)
+            if (yt is not None and yt.kind == "float") or (nt is not None and nt.kind == "float"):
+                return IRType.float()
+            return yt if yt is not None else nt
         if isinstance(expr, IRFieldAccessExpr):
             t = self._infer_simple_type(expr.target, scope, _seen_consts)
             if t is None:
@@ -362,8 +371,11 @@ class RustLowerer:
                     return r.Literal(float(value)), t
                 literal = r.Literal(value)
                 return (r.Call("String::from", (literal,)) if t.kind == "string" else literal), t
-            case IRVarRefExpr("const", name, path) if not path and name in self.constants:
-                return self.expression(self.constants[name].value, Scope({}), expected=expected)
+            case IRVarRefExpr("const", name, path) if name in self.constants:
+                base, t = self.expression(self.constants[name].value, Scope({}), expected=None if path else expected)
+                for field in path:
+                    base, t = self.member(base, t, field)
+                return base, t
             case IRVarRefExpr() | IRIndexExpr():
                 base, t = self.place(expr, scope)
                 if isinstance(expr, IRVarRefExpr) and expr.scope == "state" and expr.name in self.sources:

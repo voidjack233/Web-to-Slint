@@ -6,7 +6,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Callable
 
-from ..ir import IRExpr, IRLiteralExpr, IRType, IRVarRefExpr
+from ..ir import IRExpr, IRLiteralExpr, IRType, IRUnsupportedExpr, IRVarRefExpr
 from ..javascript.expression_lowerer import JSLoweringEnv, contains_unsupported, lower_js_expr
 from ..javascript.function_lowerer import FunctionCompiler
 from ..javascript.script_ast import (
@@ -226,7 +226,23 @@ class _TypePass:
                 if isinstance(call, JSCallExpr) and call.span in comp.memo_calls:
                     value = lower_memo(call, comp.memo_calls[call.span], env)
                     if isinstance(stmt, JSVarDecl):
-                        env.local_exprs[stmt.name] = (IRVarRefExpr("local", stmt.name), value[1])
+                        memo_t = value[1]
+                        needs_memo_probe = self.collection_target and memo_t.kind == "unknown" and (
+                            any(not self.reg.is_resolved(t) for (c_name, _), t in self.initializers.items() if c_name == comp.name)
+                            or any(
+                                c_name != comp.name and not p.is_children
+                                and (p.type_hint is None or not self.reg.is_resolved(p.type_hint))
+                                and p.callback_param_types is None
+                                for c_name, ps in self.params.items() for p in ps
+                            )
+                        )
+                        if needs_memo_probe and call.args and isinstance(call.args[0], JSArrowFunc):
+                            memo_body = call.args[0].body
+                            if isinstance(memo_body, list):
+                                memo_body = memo_body[0].value if len(memo_body) == 1 and isinstance(memo_body[0], JSReturnStmt) else None
+                            if memo_body is not None:
+                                memo_t = self.typeof(memo_body, env, stmt.name)
+                        env.local_exprs[stmt.name] = (IRVarRefExpr("local", stmt.name), memo_t)
                     elif not contains_unsupported(value[0]):
                         self.bind(stmt.pattern, value, env)
                 else:
@@ -576,7 +592,8 @@ class _TypePass:
         """Extract return evidence before imposing the current state schema."""
         from ..javascript.script_ast import JSSwitchStmt
 
-        state_ref, state_type = env.local_exprs[state_name]
+        state_ref = IRVarRefExpr("state", state_name)
+        state_type = self.previous.states.get(state_key, self.initializers.get(state_key, IRType.unknown()))
         compiler = env.pure_functions
         if compiler is not None and self.reg.is_resolved(state_type):
             probe = replace(env, diagnostics=[], seen_diagnostics=set())
@@ -600,11 +617,12 @@ class _TypePass:
             seen_diagnostics=set(),
         )
         if fn.params:
-            s_ref, s_t = env.local_exprs.get(state_name, (IRVarRefExpr("state", state_name), IRType.unknown()))
-            r_env.local_exprs[fn.params[0]] = (s_ref, s_t)
+            r_env.local_exprs[fn.params[0]] = (state_ref, state_type)
+        if len(fn.params) >= 2 and fn.params[1]:
+            r_env.local_exprs.pop(fn.params[1], None)
         if isinstance(action_expr, JSObjectLiteral) and len(fn.params) >= 2 and fn.params[1]:
             r_env.virtual_objects = set(r_env.virtual_objects) | {fn.params[1]}
-            r_env.object_bindings = dict(r_env.object_bindings)
+            r_env.object_bindings = {bk: bv for bk, bv in r_env.object_bindings.items() if bk[0] != fn.params[1]}
             for k, v in action_expr.entries:
                 if k is None or isinstance(v, JSSpreadElement):
                     continue
@@ -616,6 +634,10 @@ class _TypePass:
                         r_env.object_bindings[(fn.params[1], k)] = (IRLiteralExpr(None, vt), vt)
                     else:
                         r_env.object_bindings[(fn.params[1], k)] = (IRVarRefExpr("event", f"a_{k}"), vt)
+                else:
+                    r_env.object_bindings[(fn.params[1], k)] = (
+                        IRUnsupportedExpr(k, "unresolved action field", vt, reported=True), vt,
+                    )
         elif len(fn.params) >= 2 and fn.params[1]:
             at = self.typeof(action_expr, env, "Action")
             if at.kind != "unknown":

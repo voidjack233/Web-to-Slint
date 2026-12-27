@@ -1554,3 +1554,376 @@ mod float_collections_bundle {
         check_float_collections!(rows_3, count_3, empty_3, rows_4);
     }
 }
+
+macro_rules! check_num_integration {
+    () => {{
+        i_slint_backend_testing::init_no_event_loop();
+        let app = ui::App::new().unwrap();
+        generated::attach(&app).unwrap();
+        let second = ui::App::new().unwrap();
+        generated::attach(&second).unwrap();
+        let second_initial = second.get_w2s_snapshot();
+        app.window().set_size(PhysicalSize::new(1000, 750));
+        app.show().unwrap();
+        let click = |label: &str| {
+            ElementHandle::find_by_accessible_label(&app, label)
+                .next().unwrap_or_else(|| panic!("missing button {label}"))
+                .mock_single_click(PointerEventButton::Left);
+            mock_elapsed_time(Duration::ZERO);
+        };
+        let mut oracle = include_str!("num_integration_oracle.txt").lines();
+        let mut check = |step: &str| {
+            let expected = oracle.next().unwrap_or_else(|| panic!("missing oracle line for {step}"));
+            let snapshot = app.get_w2s_snapshot();
+            assert_eq!(snapshot.derived_6, expected, "step {step}");
+            assert_eq!(snapshot.rows_3.row_count() as i32, snapshot.count_3, "count_3 at {step}");
+            assert_eq!(snapshot.rows_4.row_count() as i32, snapshot.count_4, "count_4 at {step}");
+            assert_eq!(snapshot.empty_3, snapshot.count_3 == 0, "empty_3 at {step}");
+        };
+
+        check("initial");
+        click("Boost");
+        check("Boost");
+        click("Show all");
+        check("Show all");
+        click("Pick B");
+        check("Pick B");
+        let before_sort = app.get_w2s_snapshot();
+        let old_rev = before_sort.rows_3.row_data(0).unwrap().revision;
+        click("Toggle sort");
+        check("Toggle sort");
+        let after_sort = app.get_w2s_snapshot();
+        assert_ne!(after_sort.rows, before_sort.rows);
+        assert_ne!(after_sort.rows_3, before_sort.rows_3);
+        let cur_rev = after_sort.rows_3.row_data(0).unwrap().revision;
+        assert_eq!(cur_rev, old_rev + 1);
+        // Reject stale revision and out-of-bounds index for Pick and Child callbacks.
+        app.invoke_w2s_dispatch_16(0, old_rev);
+        app.invoke_w2s_dispatch_16(99, cur_rev);
+        app.invoke_w2s_dispatch_17(2, 0, old_rev);
+        app.invoke_w2s_dispatch_17(2, 99, cur_rev);
+        assert_eq!(app.get_w2s_snapshot().derived_6, after_sort.derived_6);
+
+        click("Pick E");
+        check("Pick E");
+        click("Pick A");
+        check("Pick A");
+        click("Child A");
+        check("Child A");
+        click("Standalone");
+        check("Standalone");
+
+        // Unrelated reducer field update must preserve collection model handles & revision.
+        let pre_note = app.get_w2s_snapshot();
+        let pre_note_rev = pre_note.rows_3.row_data(0).unwrap().revision;
+        click("Update note");
+        check("Update note");
+        let post_note = app.get_w2s_snapshot();
+        assert_eq!(post_note.rows, pre_note.rows);
+        assert_eq!(post_note.rows_2, pre_note.rows_2);
+        assert_eq!(post_note.rows_3, pre_note.rows_3);
+        assert_eq!(post_note.rows_4, pre_note.rows_4);
+        assert_eq!(post_note.rows_3.row_data(0).unwrap().revision, pre_note_rev);
+
+        // Independent Slint UI state toggle must leave Rust snapshot/models untouched.
+        assert!(ElementHandle::find_by_accessible_label(&app, "closed").next().is_some());
+        click("Toggle panel");
+        assert!(ElementHandle::find_by_accessible_label(&app, "open").next().is_some());
+        let after_panel = app.get_w2s_snapshot();
+        assert_eq!(after_panel.derived_6, post_note.derived_6);
+        assert_eq!(after_panel.rows_3, post_note.rows_3);
+        assert_eq!(after_panel.rows_3.row_data(0).unwrap().revision, pre_note_rev);
+        click("Toggle panel");
+        assert!(ElementHandle::find_by_accessible_label(&app, "closed").next().is_some());
+
+        // SameValue transitions: -0 -> -0 (no-op), -0 -> +0 (change), NaN -> NaN (no-op).
+        click("Scale neg zero");
+        check("Scale neg zero");
+        let neg_zero = app.get_w2s_snapshot();
+        let nz_rev = neg_zero.rows_3.row_data(0).unwrap().revision;
+        click("Scale neg zero");
+        let neg_zero_again = app.get_w2s_snapshot();
+        assert_eq!(neg_zero_again.derived_6, neg_zero.derived_6);
+        assert_eq!(neg_zero_again.rows_3, neg_zero.rows_3);
+        assert_eq!(neg_zero_again.rows_3.row_data(0).unwrap().revision, nz_rev);
+
+        click("Scale pos zero");
+        check("Scale pos zero");
+        let pos_zero = app.get_w2s_snapshot();
+        assert_ne!(pos_zero.derived_6, neg_zero.derived_6);
+
+        click("Scale NaN");
+        check("Scale NaN");
+        let nan_snap = app.get_w2s_snapshot();
+        let nan_rev = nan_snap.rows_3.row_data(0).unwrap().revision;
+        click("Scale NaN");
+        let nan_again = app.get_w2s_snapshot();
+        assert_eq!(nan_again.derived_6, nan_snap.derived_6);
+        assert_eq!(nan_again.rows_3, nan_snap.rows_3);
+        assert_eq!(nan_again.rows_3.row_data(0).unwrap().revision, nan_rev);
+
+        // Failing NaN sort rolls back BOTH minScore (value_1) and reducer state/models.
+        click("Fail NaN");
+        let after_nan_fail = app.get_w2s_snapshot();
+        assert_eq!(after_nan_fail.derived_6, nan_snap.derived_6);
+        assert_eq!(after_nan_fail.value_1, nan_snap.value_1);
+        assert_eq!(after_nan_fail.rows, nan_snap.rows);
+        assert_eq!(after_nan_fail.rows_3, nan_snap.rows_3);
+        assert_eq!(after_nan_fail.rows_3.row_data(0).unwrap().revision, nan_rev);
+
+        // Failing checked i32 overflow rolls back multi-state draft (set_note + step).
+        click("Fail overflow");
+        let after_ovf = app.get_w2s_snapshot();
+        assert_eq!(after_ovf.derived_6, nan_snap.derived_6);
+        assert_eq!(after_ovf.value_3, nan_snap.value_3);
+        assert_eq!(after_ovf.rows_3.row_data(0).unwrap().revision, nan_rev);
+
+        click("Toggle tag");
+        check("Toggle tag");
+        click("Update E bonus");
+        check("Update E bonus");
+        click("Remove A");
+        check("Remove A");
+        assert!(oracle.next().is_none());
+
+        // Second application instance stays completely isolated.
+        let second_after = second.get_w2s_snapshot();
+        assert_eq!(second_after.derived_6, second_initial.derived_6);
+        assert_eq!(second_after.rows_3, second_initial.rows_3);
+        assert_eq!(second_after.rows_3.row_data(0).unwrap().revision, second_initial.rows_3.row_data(0).unwrap().revision);
+    }};
+}
+
+mod num_integration_source {
+    use super::*;
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/num_integration_source.rs"));
+    }
+    #[path = "../../num_integration_source/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn tsx_matches_node() {
+        check_num_integration!();
+    }
+
+    mod reentrant_checks {
+        mod logic {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/num_integration_source/rust/logic.rs"));
+        }
+        mod bridge {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/num_integration_source/rust/bridge.rs"));
+            use slint::Model;
+
+            #[test]
+            fn reentrant_submit_mixes_reducer_row_callbacks_and_nan_rollback_fifo() {
+                i_slint_backend_testing::init_no_event_loop();
+                let app = ui::App::new().unwrap();
+                let mut state = logic::State::new().unwrap();
+                publish(&app, state.view().unwrap());
+                let driver = Driver::new(state);
+                let initial = app.get_w2s_snapshot();
+                let old_rev = initial.rows_3.row_data(0).unwrap().revision;
+                let mut observed = Vec::new();
+                let nested_publish = |_| panic!("nested caller published while queue was draining");
+
+                // dispatch_3 sets minScore = -Infinity (all 6 rows visible, revision bumps).
+                driver.submit(Box::new(|state| state.dispatch_3()), |view| {
+                    publish(&app, view);
+                    let snap = app.get_w2s_snapshot();
+                    let cur_rev = snap.rows_3.row_data(0).unwrap().revision;
+                    observed.push((snap.count_3, cur_rev, snap.derived_6.to_string()));
+                    if observed.len() == 1 {
+                        // Stale row callback rejected.
+                        driver.submit(Box::new(move |state| {
+                            let res = state.dispatch_15(0, old_rev);
+                            assert!(matches!(res, Err("stale collection row callback")));
+                            res
+                        }), nested_publish);
+                        // Failing NaN sort rolled back completely.
+                        driver.submit(Box::new(|state| {
+                            let res = state.dispatch_9();
+                            assert!(matches!(res, Err("numeric collection sort cannot order NaN keys")));
+                            res
+                        }), nested_publish);
+                        // Fresh row callback using updated revision commits.
+                        driver.submit(Box::new(move |state| state.dispatch_15(0, cur_rev)), nested_publish);
+                        // Reducer dispatch toggles activeTag to "hi".
+                        driver.submit(Box::new(|state| state.dispatch_2()), nested_publish);
+                    }
+                });
+
+                assert_eq!(observed.len(), 3);
+                assert_eq!(observed[0].0, 6);
+                assert_eq!(observed[0].1, old_rev + 1);
+                // After picking row 0 (F, -Infinity) with fresh revision:
+                assert!(observed[1].2.contains("|F|-Infinity|"), "{}", observed[1].2);
+                // After toggling tag to "hi":
+                assert_eq!(observed[2].0, 3);
+                assert!(observed[2].2.contains("|F|-Infinity|"), "{}", observed[2].2);
+            }
+        }
+    }
+}
+
+mod num_integration_bundle {
+    use super::*;
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/num_integration_bundle.rs"));
+    }
+    #[path = "../../num_integration_bundle/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn vite_bundle_matches_node() {
+        check_num_integration!();
+    }
+}
+
+mod num_cap {
+    use super::*;
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/num_cap.rs"));
+    }
+    #[path = "../../num_cap/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn numeric_capabilities_isolate_instances_and_preserve_f64() {
+        use generated::env::{AppEnvironment, FixedClock, MemoryStorage, SeededRandom};
+
+        i_slint_backend_testing::init_no_event_loop();
+        let a = ui::App::new().unwrap();
+        let b = ui::App::new().unwrap();
+        let sa = MemoryStorage::with_entries([("seed_tag".to_string(), "alpha".to_string())]);
+        let sb = MemoryStorage::with_entries([("seed_tag".to_string(), "beta".to_string())]);
+        generated::attach_with_env(&a, AppEnvironment::new(FixedClock::new(1000), SeededRandom::new(11), sa)).unwrap();
+        generated::attach_with_env(&b, AppEnvironment::new(FixedClock::new(2000), SeededRandom::new(22), sb)).unwrap();
+
+        let snap_a = a.get_w2s_snapshot();
+        let snap_b = b.get_w2s_snapshot();
+        assert_eq!(snap_a.derived_1, "0|0|alpha@1000|1700000000000");
+        assert_eq!(snap_b.derived_1, "0|0|beta@2000|1700000000000");
+        assert_eq!(snap_a.count, 3);
+        assert_eq!(snap_a.rows.row_data(2).unwrap().payload.value, 16777218.0_f32);
+        // Independent default production seeding works too.
+        let c = ui::App::new().unwrap();
+        generated::attach(&c).unwrap();
+        assert!(c.get_w2s_snapshot().derived_1.starts_with("0|0|seed@"));
+    }
+
+    mod driver_check {
+        mod env {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/num_cap/rust/env.rs"));
+        }
+        mod logic {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/num_cap/rust/logic.rs"));
+        }
+        mod bridge {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/num_cap/rust/bridge.rs"));
+            use super::env;
+            use slint::Model;
+
+            #[test]
+            fn numeric_capability_rollbacks_restore_prng_and_handle_post_commit_fifo() {
+                i_slint_backend_testing::init_no_event_loop();
+                let app = ui::App::new().unwrap();
+                let storage = env::MemoryStorage::with_entries([("seed_tag".to_string(), "init".to_string())]);
+                let mut e = env::AppEnvironment::new(env::FixedClock::new(500), env::SeededRandom::new(42), storage);
+                let mut state = logic::State::new(&mut e).unwrap();
+                publish(&app, state.view().unwrap());
+                let driver = Rc::new(Driver::new(state, e));
+                let log = Rc::new(RefCell::new(Vec::<String>::new()));
+                let errors = Rc::new(RefCell::new(Vec::<String>::new()));
+                let should_fail = Rc::new(RefCell::new(false));
+                let queued_once = Rc::new(RefCell::new(false));
+
+                let d_hook = Rc::clone(&driver);
+                let l_hook = Rc::clone(&log);
+                let f_hook = Rc::clone(&should_fail);
+                let q_hook = Rc::clone(&queued_once);
+                let app_weak = app.as_weak();
+                driver.set_post_commit(
+                    Box::new(move |_st, _env| {
+                        let app_u = app_weak.upgrade().unwrap();
+                        let summary = app_u.get_w2s_snapshot().derived_1.to_string();
+                        l_hook.borrow_mut().push(summary);
+                        if !*q_hook.borrow() {
+                            *q_hook.borrow_mut() = true;
+                            // Reentrant submit inside post_commit executes FIFO after current hook returns.
+                            d_hook.submit(
+                                Box::new(|s, ev| s.dispatch_0(ev)),
+                                move |v| publish(&app_u, v),
+                            );
+                        }
+                        if *f_hook.borrow() {
+                            return Err(env::PostCommitError { operation: "storage.write", message: "disk full".into() });
+                        }
+                        Ok(())
+                    }),
+                    {
+                        let e_hook = Rc::clone(&errors);
+                        Box::new(move |err| { e_hook.borrow_mut().push(format!("{}:{}", err.operation, err.message)); })
+                    },
+                );
+
+                // SameValueNoop: Ok(None) skips post_commit.
+                driver.submit(Box::new(|s, _ev| s.dispatch_3()), |v| publish(&app, v));
+                assert!(log.borrow().is_empty());
+
+                // FailNaN: rolls back draft & PRNG, skips post_commit.
+                let before_nan = app.get_w2s_snapshot();
+                let rev_before = before_nan.rows.row_data(0).unwrap().revision;
+                driver.submit(Box::new(|s, ev| {
+                    let res = s.dispatch_1(ev);
+                    assert!(matches!(res, Err("numeric collection sort cannot order NaN keys")));
+                    res
+                }), |_| panic!("FailNaN published"));
+                assert!(log.borrow().is_empty());
+                assert_eq!(app.get_w2s_snapshot().rows.row_data(0).unwrap().revision, rev_before);
+
+                // FailSafeInt64: rolls back draft & PRNG, skips post_commit.
+                driver.submit(Box::new(|s, ev| {
+                    let res = s.dispatch_2(ev);
+                    assert!(matches!(res, Err("int64 value exceeds exact f64 safe integer range")));
+                    res
+                }), |_| panic!("FailSafeInt64 published"));
+                assert!(log.borrow().is_empty());
+
+                // Stale row callback rejects before consuming PRNG or running post_commit.
+                driver.submit(Box::new(move |s, ev| {
+                    let res = s.dispatch_5(ev, 2, rev_before - 1);
+                    assert!(matches!(res, Err("stale collection row callback")));
+                    res
+                }), |_| panic!("stale callback published"));
+                assert!(log.borrow().is_empty());
+
+                // FlipZero (-0 -> +0): triggers commit + post_commit, which queues Record FIFO!
+                driver.submit(Box::new(|s, _ev| s.dispatch_4()), |v| publish(&app, v));
+                assert_eq!(log.borrow().len(), 2);
+                assert_eq!(log.borrow()[0], "0|0|init@500|1700000000000");
+                assert!(log.borrow()[1].starts_with("0|1|500:"), "{}", log.borrow()[1]);
+                assert_eq!(app.get_w2s_snapshot().count, 4);
+
+                // Compare PRNG determinism against a fresh environment after the failed NaN/int64/stale calls.
+                let ref_storage = env::MemoryStorage::with_entries([("seed_tag".to_string(), "init".to_string())]);
+                let mut ref_env = env::AppEnvironment::new(env::FixedClock::new(500), env::SeededRandom::new(42), ref_storage);
+                let mut ref_state = logic::State::new(&mut ref_env).unwrap();
+                ref_state.view().unwrap();
+                let ref_view = ref_state.dispatch_0(&mut ref_env).unwrap().unwrap();
+                assert_eq!(log.borrow()[1], *ref_view.derived_1.unwrap());
+
+                // Authoritative f64 row click (index 3 is 16777217.125) with PostCommitError:
+                // persistence error is reported WITHOUT rolling back committed state!
+                *should_fail.borrow_mut() = true;
+                let cur_rev = app.get_w2s_snapshot().rows.row_data(0).unwrap().revision;
+                let idx_16m = (0..app.get_w2s_snapshot().rows.row_count())
+                    .find(|&i| app.get_w2s_snapshot().rows.row_data(i).unwrap().payload.id == "A")
+                    .unwrap() as i32;
+                driver.submit(Box::new(move |s, ev| s.dispatch_5(ev, idx_16m, cur_rev)), |v| publish(&app, v));
+                assert_eq!(errors.borrow().as_slice(), ["storage.write:disk full"]);
+                assert!(app.get_w2s_snapshot().derived_1.starts_with("16777217.125|1|"), "{}", app.get_w2s_snapshot().derived_1);
+            }
+        }
+    }
+}

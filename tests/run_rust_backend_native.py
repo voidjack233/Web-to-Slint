@@ -15,6 +15,7 @@ from web_to_slint.bundle import compile_ir_bundle
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "rust_backend"
 sys.path.insert(0, str(FIXTURE))
 from capability_fixture import make_capability_ir
+from numeric_capability_fixture import make_numeric_capability_ir
 from numeric_fixture import make_numeric_ir
 
 
@@ -35,10 +36,11 @@ def main():
         semantics = work / "semantics"
         frontend_numeric = work / "frontend_numeric"
         float_collections = work / "float_collections"
-        for sub in (collection_ops, reducer, semantics, frontend_numeric, float_collections):
+        numeric_integration = work / "numeric_integration"
+        for sub in (collection_ops, reducer, semantics, frontend_numeric, float_collections, numeric_integration):
             for file in ("main.tsx", "index.html"):
                 shutil.copyfile(work / file, sub / file)
-        for prefix, fixture in (("", work), ("ops_", collection_ops), ("reducer_", reducer), ("sem_", semantics), ("num_frontend_", frontend_numeric), ("float_collections_", float_collections)):
+        for prefix, fixture in (("", work), ("ops_", collection_ops), ("reducer_", reducer), ("sem_", semantics), ("num_frontend_", frontend_numeric), ("float_collections_", float_collections), ("num_integration_", numeric_integration)):
             subprocess.run(
                 [work / "node_modules/.bin/vite", "build", "--configLoader", "native",
                  "--config", work / "vite.config.mjs"],
@@ -54,6 +56,8 @@ def main():
         (host / "tests" / "cap_env").mkdir()
         compile_ir_bundle(make_numeric_ir(), output_dir=host / "num_backend").write()
         (host / "tests" / "num_backend").mkdir()
+        compile_ir_bundle(make_numeric_capability_ir(), output_dir=host / "num_cap", frontend_numeric=True).write()
+        (host / "tests" / "num_cap").mkdir()
         num_oracle = subprocess.check_output(["node", "-e", """
 const vals = [
   [0, "0"], [-0, "-0"], [NaN, "NaN"], [Infinity, "Infinity"], [-Infinity, "-Infinity"],
