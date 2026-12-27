@@ -197,15 +197,24 @@ class BridgeLowerer:
             *prepare, r.Evaluate(r.Method(r.Name("ui"), "set_" + property_name, (snapshot,))),
         ))
         register = []
+        uses_env = self.plan.capabilities.uses_environment
         for i, (name, event) in enumerate(zip(event_names, self.plan.events)):
             params = tuple(f"arg_{n}" for n in range(len(event.arguments)))
             args = tuple(
                 self._ingress(t, r.Name(param))
                 for param, (_, t) in zip(params, event.arguments)
             )
-            transaction = r.Closure(("state",), (
-                r.Return(r.Method(r.Name("state"), f"dispatch_{i}", args)),
-            ), move=True)
+            if uses_env:
+                ev_uses_env = self.plan.capabilities.event_uses_env(i)
+                call_args = (r.Name("env"), *args) if ev_uses_env else args
+                closure_params = ("state", "env" if ev_uses_env else "_env")
+                transaction = r.Closure(closure_params, (
+                    r.Return(r.Method(r.Name("state"), f"dispatch_{i}", call_args)),
+                ), move=True)
+            else:
+                transaction = r.Closure(("state",), (
+                    r.Return(r.Method(r.Name("state"), f"dispatch_{i}", args)),
+                ), move=True)
             register.extend((
                 r.Let("driver", r.Call("Rc::clone", (r.Unary("&", r.Name("owner")),))),
                 r.Let("weak", r.Method(r.Name("ui"), "as_weak")),
@@ -216,24 +225,67 @@ class BridgeLowerer:
                 ), move=True),))),
             ))
 
-        first_view = r.Closure(("_state",), (
-            r.Return(r.Call("Ok", (r.Call("Some", (r.Name("view"),)),))),
-        ), move=True)
-        attach = r.Function("attach", (("ui", r.Type(ui_app, reference="&")),), (
-            r.If(r.Method(r.Name("ui"), "invoke_" + attachment_callback),
-                 (r.Return(r.Call("Err", (r.Literal("generated application is already attached"),))),)),
-            r.Let("initial", r.Try(r.Call("logic::State::new")), mutable=True),
-            r.Let("view", r.Try(r.Method(r.Name("initial"), "view"))),
-            r.Evaluate(r.Method(r.Name("ui"), "on_" + attachment_callback, (
-                r.Closure((), (r.Return(r.Literal(True)),)),
-            ))),
-            *((r.Let("owner", r.Call("Rc::new", (r.Call("Driver::new", (r.Name("initial"),)),))),
-               *register, self._submit("owner", first_view, r.Name("ui")))
-              if register else (
-                  r.Evaluate(r.Call("publish", (r.Name("ui"), r.Name("view")))),
-              )),
-            r.Return(r.Call("Ok", (r.Name("()"),))),
-        ), r.Type("Result", (r.Type("()"), r.Type("str", reference="&'static "))), "pub ")
+        if uses_env:
+            first_view = r.Closure(("_state", "_env"), (
+                r.Return(r.Call("Ok", (r.Call("Some", (r.Name("view"),)),))),
+            ), move=True)
+            attach_with_env = r.Function(
+                "attach_with_env",
+                (("ui", r.Type(ui_app, reference="&")), ("mut env", r.Type("E"))),
+                (
+                    r.If(r.Method(r.Name("ui"), "invoke_" + attachment_callback),
+                         (r.Return(r.Call("Err", (r.Literal("generated application is already attached"),))),)),
+                    r.Let("rng_checkpoint", r.Method(r.Name("env"), "checkpoint")),
+                    r.Let("initial_result", r.Call("logic::State::new", (r.Unary("&mut ", r.Name("env")),))),
+                    r.IfLet("Err(err)", r.Name("initial_result"), (
+                        r.Evaluate(r.Method(r.Name("env"), "restore", (r.Name("rng_checkpoint"),))),
+                        r.Return(r.Call("Err", (r.Name("err"),))),
+                    )),
+                    r.Let("initial", r.Method(r.Name("initial_result"), "expect", (r.Literal("checked above"),)), mutable=True),
+                    r.Let("view_result", r.Method(r.Name("initial"), "view")),
+                    r.IfLet("Err(err)", r.Name("view_result"), (
+                        r.Evaluate(r.Method(r.Name("env"), "restore", (r.Name("rng_checkpoint"),))),
+                        r.Return(r.Call("Err", (r.Name("err"),))),
+                    )),
+                    r.Let("view", r.Method(r.Name("view_result"), "expect", (r.Literal("checked above"),))),
+                    r.Evaluate(r.Method(r.Name("ui"), "on_" + attachment_callback, (
+                        r.Closure((), (r.Return(r.Literal(True)),)),
+                    ))),
+                    *((r.Let("owner", r.Call("Rc::new", (r.Call("Driver::new", (r.Name("initial"), r.Name("env"))),))),
+                       *register, self._submit("owner", first_view, r.Name("ui")))
+                      if register else (
+                          r.Evaluate(r.Call("publish", (r.Name("ui"), r.Name("view")))),
+                      )),
+                    r.Return(r.Call("Ok", (r.Name("()"),))),
+                ),
+                r.Type("Result", (r.Type("()"), r.Type("str", reference="&'static "))),
+                "pub ",
+                generics=("E: super::env::Environment + 'static",),
+            )
+            attach = r.Function("attach", (("ui", r.Type(ui_app, reference="&")),), (
+                r.Return(r.Call("attach_with_env", (r.Name("ui"), r.Call("super::env::default_environment")))),
+            ), r.Type("Result", (r.Type("()"), r.Type("str", reference="&'static "))), "pub ")
+            attach_items = (attach_with_env, attach)
+        else:
+            first_view = r.Closure(("_state",), (
+                r.Return(r.Call("Ok", (r.Call("Some", (r.Name("view"),)),))),
+            ), move=True)
+            attach = r.Function("attach", (("ui", r.Type(ui_app, reference="&")),), (
+                r.If(r.Method(r.Name("ui"), "invoke_" + attachment_callback),
+                     (r.Return(r.Call("Err", (r.Literal("generated application is already attached"),))),)),
+                r.Let("initial", r.Try(r.Call("logic::State::new")), mutable=True),
+                r.Let("view", r.Try(r.Method(r.Name("initial"), "view"))),
+                r.Evaluate(r.Method(r.Name("ui"), "on_" + attachment_callback, (
+                    r.Closure((), (r.Return(r.Literal(True)),)),
+                ))),
+                *((r.Let("owner", r.Call("Rc::new", (r.Call("Driver::new", (r.Name("initial"),)),))),
+                   *register, self._submit("owner", first_view, r.Name("ui")))
+                  if register else (
+                      r.Evaluate(r.Call("publish", (r.Name("ui"), r.Name("view")))),
+                  )),
+                r.Return(r.Call("Ok", (r.Name("()"),))),
+            ), r.Type("Result", (r.Type("()"), r.Type("str", reference="&'static "))), "pub ")
+            attach_items = (attach,)
         imports = ("use super::{logic, super::ui};",)
         if uses_model_trait:
             imports += ("use slint::Model;",)
@@ -242,11 +294,19 @@ class BridgeLowerer:
                 "use slint::ComponentHandle;",
                 "use std::{cell::{Cell, RefCell}, collections::VecDeque, rc::Rc};",
             )
-        transaction = r.TypeAlias("Transaction", r.Type("Box", (
-            r.Type("dyn FnOnce(&mut logic::State) -> logic::DispatchResult"),
-        )))
+        if uses_env:
+            transaction = r.TypeAlias(
+                "Transaction",
+                r.Type("Box", (r.Type("dyn FnOnce(&mut logic::State, &mut E) -> logic::DispatchResult"),)),
+                generics=("E",),
+            )
+        else:
+            transaction = r.TypeAlias("Transaction", r.Type("Box", (
+                r.Type("dyn FnOnce(&mut logic::State) -> logic::DispatchResult"),
+            )))
         return r.Module((
-            *((model, model_impl) if has_models else ()), *conversions, publish, *((transaction, *dispatch_items()) if register else ()), attach,
+            *((model, model_impl) if has_models else ()), *conversions, publish,
+            *((transaction, *dispatch_items(uses_env)) if register else ()), *attach_items,
         ), imports)
 
     @staticmethod

@@ -700,3 +700,65 @@ export default function App() {
         }, entry="null_state.tsx")
         null_res = compile_bundle(null_entry, output_dir=self.path / "null-out")
         self.assertEqual(null_res.plan.tracked_state_fields.get("s", ()), ())
+
+    def test_destructuring_var_decl_in_pure_function_and_reducer(self):
+        entry = self.write_files({
+            "helpers.ts": """
+export function formatPair(pair) {
+  const [first, second] = pair;
+  return first !== undefined && second !== undefined ? `${first}:${second}` : '';
+}
+export function formatState(state, prefix) {
+  const { count, label } = state;
+  return `${prefix}:${label}:${count}`;
+}
+""",
+            "App.tsx": """
+import { useMemo, useReducer } from 'react';
+import { formatPair, formatState } from './helpers';
+
+function reducer(state, action) {
+  const { count, label } = state;
+  switch (action.type) {
+    case 'rename': {
+      const { nextLabel, delta } = action.payload;
+      return { ...state, count: count + delta, label: nextLabel };
+    }
+    case 'add': {
+      const { title } = action.payload;
+      return { ...state, items: [...state.items, { id: count + 1, title }], count: count + 1, label };
+    }
+    default:
+      return state;
+  }
+}
+
+export default function App() {
+  const [state, dispatch] = useReducer(reducer, {
+    count: 1,
+    label: 'outer',
+    items: [{ id: 1, title: 'Alpha' }],
+  });
+  const summary = useMemo(() => {
+    const { count } = state;
+    return formatState(state, count > 0 ? 'pos' : 'zero');
+  }, [state]);
+  const paired = formatPair([state.label, 'tag']);
+  return (
+    <main>
+      <button onClick={() => dispatch({ type: 'rename', payload: { nextLabel: 'renamed', delta: 2 } })}>Rename</button>
+      <button onClick={() => dispatch({ type: 'add', payload: { title: 'Beta' } })}>Add</button>
+      <p>{summary} {paired}</p>
+    </main>
+  );
+}
+""",
+        })
+        out = self.path / "destructure-out"
+        result = compile_bundle(entry, output_dir=out)
+        result.write()
+        self.assertEqual(result.plan.state_owners, {"state": "rust"})
+        self.assertIn("fn dispatch_", result.files["rust/logic.rs"])
+        if viewer := shutil.which("slint-viewer"):
+            checked = subprocess.run([viewer, "--check", out / "ui.slint"], capture_output=True, text=True, timeout=30)
+            self.assertEqual(checked.returncode, 0, checked.stderr)

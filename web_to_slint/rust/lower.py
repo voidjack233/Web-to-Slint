@@ -59,6 +59,9 @@ class RustLowerer:
         self.uses_js_rem = False
         self.uses_js_replace_all = False
         self.uses_max_rows = False
+        self.caps = plan.capabilities
+        self.uses_env = plan.capabilities.uses_environment
+        self.uses_env_bounded = False
         self.event_span = None
         self.collection_span = None
 
@@ -308,7 +311,23 @@ class RustLowerer:
                 name, fn = self.functions[callee]
                 if len(args) != len(fn.params):
                     self.fail(f"invalid call signature for '{callee}'")
-                return r.Try(r.Call(name, tuple(self.argument(arg, scope, t) for arg, (_, t) in zip(args, fn.params)))), fn.return_type
+                call_args = tuple(self.argument(arg, scope, t) for arg, (_, t) in zip(args, fn.params))
+                if self.caps.function_uses_env(callee):
+                    call_args = (r.Name("env"), *call_args)
+                return r.Try(r.Call(name, call_args)), fn.return_type
+            case IRCallExpr("env.clock.now_ms_text", []):
+                return r.Method(r.Method(r.Name("env"), "now_utc_millis"), "to_string"), IRType.string()
+            case IRCallExpr("env.random.next_token", []):
+                return r.Method(r.Method(r.Name("env"), "next_u64"), "to_string"), IRType.string()
+            case IRCallExpr("env.random.next_bounded", [bound]):
+                self.uses_env_bounded = True
+                val = self.value(bound, scope, IRType.int())
+                return r.Try(r.Call("env_next_bounded", (r.Name("env"), val))), IRType.int()
+            case IRCallExpr("env.storage.get", [key]):
+                k = self.value(key, scope, IRType.string())
+                return r.Try(r.Method(r.Name("env"), "get_item", (r.Method(k, "as_str"),))), IRType.nullable(IRType.string(), "null")
+            case IRCallExpr(callee, _) if callee.startswith("env.json."):
+                self.fail("JSON capability lowering is not yet implemented in the Rust backend")
             case IRCallExpr("len", [arg]):
                 val, t = self.expression(arg, scope)
                 if t.kind == "list":
@@ -451,16 +470,20 @@ class RustLowerer:
 
     def pure(self):
         result = []
-        for _, (name, fn) in self.functions.items():
+        for raw_name, (name, fn) in self.functions.items():
             params = tuple(
                 (f"arg_{i}", replace(self.ty(t), reference="&") if t.kind == "struct" else self.ty(t))
                 for i, (_, t) in enumerate(fn.params)
             )
+            generics = ()
+            if self.caps.function_uses_env(raw_name):
+                params = (("env", r.Type("E", reference="&mut ")), *params)
+                generics = ("E: super::env::Environment",)
             scope = Scope({
                 ("event", raw): (r.Unary("*", r.Name(arg)) if t.kind == "struct" else r.Name(arg), t)
-                for (raw, t), (arg, _) in zip(fn.params, params)
+                for (raw, t), (arg, _) in zip(fn.params, params[1:] if generics else params)
             })
-            result.append(r.Function(name, params, self.actions(fn.body, scope, fn.return_type), _result(self.ty(fn.return_type))))
+            result.append(r.Function(name, params, self.actions(fn.body, scope, fn.return_type), _result(self.ty(fn.return_type)), generics=generics))
         return result
 
     def state_scope(self):
@@ -477,6 +500,10 @@ class RustLowerer:
             for (ref, t), (name, _) in zip(port.arguments, args)
         })
         parameters = (("&mut self", None), *args)
+        generics = ()
+        if self.caps.event_uses_env(index):
+            parameters = (("&mut self", None), ("env", r.Type("E", reference="&mut ")), *args)
+            generics = ("E: super::env::Environment",)
         result = r.Type("DispatchResult")
         self.event_span = port.span
         try:
@@ -507,7 +534,7 @@ class RustLowerer:
             (r.Let("changes", r.Call("Changes::default"), mutable=True),
              *before, *statements, *comparisons,
              r.Return(r.Call("Ok", (r.Choose(dirty, r.Call("Some", (view,)), r.Name("None")),)))),
-            result, "pub(super) ",
+            result, "pub(super) ", generics=generics,
         )
 
     def logic(self):
@@ -543,8 +570,15 @@ class RustLowerer:
                 value = r.Call("Rc::new", (value,))
             initializers.append((self.states[state.name], value))
         initializers.extend((field, r.Name("None")) for field, _ in (*caches, *derived_caches))
-        constructor = r.Function("new", (), (r.Return(r.Call("Ok", (r.StructValue("Self", tuple(initializers)),))),),
-                                 _result(r.Type("Self")), "pub(super) ")
+        if self.uses_env:
+            env_param = ("env" if self.caps.init_uses_env else "_env", r.Type("E", reference="&mut "))
+            constructor = r.Function(
+                "new", (env_param,), (r.Return(r.Call("Ok", (r.StructValue("Self", tuple(initializers)),))),),
+                _result(r.Type("Self")), "pub(super) ", generics=("E: super::env::Environment",),
+            )
+        else:
+            constructor = r.Function("new", (), (r.Return(r.Call("Ok", (r.StructValue("Self", tuple(initializers)),))),),
+                                     _result(r.Type("Self")), "pub(super) ")
         stage_scope = self.state_scope()
         steps, results = lower_collections(self, stage_scope)
         scalar_values = tuple(
@@ -698,6 +732,19 @@ class RustLowerer:
                     )),
                     r.Return(r.Call("Ok", (r.Name("out"),))),
                 ), _result(r.Type("String"))),
+            ))
+        if self.uses_env_bounded:
+            extra_helpers.append(r.Function(
+                "env_next_bounded",
+                (("env", r.Type("E", reference="&mut ")), ("bound", r.Type("i32"))),
+                (
+                    r.If(r.Binary(r.Name("bound"), "<=", r.Literal(0)), (
+                        r.Return(r.Call("Err", (r.Literal("random bound must be positive"),))),
+                    )),
+                    r.Return(r.Call("Ok", (r.Name("(env.next_u64() % (bound as u64)) as i32"),))),
+                ),
+                _result(r.Type("i32")),
+                generics=("E: super::env::Environment",),
             ))
         needs_bound = self.uses_max_rows or any(
             isinstance(item, IRSetStateAction) and item.state_name in self.sources

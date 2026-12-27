@@ -13,6 +13,7 @@ from .ir import (
     IRSetFieldAction, IRSetStateAction, IRStateDecl, IRStruct, IRStructField, IRStructLiteralExpr,
     IRType, IRUnaryExpr, IRVarRefExpr, SourceSpan,
 )
+from .capabilities import BUILTIN_CAPABILITIES, CAPABILITY_SPECS, CapabilityAnalysis, analyze_capabilities
 from .javascript.function_lowerer import reachable_functions
 
 
@@ -78,6 +79,7 @@ class TargetPlan:
     hosted_derived: list[HostedDerived] = field(default_factory=list)
     derived_fields: dict[str, str] = field(default_factory=dict)
     tracked_state_fields: dict[str, tuple[tuple[str, ...], ...]] = field(default_factory=dict)
+    capabilities: CapabilityAnalysis = field(default_factory=CapabilityAnalysis)
 
     @property
     def collection(self) -> IRCollectionDerivation:
@@ -132,7 +134,7 @@ def _needs_rust_eval(expr, fn_map: dict[str, Any], rust_derived: set[str], seen_
         if isinstance(item, (IRCollectionExpr, IRListConcatExpr)):
             return True
         if isinstance(item, IRCallExpr):
-            if item.callee in ("str.trim", "str.utf16_len", "str.replace_all"):
+            if item.callee in ("str.trim", "str.utf16_len", "str.replace_all") or item.callee in BUILTIN_CAPABILITIES:
                 return True
             if item.callee in fn_map and item.callee not in seen_fns:
                 seen_fns.add(item.callee)
@@ -784,11 +786,24 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
             *(IRCallbackDecl(e.name, [t for _, t in e.arguments]) for e in events),
         ],
     )
+    hosted_state = [s for s in ir.state if s.name in hosted]
+    capabilities = analyze_capabilities(
+        ir, slint, hosted_state, reducers, ordered, hosted_derived, events,
+        walk, state_writes, fail,
+    )
+    if capabilities.uses_environment:
+        slint_constants = [
+            c for c in slint.constants
+            if not any(CAPABILITY_SPECS[cap].ambient for cap in capabilities.constants.get(c.name, ()))
+        ]
+        if len(slint_constants) != len(slint.constants):
+            slint = replace(slint, constants=slint_constants)
     return TargetPlan(
         ir, slint, ordered, sources, collection_fields, dependencies,
         {name: "rust" if name in hosted else "slint" for name in states},
-        [s for s in ir.state if s.name in hosted], snapshot, snapshot_property, attachment_callback,
+        hosted_state, snapshot, snapshot_property, attachment_callback,
         scalar_fields, events, reducers=reducers, hosted_derived=hosted_derived,
         derived_fields=derived_fields,
         tracked_state_fields={k: tuple(sorted(v)) for k, v in tracked_fields.items() if v},
+        capabilities=capabilities,
     )

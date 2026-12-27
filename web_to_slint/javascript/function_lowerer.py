@@ -834,7 +834,7 @@ class FunctionCompiler:
                 env.static_values.pop(stmt.name, None)
                 env.unsupported_locals.discard(stmt.name)
             elif isinstance(stmt, (JSVarDecl, JSDestructVarDecl)):
-                names = {stmt.name} if isinstance(stmt, JSVarDecl) else _pattern_names(stmt.pattern)
+                names = {stmt.name} if isinstance(stmt, JSVarDecl) else pattern_names(stmt.pattern)
                 env.unsupported_locals.update(names)
                 for name in names:
                     env.local_exprs.pop(name, None)

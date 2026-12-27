@@ -170,6 +170,7 @@ class Function:
     body: tuple[Stmt, ...]
     result: Type | None = None
     visibility: str = ""
+    generics: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -195,6 +196,7 @@ class TypeAlias:
     name: str
     type: Type
     visibility: str = ""
+    generics: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

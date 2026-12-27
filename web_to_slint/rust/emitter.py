@@ -103,10 +103,11 @@ def _stmt(stmt: r.Stmt) -> str:
 
 def _item(item) -> str:
     match item:
-        case r.Function(name, params, body, result, visibility):
+        case r.Function(name, params, body, result, visibility, generics):
             signature = ", ".join(f"{n}: {type_code(t)}" if t else n for n, t in params)
             returns = f" -> {type_code(result)}" if result else ""
-            return f"{visibility}fn {name}({signature}){returns} " + _block(map(_stmt, body))
+            args = "<" + ", ".join(generics) + ">" if generics else ""
+            return f"{visibility}fn {name}{args}({signature}){returns} " + _block(map(_stmt, body))
         case r.Struct(name, fields, derives, visibility, generics):
             attributes = "#[derive(" + ", ".join(derives) + ")]\n" if derives else ""
             arguments = "<" + ", ".join(generics) + ">" if generics else ""
@@ -123,8 +124,9 @@ def _item(item) -> str:
                 *(f"type {name} = {type_code(t)};" for name, t in associated),
                 *map(_item, functions),
             ])
-        case r.TypeAlias(name, t, visibility):
-            return f"{visibility}type {name} = {type_code(t)};"
+        case r.TypeAlias(name, t, visibility, generics):
+            args = "<" + ", ".join(generics) + ">" if generics else ""
+            return f"{visibility}type {name}{args} = {type_code(t)};"
         case r.Constant(name, t, value):
             return f"const {name}: {type_code(t)} = {expr_code(value)};"
     raise TypeError(f"unknown Rust item {item!r}")

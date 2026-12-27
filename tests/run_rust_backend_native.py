@@ -10,8 +10,11 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from web_to_slint import compile_bundle
+from web_to_slint.bundle import compile_ir_bundle
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "rust_backend"
+sys.path.insert(0, str(FIXTURE))
+from capability_fixture import make_capability_ir
 
 
 def main():
@@ -44,6 +47,8 @@ def main():
                 (host / "tests" / (prefix + name)).mkdir()
             oracle = subprocess.check_output(["node", fixture / "oracle.mjs"], text=True)
             (host / "tests" / (prefix + "oracle.txt")).write_text(oracle, encoding="utf-8")
+        compile_ir_bundle(make_capability_ir(), output_dir=host / "cap_env").write()
+        (host / "tests" / "cap_env").mkdir()
         subprocess.run(
             ["cargo", "test", *(["--offline"] if args.offline else []), "--", "--test-threads=1"],
             cwd=host, check=True,
