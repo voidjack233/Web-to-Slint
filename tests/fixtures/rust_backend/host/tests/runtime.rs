@@ -381,3 +381,252 @@ mod ops_bundle {
 
     use super::*;
 }
+
+macro_rules! check_reducer_application {
+    () => {{
+        i_slint_backend_testing::init_no_event_loop();
+        let app = ui::App::new().unwrap();
+        assert!(!app.get_w2s_snapshot().ready);
+        generated::attach(&app).unwrap();
+        assert!(generated::attach(&app).is_err());
+        app.window().set_size(PhysicalSize::new(900, 900));
+        app.show().unwrap();
+
+        let element = |label: &str| {
+            ElementHandle::find_by_accessible_label(&app, label)
+                .next()
+                .unwrap_or_else(|| panic!("no native element labelled {label:?}"))
+        };
+        let mut oracle = include_str!("reducer_oracle.txt").lines();
+        for action in [
+            None,
+            Some("Inc twice"),
+            Some("Double snap"),
+            Some("Add null note"),
+            Some("Child add"),
+            Some("Child blank"),
+            Some("Add sub"),
+            Some("Toggle sub"),
+            Some("Delete sub"),
+            Some("Toggle filter"),
+            Some("Set note"),
+            Some("Clear note"),
+            Some("Unknown"),
+            Some("Overflow"),
+            Some("Toggle 1"),
+            Some("Toggle filter"),
+            Some("Remove 2"),
+            Some("Child step +3"),
+            Some("Child step reset"),
+            Some("Reset"),
+        ] {
+            let previous = app.get_w2s_snapshot();
+            if let Some(button) = action {
+                element(button).mock_single_click(PointerEventButton::Left);
+                mock_elapsed_time(Duration::ZERO);
+            }
+            let view = app.get_w2s_snapshot();
+            assert!(view.ready);
+            assert_eq!(view.count as usize, view.rows.row_count());
+            assert_eq!(view.empty, view.count == 0);
+            let rows_changed = previous.rows != view.rows;
+            let expect_rows_changed = matches!(
+                action,
+                Some(
+                    "Add null note"
+                        | "Child add"
+                        | "Add sub"
+                        | "Toggle sub"
+                        | "Delete sub"
+                        | "Toggle filter"
+                        | "Toggle 1"
+                        | "Remove 2"
+                        | "Reset"
+                )
+            );
+            assert_eq!(
+                rows_changed, expect_rows_changed,
+                "model invalidation mismatch after {action:?}"
+            );
+
+            let ws = &view.value_0;
+            let step = &view.value_1;
+            let note = if ws.note.0 == 2 {
+                ws.note.1.to_string()
+            } else {
+                assert_eq!(ws.note.0, 1);
+                "NULL".to_string()
+            };
+            let last = match ws.last_note.0 {
+                0 => "UNDEF".to_string(),
+                1 => "NULL".to_string(),
+                2 => ws.last_note.1.to_string(),
+                other => panic!("unexpected nullable tag {other}"),
+            };
+            let visible = view
+                .rows
+                .iter()
+                .map(|row| format!("{}:{}:{}:{}", row.id, row.title, row.done, row.sub_count))
+                .collect::<Vec<_>>()
+                .join(",");
+            let actual = format!(
+                "{}|{}|{}|{}|{}|{}|{visible}",
+                ws.count, step.step, view.scan_1, view.derived_1, note, last
+            );
+            assert_eq!(
+                actual,
+                oracle.next().expect("JavaScript reducer reference revision"),
+                "state mismatch after {action:?}"
+            );
+
+            // Verify visible native UI text bindings reflect the committed snapshot.
+            element(&format!("Count {}", ws.count));
+            element(&format!("Step {}", step.step));
+            element(&format!("Done {}", view.scan_1));
+            element(&format!("Summary {}", view.derived_1));
+        }
+        assert_eq!(oracle.next(), None);
+
+        // UI-local Slint state toggles independently without invalidating Rust models.
+        let before_panel = app.get_w2s_snapshot();
+        assert!(ElementHandle::find_by_accessible_label(&app, "Panel open").next().is_none());
+        element("Toggle panel").mock_single_click(PointerEventButton::Left);
+        mock_elapsed_time(Duration::ZERO);
+        element("Panel open");
+        assert!(before_panel.rows == app.get_w2s_snapshot().rows);
+
+        // Independent application instances do not share reducer state.
+        let second = ui::App::new().unwrap();
+        generated::attach(&second).unwrap();
+        assert_eq!(second.get_w2s_snapshot().value_0.count, 10);
+        assert_eq!(app.get_w2s_snapshot().value_0.count, 5);
+        element("Inc twice").mock_single_click(PointerEventButton::Left);
+        mock_elapsed_time(Duration::ZERO);
+        assert_eq!(app.get_w2s_snapshot().value_0.count, 7);
+        assert_eq!(second.get_w2s_snapshot().value_0.count, 10);
+
+        let weak = app.as_weak();
+        app.hide().unwrap();
+        drop(app);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(second.get_w2s_snapshot().value_0.count, 10);
+    }};
+}
+
+mod reducer_source {
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/reducer_source.rs"));
+    }
+    #[path = "../../reducer_source/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn runs_reducer_tsx() {
+        check_reducer_application!();
+    }
+
+    use super::*;
+}
+
+mod reducer_bundle {
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/reducer_bundle.rs"));
+    }
+    #[path = "../../reducer_bundle/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn runs_reducer_bundle() {
+        check_reducer_application!();
+    }
+
+    use super::*;
+}
+
+macro_rules! check_semantics_application {
+    () => {{
+        i_slint_backend_testing::init_no_event_loop();
+        let app = ui::App::new().unwrap();
+        generated::attach(&app).unwrap();
+        app.window().set_size(PhysicalSize::new(900, 900));
+        app.show().unwrap();
+
+        let element = |label: &str| {
+            ElementHandle::find_by_accessible_label(&app, label)
+                .next()
+                .unwrap_or_else(|| panic!("no native element labelled {label:?}"))
+        };
+        let mut oracle = include_str!("sem_oracle.txt").lines();
+        for action in [
+            None,
+            Some("Rem -7 3"),
+            Some("Rem 7 -3"),
+            Some("Rem min -1"),
+            Some("Rem zero"),
+            Some("Abs -5"),
+            Some("Abs min"),
+            Some("Text greek"),
+            Some("Text turkish"),
+            Some("Text trim ws"),
+            Some("Text trim keep"),
+            Some("Text dollar"),
+            Some("Text match"),
+            Some("Text bad empty"),
+            Some("Meta tag"),
+            Some("Meta toggle"),
+            Some("Note null"),
+            Some("Note hi"),
+            Some("Note undef"),
+            Some("Use alt"),
+            Some("Set branch"),
+            Some("Unrelated"),
+        ] {
+            if let Some(button) = action {
+                element(button).mock_single_click(PointerEventButton::Left);
+                mock_elapsed_time(Duration::ZERO);
+            }
+            let view = app.get_w2s_snapshot();
+            let ws = &view.value_0;
+            let actual = format!(
+                "{}::{}::{}::{}::{}::{}",
+                ws.num, ws.unrelated, view.derived_2, view.derived_3, view.derived_4, view.derived_1
+            );
+            assert_eq!(
+                actual,
+                oracle.next().expect("JS semantics reference revision"),
+                "semantics mismatch after {action:?}"
+            );
+        }
+        assert_eq!(oracle.next(), None);
+    }};
+}
+
+mod sem_source {
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/sem_source.rs"));
+    }
+    #[path = "../../sem_source/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn runs_semantics_tsx() {
+        check_semantics_application!();
+    }
+
+    use super::*;
+}
+
+mod sem_bundle {
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/sem_bundle.rs"));
+    }
+    #[path = "../../sem_bundle/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn runs_semantics_bundle() {
+        check_semantics_application!();
+    }
+
+    use super::*;
+}

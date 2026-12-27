@@ -95,7 +95,13 @@ class Closure:
     move: bool = False
 
 
-Expr = Name | Literal | Field | Index | Call | Method | Unary | Binary | Choose | StructValue | Vector | TupleValue | Try | Closure
+@dataclass(frozen=True)
+class Block:
+    stmts: tuple[Stmt, ...]
+    tail: Expr | None = None
+
+
+Expr = Name | Literal | Field | Index | Call | Method | Unary | Binary | Choose | StructValue | Vector | TupleValue | Try | Closure | Block
 
 
 @dataclass(frozen=True)
@@ -199,6 +205,15 @@ class Constant:
 
 
 @dataclass(frozen=True)
+class Enum:
+    name: str
+    variants: tuple[tuple[str, Type | None], ...]
+    derives: tuple[str, ...] = ()
+    visibility: str = ""
+    generics: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Module:
-    items: tuple[Function | Struct | Impl | TypeAlias | Constant, ...]
+    items: tuple[Function | Struct | Enum | Impl | TypeAlias | Constant, ...]
     imports: tuple[str, ...] = ()

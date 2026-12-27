@@ -6,19 +6,20 @@ from collections import defaultdict
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Callable
 
-from ..ir import IRExpr, IRType, IRVarRefExpr
+from ..ir import IRExpr, IRLiteralExpr, IRType, IRVarRefExpr
 from ..javascript.expression_lowerer import JSLoweringEnv, contains_unsupported, lower_js_expr
 from ..javascript.function_lowerer import FunctionCompiler
 from ..javascript.script_ast import (
     JSArrayLiteral, JSArrowFunc, JSBinaryExpr, JSCallExpr, JSDestructVarDecl, JSFuncDecl,
-    JSIdent, JSIfStmt, JSLiteral, JSMemberExpr, JSReturnStmt, JSSpreadElement, JSVarDecl, SourceSpan,
-    static_member_key,
+    JSIdent, JSIfStmt, JSLiteral, JSMemberExpr, JSObjectLiteral, JSReturnStmt, JSSpreadElement,
+    JSVarDecl, SourceSpan, static_member_key,
 )
 from ..javascript.struct_types import StructRegistry, bind_destructuring_pattern
 from ..javascript.type_infer import unify_types
 from .effect_model import effect_body
 from .memo_model import lower_memo
-from .react_ast import ReactAppModel, ReactComponentDef, ReactElementNode, ReactPropParam
+from .react_ast import ReactAppModel, ReactComponentDef, ReactElementNode, ReactPropParam, ReactReducerHook, ReactStateHook
+from .reducer_model import resolve_reducer_hook
 
 Key = tuple[str, str]
 Handler = JSArrowFunc | JSFuncDecl
@@ -81,13 +82,14 @@ def _merge_evidence(types: list[IRType], reg: StructRegistry, *, partial: bool =
 
 
 class _TypePass:
-    def __init__(self, model, params, registry, constants, previous, declared_callbacks):
+    def __init__(self, model, params, registry, constants, previous, declared_callbacks, *, collection_target=False):
         self.model: ReactAppModel = model
         self.params: dict[str, list[ReactPropParam]] = params
         self.reg: StructRegistry = registry
         self.constants: dict[str, Binding] = constants
         self.previous: ReactTypes = previous
         self.declared_callbacks: dict[Key, Signature] = declared_callbacks
+        self.collection_target: bool = collection_target
         self.prop_inputs: dict[Key, list[IRType]] = defaultdict(list)
         self.prop_defaults: dict[Key, IRType] = {}
         self.calls: dict[Key, list[tuple[IRType, ...]]] = defaultdict(list)
@@ -97,6 +99,7 @@ class _TypePass:
         self.required_calls: set[Key] = set()
         self.forwarded: dict[Key, set[Key]] = defaultdict(set)
         self.initializers: dict[Key, IRType] = {}
+        self.raw_initializers: dict[Key, IRType] = {}
         self.updates: dict[Key, list[IRType]] = defaultdict(list)
         self.state_hints: dict[Key, IRType] = {}
         self.active_helpers: set[str] = set()
@@ -106,8 +109,22 @@ class _TypePass:
             return IRType.unknown()
         if isinstance(expr, JSArrayLiteral) and not expr.elements and expected is None:
             return IRType.list_of(IRType.unknown())
-        node, t = lower_js_expr(expr, env, expected_type=expected, struct_hint=hint)
-        return IRType.unknown() if contains_unsupported(node) else t
+        silent_env = replace(env, diagnostics=[], seen_diagnostics=set()) if self.collection_target else env
+        node, t = lower_js_expr(expr, silent_env, expected_type=expected, struct_hint=hint)
+        if not contains_unsupported(node):
+            return t
+        if self.collection_target and isinstance(expr, JSObjectLiteral) and expected is None:
+            field_types: dict[str, IRType] = {}
+            for k, v in expr.entries:
+                if k is None or isinstance(v, JSSpreadElement):
+                    return IRType.unknown()
+                ft = self.typeof(v, silent_env, f"{hint}_{k}")
+                if ft.kind == "unknown":
+                    return IRType.unknown()
+                field_types[k] = ft
+            if field_types:
+                return IRType.struct_ref(self.reg.register_inferred(hint, field_types))
+        return IRType.unknown()
 
     def state_update(self, expr, env: JSLoweringEnv, name: str) -> IRType:
         if isinstance(expr, JSArrayLiteral):
@@ -128,6 +145,7 @@ class _TypePass:
             local_exprs=dict(self.constants), struct_registry=self.reg,
             pure_functions=FunctionCompiler(self.model.function_modules, self.reg, comp.helpers),
             module_id=comp.span.file if comp.span else self.model.entry_module,
+            collection_target=self.collection_target,
         )
         for p in self.params[comp.name]:
             key = (comp.name, p.name)
@@ -143,19 +161,45 @@ class _TypePass:
                 env.local_exprs[p.local_name] = (ref, t)
             if comp.props_object_name:
                 env.object_bindings[(comp.props_object_name, p.name)] = (ref, t)
-        hooks = iter(comp.state_hooks)
+        all_hooks = sorted(
+            [*comp.state_hooks, *(comp.reducer_hooks if self.collection_target else ())],
+            key=lambda h: _position(h.span),
+        )
+        hooks = iter(all_hooks)
         hook = next(hooks, None)
         # The separate AST lists retain source locations. Visit initializers and local
         # declarations in render order so useState can refer to earlier derived values.
         for stmt in [*comp.local_stmts, None]:
             while hook is not None and (stmt is None or _position(hook.span) <= _position(stmt.span)):
                 key = comp.name, hook.state_name
-                hint = hook.type_hint
+                hint = None
+                if isinstance(hook, ReactStateHook):
+                    hint = hook.type_hint
+                else:
+                    resolved = resolve_reducer_hook(hook, comp, self.model)
+                    if resolved is not None:
+                        _, r_fn, _ = resolved
+                        if r_fn.return_type is not None and r_fn.return_type.kind != "unknown":
+                            hint = r_fn.return_type
+                        elif r_fn.param_types and r_fn.param_types[0].kind != "unknown":
+                            hint = r_fn.param_types[0]
                 if hint is not None and self.reg.is_resolved(hint):
                     self.state_hints[key] = hint
                 t = self.typeof(hook.initial_expr, env, hook.state_name, hint if hint and self.reg.is_resolved(hint) else None)
+                if self.collection_target and isinstance(hook, ReactReducerHook):
+                    if t.kind == "unknown" and isinstance(hook.initial_expr, JSCallExpr):
+                        t = self._probe_lazy_init(hook.initial_expr, hook.state_name, env)
+                        self.raw_initializers[key] = t
+                    elif hint is not None and self.reg.is_resolved(hint):
+                        raw_t = self.typeof(hook.initial_expr, env, hook.state_name, None)
+                        if raw_t.kind == "unknown" and isinstance(hook.initial_expr, JSCallExpr):
+                            raw_t = self._probe_lazy_init(hook.initial_expr, hook.state_name, env)
+                        if raw_t.kind != "unknown":
+                            self.raw_initializers[key] = raw_t
+                            t = _narrow_ts_number_hint(hint, raw_t, self.reg)
                 self.initializers[key] = t
-                state_t = self.previous.states.get(key, hint or t)
+                default_state_t = t if (self.collection_target and isinstance(hook, ReactReducerHook) and t.kind != "unknown") else (hint or t)
+                state_t = self.previous.states.get(key, default_state_t)
                 env.local_exprs[hook.state_name] = (IRVarRefExpr("state", hook.state_name), state_t)
                 hook = next(hooks, None)
             if stmt is not None:
@@ -230,7 +274,11 @@ class _TypePass:
                 forward = prop_reference(value, comp, self.params[comp.name])
                 source = (comp.name, forward) if forward is not None else None
                 setter = next((h for h in comp.state_hooks if isinstance(value, JSIdent) and h.setter_name == value.name), None)
-                if fn is not None or setter is not None or key in self.previous.callbacks or source in self.previous.callbacks:
+                reducer = (
+                    next((h for h in comp.reducer_hooks if isinstance(value, JSIdent) and h.dispatch_name == value.name), None)
+                    if self.collection_target else None
+                )
+                if fn is not None or setter is not None or reducer is not None or key in self.previous.callbacks or source in self.previous.callbacks:
                     expected = self.previous.callbacks.get(key, Signature(())).params
                     if fn is not None:
                         self.present_handlers.add(key)
@@ -246,6 +294,12 @@ class _TypePass:
                         self.connections[key].append((state,))
                         if expected:
                             self.updates[(comp.name, setter.state_name)].append(expected[0])
+                    elif reducer is not None:
+                        self.present_handlers.add(key)
+                        if expected:
+                            self.connections[key].append((expected[0],))
+                        else:
+                            self.connections[key].append((IRType.unknown(),))
                     elif source is not None:
                         self.forwarded[key].add(source)
                         self.connections[key].append(self.previous.callbacks.get(source, Signature(())).params)
@@ -307,6 +361,16 @@ class _TypePass:
                 else:
                     self.constrain_argument(arg, env.local_exprs[setter.state_name][1], env)
                     self.updates[state_key].append(self.state_update(arg, env, setter.state_name))
+            reducer = (
+                next((h for h in comp.reducer_hooks if h.dispatch_name == callee.name), None)
+                if self.collection_target else None
+            )
+            if reducer is not None and expr.args:
+                state_key = comp.name, reducer.state_name
+                resolved = resolve_reducer_hook(reducer, comp, self.model)
+                if resolved is not None and (self.collection_target or state_key not in self.state_hints):
+                    _, r_fn, owner_file = resolved
+                    self._probe_reducer_updates(state_key, reducer.state_name, r_fn, owner_file, expr.args[0], comp, env)
             fn = self.handler_value(callee, comp)
             if fn is not None and callee.name not in self.active_helpers:
                 self.active_helpers.add(callee.name)
@@ -420,10 +484,24 @@ class _TypePass:
                     result.props[key] = t
         for key, initializer in self.initializers.items():
             hint = self.state_hints.get(key)
+            candidates = [initializer, *self.updates[key]]
             if hint is not None and not (hint.kind == "float" and initializer.kind == "int"):
+                if self.collection_target:
+                    init_ev = (
+                        [self.raw_initializers[key]]
+                        if key in self.raw_initializers
+                        else ([initializer] if initializer != hint else [])
+                    )
+                    concrete, ok = _merge_evidence(
+                        init_ev + list(self.updates[key]), self.reg
+                    )
+                    if ok and concrete.kind != "unknown":
+                        narrowed = _narrow_ts_number_hint(hint, concrete, self.reg)
+                        if narrowed != hint:
+                            result.states[key] = narrowed
+                            continue
                 result.states[key] = hint
                 continue
-            candidates = [initializer, *self.updates[key]]
             if initializer.kind == "list" and not self.reg.is_resolved(initializer):
                 candidates = [t for t in candidates if t.kind == "list" and self.reg.is_resolved(t)]
                 t, ok = _merge_evidence(candidates, self.reg)
@@ -437,6 +515,115 @@ class _TypePass:
                     continue
             result.states[key] = initializer
         return result
+
+    def _probe_lazy_init(self, call: JSCallExpr, state_name: str, env: JSLoweringEnv) -> IRType:
+        """Probe a lazy useReducer initializer return shape when fields start null/undefined."""
+        silent = replace(env, diagnostics=[], seen_diagnostics=set())
+        target = silent.pure_functions.lookup(call.callee, silent) if silent.pure_functions else None
+        if target is None:
+            return IRType.unknown()
+        _, fn, _ = target
+        owner_file = fn.span.file if fn.span and fn.span.file in self.model.function_modules else env.module_id
+        i_env = replace(silent, local_exprs=dict(silent.local_exprs), module_id=owner_file)
+        for p_name, arg in zip(fn.params, call.args):
+            at = self.typeof(arg, env, p_name)
+            if at.kind != "unknown":
+                i_env.local_exprs[p_name] = (IRVarRefExpr("event", p_name), at)
+        if isinstance(fn.body, list):
+            rets = [st.value for st in fn.body if isinstance(st, JSReturnStmt) and st.value is not None]
+            if not rets:
+                return IRType.unknown()
+            merged, ok = _merge_evidence([self.typeof(v, i_env, state_name) for v in rets], self.reg)
+            return merged if ok else IRType.unknown()
+        return self.typeof(fn.body, i_env, state_name)
+
+    def _probe_reducer_updates(self, state_key, state_name, fn, owner_file, action_expr, comp, env):
+        """Extract return-type evidence from a reducer body when state has no TS annotation."""
+        from ..javascript.script_ast import JSSwitchStmt
+        comp_file = comp.span.file if comp.span else self.model.entry_module
+        r_env = replace(
+            env,
+            local_exprs=dict(env.local_exprs),
+            module_id=owner_file or comp_file,
+            diagnostics=[],
+            seen_diagnostics=set(),
+        )
+        if fn.params:
+            s_ref, s_t = env.local_exprs.get(state_name, (IRVarRefExpr("state", state_name), IRType.unknown()))
+            r_env.local_exprs[fn.params[0]] = (s_ref, s_t)
+        if isinstance(action_expr, JSObjectLiteral) and len(fn.params) >= 2 and fn.params[1]:
+            r_env.virtual_objects = set(r_env.virtual_objects) | {fn.params[1]}
+            r_env.object_bindings = dict(r_env.object_bindings)
+            for k, v in action_expr.entries:
+                if k is None or isinstance(v, JSSpreadElement):
+                    continue
+                vt = self.typeof(v, env, f"Action_{k}")
+                if vt.kind != "unknown":
+                    if isinstance(v, JSLiteral) and v.kind in ("int", "float", "string", "bool"):
+                        r_env.object_bindings[(fn.params[1], k)] = (IRLiteralExpr(v.value, vt), vt)
+                    elif vt.kind in ("null", "undefined"):
+                        r_env.object_bindings[(fn.params[1], k)] = (IRLiteralExpr(None, vt), vt)
+                    else:
+                        r_env.object_bindings[(fn.params[1], k)] = (IRVarRefExpr("event", f"a_{k}"), vt)
+        elif len(fn.params) >= 2 and fn.params[1]:
+            at = self.typeof(action_expr, env, "Action")
+            if at.kind != "unknown":
+                r_env.local_exprs[fn.params[1]] = (IRVarRefExpr("event", "a"), at)
+
+        def collect_returns(stmts, cur_env):
+            from ..javascript.expression_lowerer import _is_static_scalar, _static_strict_eq, try_eval_static
+            from .reducer_model import gather_switch_case_stmts
+
+            for idx, st in enumerate(stmts):
+                if isinstance(st, JSReturnStmt) and st.value is not None:
+                    if isinstance(st.value, JSIdent) and fn.params and st.value.name == fn.params[0]:
+                        continue
+                    rt = self.typeof(st.value, cur_env, state_name)
+                    if rt.kind != "unknown":
+                        self.updates[state_key].append(rt)
+                elif isinstance(st, JSIfStmt):
+                    collect_returns(st.consequent, cur_env)
+                    collect_returns(st.alternate, cur_env)
+                elif isinstance(st, JSSwitchStmt):
+                    disc_ok, disc_val = try_eval_static(st.discriminant, cur_env)
+                    case_statics = [
+                        try_eval_static(c.test, cur_env) if c.test is not None else (True, None)
+                        for c in st.cases
+                    ]
+                    if (
+                        disc_ok
+                        and _is_static_scalar(disc_val)
+                        and all(ok and (c.test is None or _is_static_scalar(v)) for c, (ok, v) in zip(st.cases, case_statics))
+                    ):
+                        match_idx = None
+                        default_idx = None
+                        for c_i, c in enumerate(st.cases):
+                            if c.test is None:
+                                if default_idx is None:
+                                    default_idx = c_i
+                            elif _static_strict_eq(disc_val, case_statics[c_i][1]):
+                                match_idx = c_i
+                                break
+                        chosen = match_idx if match_idx is not None else default_idx
+                        if chosen is not None:
+                            try:
+                                collect_returns(gather_switch_case_stmts(st.cases, chosen) + stmts[idx + 1:], cur_env)
+                            except Exception:
+                                pass
+                        return
+                    for c in st.cases:
+                        collect_returns(c.body, cur_env)
+                elif isinstance(st, JSVarDecl) and st.init is not None:
+                    vt = self.typeof(st.init, cur_env, st.name)
+                    if vt.kind != "unknown":
+                        cur_env = replace(cur_env, local_exprs={**cur_env.local_exprs, st.name: (IRVarRefExpr("local", st.name), vt)})
+
+        if isinstance(fn.body, list):
+            collect_returns(fn.body, r_env)
+        else:
+            rt = self.typeof(fn.body, r_env, state_name)
+            if rt.kind != "unknown":
+                self.updates[state_key].append(rt)
 
     def infer_param(self, index, calls, handlers, key, warn) -> IRType:
         actual = [args[index] if index < len(args) else IRType("undefined") for args in calls]
@@ -455,6 +642,36 @@ class _TypePass:
         return actual_t
 
 
+def _narrow_ts_number_hint(hint: IRType, concrete: IRType, reg: StructRegistry) -> IRType:
+    """Narrow TypeScript ``number`` (float) hints to ``int`` where concrete evidence is int."""
+    if hint.kind == "float" and concrete.kind == "int":
+        return IRType.int()
+    if hint.kind == "list" and concrete.kind == "list" and hint.element_type and concrete.element_type:
+        elem = _narrow_ts_number_hint(hint.element_type, concrete.element_type, reg)
+        return IRType.list_of(elem) if elem != hint.element_type else hint
+    if hint.kind == "nullable" and hint.element_type:
+        c_elem = concrete.element_type if concrete.kind == "nullable" else concrete
+        if c_elem is not None and c_elem.kind not in ("null", "undefined", "unknown"):
+            elem = _narrow_ts_number_hint(hint.element_type, c_elem, reg)
+            if elem != hint.element_type:
+                return IRType.nullable(elem, *hint.absence)
+        return hint
+    if hint.kind == concrete.kind == "struct":
+        h_st, c_st = reg.get(hint.struct_name), reg.get(concrete.struct_name)
+        if h_st is not None and c_st is not None:
+            c_map = {f.name: f.field_type for f in c_st.fields}
+            new_fields = {}
+            changed = False
+            for f in h_st.fields:
+                nf = _narrow_ts_number_hint(f.field_type, c_map[f.name], reg) if f.name in c_map else f.field_type
+                new_fields[f.name] = nf
+                if nf != f.field_type:
+                    changed = True
+            if changed:
+                return IRType.struct_ref(reg.register_inferred(h_st.name, new_fields))
+    return hint
+
+
 def _position(span: SourceSpan | None) -> tuple[int, int]:
     return (span.line, span.column) if span else (0, 0)
 
@@ -465,6 +682,8 @@ def infer_react_types(
     registry: StructRegistry,
     constants: dict[str, Binding],
     warn: Callable[[str, Key], None],
+    *,
+    collection_target: bool = False,
 ) -> ReactTypes:
     declared = {
         (name, p.name): Signature(tuple(p.callback_param_types), p.callback_return_type)
@@ -473,7 +692,7 @@ def infer_react_types(
     current = ReactTypes(callbacks=declared)
     seen: list[ReactTypes] = []
     while True:
-        analysis = _TypePass(model, params, registry, constants, current, declared)
+        analysis = _TypePass(model, params, registry, constants, current, declared, collection_target=collection_target)
         analysis.root_inputs()
         for comp in model.components.values():
             analysis.run_component(comp)

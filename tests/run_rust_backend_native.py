@@ -27,9 +27,12 @@ def main():
         (work / "node_modules").symlink_to(args.vite_node_modules.resolve(), target_is_directory=True)
         host = work / "host"
         collection_ops = work / "collection_ops"
-        for file in ("main.tsx", "index.html"):
-            shutil.copyfile(work / file, collection_ops / file)
-        for prefix, fixture in (("", work), ("ops_", collection_ops)):
+        reducer = work / "reducer"
+        semantics = work / "semantics"
+        for sub in (collection_ops, reducer, semantics):
+            for file in ("main.tsx", "index.html"):
+                shutil.copyfile(work / file, sub / file)
+        for prefix, fixture in (("", work), ("ops_", collection_ops), ("reducer_", reducer), ("sem_", semantics)):
             subprocess.run(
                 [work / "node_modules/.bin/vite", "build", "--configLoader", "native",
                  "--config", work / "vite.config.mjs"],

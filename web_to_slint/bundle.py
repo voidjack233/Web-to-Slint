@@ -139,7 +139,19 @@ def compile_bundle(
                 }
                 for c in plan.collections
             },
+            **({"derived": {
+                d.name: {
+                    "field": plan.derived_fields[d.name],
+                    "type": str(d.value_type),
+                    "dependencies": {
+                        "state": d.dependencies.state,
+                        "derived": d.dependencies.derived,
+                    },
+                }
+                for d in plan.hosted_derived
+            }} if plan.hosted_derived else {}),
         },
+        **({"reducers": [r.state_name for r in plan.reducers]} if plan.reducers else {}),
         "state_owners": plan.state_owners,
         "attachment_callback": bridge.attachment_callback,
         "callbacks": [

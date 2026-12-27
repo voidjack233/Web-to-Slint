@@ -6,6 +6,28 @@ from ..ir import (
 from . import ast as r
 
 
+def _dirty_expr(lowerer, slot, dependencies, change_flags):
+    dirty = r.Method(slot, "is_none")
+    if dependencies.state_paths:
+        seen_flags = set()
+        for state_name, path in dependencies.state_paths:
+            state_field = lowerer.states[state_name]
+            tracked = lowerer.plan.tracked_state_fields.get(state_name, ())
+            if path and path[:1] in tracked:
+                flag = lowerer.tracked_flag(state_name, path[0])
+            else:
+                flag = state_field
+            if flag not in seen_flags:
+                seen_flags.add(flag)
+                dirty = r.Binary(dirty, "||", r.Field(r.Name("changes"), flag))
+    else:
+        for name in dependencies.state:
+            dirty = r.Binary(dirty, "||", r.Field(r.Name("changes"), lowerer.states[name]))
+    for name in dependencies.derived:
+        dirty = r.Binary(dirty, "||", change_flags[name])
+    return dirty
+
+
 def lower_collections(lowerer, scope):
     """Refresh caches in dependency order and return a patch of changed results."""
     statements = []
@@ -17,11 +39,7 @@ def lower_collections(lowerer, scope):
         changed = r.Name(f"changed_{i}")
         change_flags[collection.name] = changed
         dependencies = lowerer.plan.collection_dependencies[collection.name]
-        dirty = r.Method(slot, "is_none")
-        for name in dependencies.state:
-            dirty = r.Binary(dirty, "||", r.Field(r.Name("changes"), lowerer.states[name]))
-        for name in dependencies.derived:
-            dirty = r.Binary(dirty, "||", change_flags[name])
+        dirty = _dirty_expr(lowerer, slot, dependencies, change_flags)
 
         steps, result = _lower_chain(lowerer, scope, collection)
         store = r.Assign(slot, r.Call("Some", (r.Call("Rc::new", (result,)),)))
@@ -37,17 +55,43 @@ def lower_collections(lowerer, scope):
         scope.values["derived", collection.name] = (r.Unary("*", cached), collection.value_type)
         field = lowerer.plan.collection_fields[collection.name].value.replace("-", "_")
         results.append((field, r.Choose(changed, r.Method(slot, "clone"), r.Name("None"))))
+
+    for j, item in enumerate(lowerer.plan.hosted_derived):
+        lowerer.collection_span = item.span
+        slot = r.Field(r.Name("self"), f"derived_{j}")
+        changed = r.Name(f"d_changed_{j}")
+        change_flags[item.name] = changed
+        dirty = _dirty_expr(lowerer, slot, item.dependencies, change_flags)
+        value = lowerer.value(item.expression, scope, item.value_type)
+        local = lowerer.new_local()
+        store = r.Assign(slot, r.Call("Some", (r.Call("Rc::new", (r.Name(local),)),)))
+        steps = [r.Let(local, value, lowerer.ty(item.value_type))]
+        if item.value_type.kind in ("bool", "int", "string"):
+            unequal = r.Binary(r.Method(slot, "as_deref"), "!=", r.Call("Some", (r.Unary("&", r.Name(local)),)))
+            steps.extend((r.Assign(changed, unequal), r.If(changed, (store,))))
+        else:
+            steps.extend((store, r.Assign(changed, r.Literal(True))))
+        statements.extend((r.Let(changed.path, r.Literal(False), mutable=True), r.If(dirty, tuple(steps))))
+
+        cached = r.Method(r.Method(slot, "as_deref"), "expect", (r.Literal("derived cache was initialized"),))
+        scope.values["derived", item.name] = (r.Unary("*", cached), item.value_type)
+        field = lowerer.plan.derived_fields[item.name].replace("-", "_")
+        results.append((field, r.Choose(changed, r.Method(slot, "clone"), r.Name("None"))))
+
     lowerer.collection_span = None
     return tuple(statements), tuple(results)
 
 
 def _lower_chain(lowerer, scope, collection):
     steps = []
-    if isinstance(collection.source, IRVarRefExpr):
+    if isinstance(collection.source, IRVarRefExpr) and not collection.source.field_path:
         receiver, _ = lowerer.place(collection.source, scope)
         shared = True
         if lowerer._owned_source(collection.source):
             receiver = r.Method(receiver, "as_ref")
+    elif isinstance(collection.source, IRVarRefExpr):
+        receiver, _ = lowerer.place(collection.source, scope)
+        shared = True
     else:
         receiver = r.Name(lowerer.new_local())
         steps.append(r.Let(receiver.path, lowerer.value(collection.source, scope, collection.source_type)))

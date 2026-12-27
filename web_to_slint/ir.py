@@ -224,6 +224,28 @@ class IRCallExpr:
 
 
 @dataclass
+class IRCollectionExpr:
+    """An inline materialized list or scan expression inside a function or reducer."""
+
+    source: IRExpr
+    source_type: IRType
+    fresh_source: bool
+    stages: tuple[IRCollectionStage, ...]
+
+    @property
+    def value_type(self) -> IRType:
+        return self.stages[-1].output_type
+
+
+@dataclass
+class IRListConcatExpr:
+    """Concatenation of spread lists and single elements."""
+
+    parts: list[tuple[IRExpr, bool]]
+    element_type: IRType
+
+
+@dataclass
 class IRUnsupportedExpr:
     source: str
     reason: str
@@ -236,6 +258,8 @@ IRExpr = (
     | IRAssetExpr
     | IRStructLiteralExpr
     | IRListLiteralExpr
+    | IRListConcatExpr
+    | IRCollectionExpr
     | IRVarRefExpr
     | IRIndexExpr
     | IRFieldAccessExpr
@@ -510,6 +534,14 @@ class IRComponent:
 
 
 @dataclass
+class IRReducerDecl:
+    """Declares that a root state slot is owned by a Rust-translated reducer."""
+
+    state_name: str
+    span: SourceSpan | None = None
+
+
+@dataclass
 class IRDocument:
     title: str
     root: IRNode
@@ -529,4 +561,5 @@ class IRDocument:
     property_changes: list[IRPropertyChange] = field(default_factory=list)
     deferred_init_actions: list[IRAction] = field(default_factory=list)
     collection_derivations: list[IRCollectionDerivation] = field(default_factory=list)
+    reducers: list[IRReducerDecl] = field(default_factory=list)
     source_span: SourceSpan | None = None

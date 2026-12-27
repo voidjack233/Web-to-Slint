@@ -4,8 +4,9 @@ from dataclasses import dataclass, fields, is_dataclass, replace
 
 from ..ir import (
     COLLECTION_ACCUMULATOR as ACCUMULATOR, COLLECTION_INDEX as INDEX, COLLECTION_ITEM as ITEM,
-    IRBinaryExpr, IRCallExpr, IRCollectionDerivation, IRCollectionOrder, IRCollectionStage,
-    IRLiteralExpr, IRReturnAction, IRTernaryExpr, IRType, IRUnaryExpr, IRVarRefExpr,
+    IRBinaryExpr, IRCallExpr, IRCollectionDerivation, IRCollectionExpr, IRCollectionOrder,
+    IRCollectionStage, IRListConcatExpr, IRLiteralExpr, IRReturnAction, IRTernaryExpr, IRType,
+    IRUnaryExpr, IRVarRefExpr,
 )
 from ..javascript.expression_lowerer import contains_unsupported, lower_js_expr, to_bool_expr
 from ..javascript.script_ast import (
@@ -17,6 +18,13 @@ _LIST_OPERATIONS = {"filter", "map", "sort", "toSorted", "slice"}
 _SCANS = {"find", "findIndex", "some", "every", "reduce"}
 _DEFAULT_KEYS = {"string", "int", "bool"}
 _RIGHT = "#collection-right"
+_STAGE_COUNTER = 0
+
+
+def _next_stage_name(base):
+    global _STAGE_COUNTER
+    _STAGE_COUNTER += 1
+    return f"{base}-{_STAGE_COUNTER}"
 
 
 @dataclass
@@ -65,13 +73,34 @@ def _scoped(env, bindings):
     })
 
 
+def _rename_stage_refs(value, mapping):
+    if isinstance(value, IRVarRefExpr) and value.scope == "local" and value.name in mapping:
+        return replace(value, name=mapping[value.name])
+    if isinstance(value, list):
+        return [_rename_stage_refs(item, mapping) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_rename_stage_refs(item, mapping) for item in value)
+    if isinstance(value, dict):
+        return {k: _rename_stage_refs(v, mapping) for k, v in value.items()}
+    if is_dataclass(value) and not isinstance(value, IRType):
+        return replace(value, **{f.name: _rename_stage_refs(getattr(value, f.name), mapping) for f in fields(value)})
+    return value
+
+
 def _callback(call, env, bindings):
     fn = env.pure_functions.lookup(call.args[0], env)
     if fn is None or fn[1].variadic or len(fn[1].params) > len(bindings):
         return None
-    args = [JSIdent(name, call.span) for name, _ in bindings[:len(fn[1].params)]]
-    result = env.pure_functions.call(JSCallExpr(call.args[0], args, call.span), env, None)
-    return result if result is not None and not contains_unsupported(result[0]) else None
+    # Give nested stages distinct placeholder names so FunctionCompiler never
+    # conflates an inner callback's element/index with an enclosing stage's.
+    fresh_bindings = [(_next_stage_name(name), t) for name, t in bindings]
+    back_map = {fresh: orig for (fresh, _), (orig, _) in zip(fresh_bindings, bindings)}
+    scoped = _scoped(env, fresh_bindings)
+    args = [JSIdent(name, call.span) for name, _ in fresh_bindings[:len(fn[1].params)]]
+    result = env.pure_functions.call(JSCallExpr(call.args[0], args, call.span), scoped, None)
+    if result is None or contains_unsupported(result[0]):
+        return None
+    return _rename_stage_refs(result[0], back_map), result[1]
 
 
 def _ordering(call, env, item_type):
@@ -169,29 +198,52 @@ def _ordering(call, env, item_type):
     return IRCollectionOrder(path, key, descending)
 
 
-def lower_collection(name, candidate, env, issue):
-    span = candidate.calls[-1].span
+def lower_collection_stages(
+    source_expr,
+    calls,
+    env,
+    *,
+    label,
+    span,
+    allow_expr_source=False,
+    reducer_states=frozenset(),
+    fresh_override=None,
+):
+    """Lower a pipeline of collection method calls into typed IR stages."""
     env = replace(env, collection_target=True)
 
     def fail(message, location=span):
-        env.diag("warning", f"collection '{name}': {message}", location)
+        env.diag("warning", f"{label}: {message}", location)
         return None
 
-    if issue:
-        return fail(issue)
-    source_expr = candidate.source
     fresh = isinstance(source_expr, JSArrayLiteral)
     if fresh and len(source_expr.elements) == 1 and isinstance(source_expr.elements[0], JSSpreadElement):
         source_expr = source_expr.elements[0].argument
     source, t = lower_js_expr(source_expr, env)
-    if (contains_unsupported(source) or t.kind != "list" or t.element_type is None
-            or not (isinstance(source, IRVarRefExpr) and source.scope in ("state", "derived") and not source.field_path
-                    or isinstance(source_expr, JSArrayLiteral))):
-        return fail("requires a typed root useState collection, earlier materialized list, or dense array literal")
+    if isinstance(source, IRListConcatExpr):
+        fresh = True
+    if fresh_override is not None:
+        fresh = fresh_override
+    if contains_unsupported(source) or t.kind != "list" or t.element_type is None:
+        return fail("requires a typed list source")
+    if not allow_expr_source:
+        is_valid_root = (
+            (
+                isinstance(source, IRVarRefExpr)
+                and source.scope in ("state", "derived")
+                and (not source.field_path or (source.scope == "state" and source.name in reducer_states))
+            )
+            or isinstance(source_expr, JSArrayLiteral)
+            or isinstance(source, IRListConcatExpr)
+        )
+        if not is_valid_root:
+            return fail("requires a typed root useState collection, earlier materialized list, or dense array literal")
+
     source_type = t
+    allowed_types = _DEFAULT_KEYS | ({"struct", "nullable", "list"} if allow_expr_source else {"struct"})
     stages = []
     owned_temp = fresh
-    for call in candidate.calls:
+    for call in calls:
         op = call.callee.prop
         if t.kind != "list":
             return fail(f".{op}() cannot follow a scalar scan", call.span)
@@ -213,15 +265,15 @@ def lower_collection(name, candidate, env, issue):
             bindings = [(ITEM, element), (INDEX, IRType.int())]
             if op == "reduce":
                 initial, accumulator_type = lower_js_expr(call.args[1], env)
-                if contains_unsupported(initial) or accumulator_type.kind not in _DEFAULT_KEYS | {"struct"}:
+                if contains_unsupported(initial) or accumulator_type.kind not in allowed_types:
                     return fail(".reduce() needs a typed primitive or structured initializer", call.span)
                 bindings.insert(0, (ACCUMULATOR, accumulator_type))
-            result = _callback(call, _scoped(env, bindings), bindings)
+            result = _callback(call, env, bindings)
             if result is None:
                 return fail(f".{op}() needs a pure callback; the original array argument is unsupported", call.span)
             expression, result_type = result
             if op == "map":
-                if result_type.kind not in _DEFAULT_KEYS | {"struct"}:
+                if result_type.kind not in allowed_types:
                     return fail(".map() requires a structured or primitive projection", call.span)
                 t = IRType.list_of(result_type)
             elif op == "reduce":
@@ -238,15 +290,46 @@ def lower_collection(name, candidate, env, issue):
                 }[op]
         stages.append(IRCollectionStage(op, element, t, expression, initial, ordering))
         owned_temp = t.kind == "list"
+    return source, source_type, fresh, tuple(stages), t
+
+
+def lower_collection_expr(source_expr, calls, env, *, expected_type=None):
+    """Lower an inline collection pipeline expression into an IRCollectionExpr."""
+    del expected_type
+    span = calls[-1].span
+    lowered = lower_collection_stages(
+        source_expr, calls, env, label="collection expression", span=span, allow_expr_source=True,
+    )
+    if lowered is None:
+        return None
+    source, source_type, fresh, stages, out_type = lowered
+    return IRCollectionExpr(source, source_type, fresh, stages), out_type
+
+
+def lower_collection(name, candidate, env, issue, *, reducer_states=frozenset()):
+    span = candidate.calls[-1].span
+    if issue:
+        env.diag("warning", f"collection '{name}': {issue}", span)
+        return None
+    lowered = lower_collection_stages(
+        candidate.source, candidate.calls, env,
+        label=f"collection '{name}'", span=span,
+        allow_expr_source=False, reducer_states=reducer_states,
+    )
+    if lowered is None:
+        return None
+    source, source_type, fresh, stages, _ = lowered
 
     dependencies = None
     if candidate.memo and len(candidate.memo.args) != 1:
         if len(candidate.memo.args) != 2 or not isinstance(candidate.memo.args[1], JSArrayLiteral):
-            return fail("collection useMemo dependencies must be an inline array")
+            env.diag("warning", f"collection '{name}': collection useMemo dependencies must be an inline array", span)
+            return None
         dependencies = []
         for dependency in candidate.memo.args[1].elements:
             value, _ = lower_js_expr(dependency, env)
             if contains_unsupported(value):
-                return fail("unresolved collection useMemo dependency", dependency.span)
+                env.diag("warning", f"collection '{name}': unresolved collection useMemo dependency", dependency.span)
+                return None
             dependencies.append(value)
-    return IRCollectionDerivation(name, source, source_type, fresh, tuple(stages), dependencies, span)
+    return IRCollectionDerivation(name, source, source_type, fresh, stages, dependencies, span)

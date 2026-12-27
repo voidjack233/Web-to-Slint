@@ -10,7 +10,7 @@ from ..ir import (
     IRTernaryExpr, IRType, IRUnsupportedExpr, IRVarRefExpr,
 )
 from .expression_lowerer import (
-    JSLoweringEnv, _ternary_scopes, contains_unsupported,
+    JSLoweringEnv, _is_static_scalar, _static_strict_eq, _ternary_scopes, contains_unsupported,
     is_static_truthy, lower_js_condition, lower_js_expr, try_eval_static,
 )
 from .module_scope import Function, ModuleScope, resolve_binding
@@ -18,7 +18,8 @@ from .function_reads import scalar_reader
 from .script_ast import (
     JS_UNDEFINED, JSArrayPattern, JSArrowFunc, JSBinaryExpr, JSCallExpr, JSDestructVarDecl, JSExpr,
     JSExprStmt, JSFuncDecl, JSIdent, JSIfStmt, JSLiteral, JSMemberExpr, JSObjectLiteral, JSObjectPattern,
-    JSReturnStmt, JSStmt, JSUnaryExpr, JSUnsupportedStmt, JSVarDecl, SourceSpan, pattern_names, static_member_key,
+    JSReturnStmt, JSSpreadElement, JSStmt, JSSwitchStmt, JSUnaryExpr, JSUnsupportedStmt, JSVarDecl,
+    SourceSpan, pattern_names, static_member_key,
 )
 from .struct_types import StructRegistry, coerce_value, field_expr, nullable_value
 from .type_infer import unify_types
@@ -384,6 +385,253 @@ class FunctionCompiler:
         self.specializations[key] = (result, captured_args)
         return result
 
+    def call_reducer(
+        self,
+        name: str,
+        fn: Function,
+        owner_file: str | None,
+        state_ir: IRExpr,
+        state_t: IRType,
+        action_expr: JSExpr,
+        caller: JSLoweringEnv,
+        span: SourceSpan,
+        *,
+        closure: FunctionFrame | None = None,
+        expected: IRType | None = None,
+    ) -> Binding:
+        """Specialize a reducer call for a concrete action expression."""
+        if id(fn) in self.active_functions:
+            caller.diag("warning", f"recursive call to reducer '{name}()' is unsupported", span)
+            return self._unsupported(name, "recursive reducer")
+        if fn.variadic or not (1 <= len(fn.params) <= 2):
+            caller.diag("warning", f"could not translate reducer '{name}()': reducer must accept (state, action)", span)
+            return self._unsupported(name, "invalid reducer signature")
+        try:
+            self.active_functions.add(id(fn))
+            try:
+                return self._lower_reducer_call(
+                    name, fn, owner_file, state_ir, state_t, action_expr, caller, span, closure, expected
+                )
+            finally:
+                self.active_functions.remove(id(fn))
+        except _UnsupportedFunction as exc:
+            caller.diag("warning", f"could not translate reducer '{name}()': {exc}", span)
+            return self._unsupported(name, str(exc))
+
+    def _lower_reducer_call(
+        self,
+        name: str,
+        fn: Function,
+        owner_file: str | None,
+        state_ir: IRExpr,
+        state_t: IRType,
+        action_expr: JSExpr,
+        caller: JSLoweringEnv,
+        span: SourceSpan,
+        closure: FunctionFrame | None,
+        expected: IRType | None,
+    ) -> Binding:
+        for expr, t in [*caller.local_exprs.values(), *caller.object_bindings.values()]:
+            self._reference(expr, t)
+        if not self.registry.is_resolved(state_t):
+            self._fail(caller, span, f"unresolved reducer state type '{state_t}'")
+
+        target_module = owner_file if owner_file in self.modules else (
+            fn.span.file if fn.span and fn.span.file in self.modules else caller.module_id or ""
+        )
+        env = self._module_env(caller, target_module)
+        captures = ()
+        if closure is not None:
+            env = replace(
+                env,
+                local_exprs=dict(closure.env.local_exprs),
+                object_bindings=dict(closure.env.object_bindings),
+                static_values=dict(closure.env.static_values),
+                unsupported_locals=set(closure.env.unsupported_locals),
+            )
+            captures = (
+                repr(sorted(env.local_exprs.items())),
+                repr(sorted(env.object_bindings.items())),
+                repr(sorted(env.static_values.items())),
+                frozenset(env.unsupported_locals),
+                tuple(sorted((k, id(f)) for k, (f, _) in closure.functions.items())),
+            )
+        frame = FunctionFrame(env, dict(closure.functions) if closure is not None else {})
+        env.function_frame = frame
+
+        # Evaluate action expression (object literal vs whole value) in caller's render-snapshot env.
+        is_obj_action = isinstance(action_expr, JSObjectLiteral)
+        action_fields: dict[str, tuple[IRExpr, IRType, object]] = {}
+        whole_action: tuple[IRExpr, IRType, object] | None = None
+        if is_obj_action:
+            for k, v_expr in action_expr.entries:
+                if k is None or isinstance(v_expr, JSSpreadElement):
+                    self._fail(caller, action_expr.span, "unsupported action expression (spread or computed key)")
+                if isinstance(v_expr, JSObjectLiteral) and not v_expr.entries:
+                    self._fail(caller, v_expr.span, "empty object literal in action payload requires an explicit type")
+                val, vt = lower_js_expr(v_expr, caller, struct_hint=f"Action_{k}")
+                if contains_unsupported(val):
+                    self._fail(caller, v_expr.span, f"action field '{k}' cannot be evaluated as a pure value")
+                known, st_val = try_eval_static(v_expr, caller)
+                action_fields[k] = (val, vt, st_val if known else _static_ir(val))
+            action_key = (
+                "obj",
+                tuple(sorted((k, t, repr(st)) for k, (_, t, st) in action_fields.items())),
+            )
+        else:
+            val, vt = lower_js_expr(action_expr, caller, struct_hint="Action")
+            if contains_unsupported(val):
+                self._fail(caller, action_expr.span, "unsupported action expression")
+            known, st_val = try_eval_static(action_expr, caller)
+            whole_action = (val, vt, st_val if known else _static_ir(val))
+            action_key = ("val", vt, repr(whole_action[2]))
+
+        key = (id(fn), "reducer", state_t, captures, action_key, expected, env.collection_target)
+        cached = self.specializations.get(key)
+        if cached is not None:
+            result, captured_args = cached
+            if isinstance(result[0], IRCallExpr):
+                runtime_args = self._reducer_runtime_args(is_obj_action, action_fields, whole_action)
+                return IRCallExpr(result[0].callee, [state_ir, *runtime_args, *captured_args]), result[1]
+            return result
+
+        body = _FunctionBody()
+        params: list[tuple[str, IRType]] = []
+        explicit_args: list[IRExpr] = []
+        actions: list[IRAction] = []
+        patterns = dict(fn.param_patterns)
+        names = set(fn.params)
+        for pattern in patterns.values():
+            names.update(pattern_names(pattern))
+        env.unsupported_locals.update(names)
+        for param in names:
+            env.local_exprs.pop(param, None)
+            env.static_values.pop(param, None)
+
+        # Param 0: state
+        state_param_id = self._name("state")
+        params.append((state_param_id, state_t))
+        explicit_args.append(state_ir)
+        state_ref = IRVarRefExpr("event", state_param_id)
+        body.bindings[("event", state_param_id)] = state_t
+        self.references[("event", state_param_id)] = state_t
+        if 0 in patterns:
+            self._bind_pattern(patterns[0], state_ref, state_t, _NOT_STATIC, env, actions, body)
+        elif fn.params[0]:
+            self._bind(fn.params[0], state_ref, state_t, _NOT_STATIC, env, actions, body, store=False)
+
+        # Param 1: action
+        if len(fn.params) >= 2:
+            if is_obj_action:
+                # Build bindings for each action field: static scalars/nullish inline so
+                # switch/if discriminants fold; dynamic values become typed parameters.
+                obj_bindings: dict[str, tuple[IRExpr, IRType]] = {}
+                obj_statics: dict[str, object] = {}
+                for k in sorted(action_fields):
+                    f_val, f_t, f_st = action_fields[k]
+                    if f_t.kind in ("null", "undefined"):
+                        obj_bindings[k] = (IRLiteralExpr(None, f_t), f_t)
+                        obj_statics[k] = None if f_t.kind == "null" else JS_UNDEFINED
+                    elif f_st is not _NOT_STATIC and isinstance(f_st, (bool, int, float, str)):
+                        ir_lit = IRLiteralExpr(f_st, f_t)
+                        obj_bindings[k] = (ir_lit, f_t)
+                        obj_statics[k] = f_st
+                    else:
+                        if not self.registry.is_resolved(f_t):
+                            self._fail(caller, span, f"unresolved type for action field '{k}'")
+                        p_id = self._name(f"action-{k}")
+                        params.append((p_id, f_t))
+                        explicit_args.append(f_val)
+                        p_ref = IRVarRefExpr("event", p_id)
+                        body.bindings[("event", p_id)] = f_t
+                        self.references[("event", p_id)] = f_t
+                        obj_bindings[k] = (p_ref, f_t)
+                        obj_statics[k] = _NOT_STATIC
+                if 1 in patterns:
+                    pat = patterns[1]
+                    if not isinstance(pat, JSObjectPattern):
+                        self._fail(caller, span, "unsupported action parameter pattern")
+                    self._bind_virtual_object_pattern(pat, obj_bindings, obj_statics, env, actions, body)
+                elif fn.params[1]:
+                    act_ident = fn.params[1]
+                    env.virtual_objects.add(act_ident)
+                    env.unsupported_locals.discard(act_ident)
+                    for k, binding in obj_bindings.items():
+                        env.object_bindings[(act_ident, k)] = binding
+            else:
+                assert whole_action is not None
+                a_val, a_t, a_st = whole_action
+                if a_t.kind not in ("null", "undefined"):
+                    if not self.registry.is_resolved(a_t):
+                        self._fail(caller, span, "unresolved type for action argument")
+                    p_id = self._name("action")
+                    params.append((p_id, a_t))
+                    explicit_args.append(a_val)
+                    a_ref: IRExpr = IRVarRefExpr("event", p_id)
+                    body.bindings[("event", p_id)] = a_t
+                    self.references[("event", p_id)] = a_t
+                else:
+                    a_ref = IRLiteralExpr(None, a_t)
+                if 1 in patterns:
+                    self._bind_pattern(patterns[1], a_ref, a_t, a_st, env, actions, body)
+                elif fn.params[1]:
+                    self._bind(fn.params[1], a_ref, a_t, a_st, env, actions, body, store=False)
+
+        context = expected or state_t
+        if isinstance(fn.body, list):
+            statements, exited = self._block(fn.body, frame, body, context, nested=False)
+            actions.extend(statements)
+            if not exited:
+                self._fail(env, span, "reducer path does not return a state")
+        else:
+            self._return(fn.body, env, actions, body, context)
+
+        return_type = context if (expected is not None and self.registry.is_resolved(expected)) else self._return_type(body, context, env, fn.span)
+        if not self.registry.is_resolved(return_type):
+            self._fail(env, fn.span, f"reducer has unresolved return type '{return_type}'")
+        for action, t in body.returns:
+            converted = coerce_value(action.value, t, return_type, self.registry)
+            if converted is None:
+                self._fail(env, fn.span, f"incompatible reducer return type '{t}', expected '{return_type}'")
+            action.value = converted
+
+        result, captured_args = self._emit(name, params, explicit_args, actions, return_type, body, env, fn.span)
+        self.specializations[key] = (result, captured_args)
+        return result
+
+    @staticmethod
+    def _reducer_runtime_args(is_obj_action, action_fields, whole_action) -> list[IRExpr]:
+        if is_obj_action:
+            out: list[IRExpr] = []
+            for k in sorted(action_fields):
+                f_val, f_t, f_st = action_fields[k]
+                if f_t.kind in ("null", "undefined"):
+                    continue
+                if f_st is not _NOT_STATIC and isinstance(f_st, (bool, int, float, str)):
+                    continue
+                out.append(f_val)
+            return out
+        assert whole_action is not None
+        a_val, a_t, _ = whole_action
+        return [] if a_t.kind in ("null", "undefined") else [a_val]
+
+    def _bind_virtual_object_pattern(self, pat: JSObjectPattern, obj_bindings, obj_statics, env, actions, body):
+        if pat.rest_name is not None:
+            self._fail(env, pat.span, "rest destructuring on action object is unsupported")
+        for entry in pat.entries:
+            sub, sub_t = obj_bindings.get(entry.key, (IRLiteralExpr(None, IRType("undefined")), IRType("undefined")))
+            sub_st = obj_statics.get(entry.key, JS_UNDEFINED)
+            if entry.default is not None:
+                if sub_st is JS_UNDEFINED:
+                    sub, sub_t = self._value(entry.default, env)
+                elif sub_st is _NOT_STATIC:
+                    sub, sub_t = self._default(sub, sub_t, entry.default, env)
+                sub_st = _static_ir(sub)
+            if entry.nested is not None:
+                self._bind_pattern(entry.nested, sub, sub_t, sub_st, env, actions, body)
+            else:
+                self._bind(entry.local_name, sub, sub_t, sub_st, env, actions, body, store=False)
+
     def once(self, value: IRExpr, t: IRType, env: JSLoweringEnv, span: SourceSpan, continuation,
              *, force: bool = False) -> Binding:
         """Consume a reusable call's result once, including inside a reactive binding."""
@@ -413,7 +661,9 @@ class FunctionCompiler:
         def lift(value):
             if isinstance(value, IRVarRefExpr):
                 binding = (value.scope, value.name)
-                if binding in body.bindings:
+                if binding in body.bindings or (value.scope == "local" and value.name in (
+                    "#collection-item", "#collection-index", "#collection-accumulator",
+                )):
                     return value
                 if binding not in self.references:
                     self._fail(env, span, f"unresolved capture '{value.name}'")
@@ -425,6 +675,8 @@ class FunctionCompiler:
                 return IRVarRefExpr("event", captures_by_ref[binding], value.field_path)
             if isinstance(value, list):
                 return [lift(item) for item in value]
+            if isinstance(value, tuple):
+                return tuple(lift(item) for item in value)
             if isinstance(value, dict):
                 return {key: lift(item) for key, item in value.items()}
             if is_dataclass(value) and not isinstance(value, IRType):
@@ -589,12 +841,78 @@ class FunctionCompiler:
                     env.static_values.pop(name, None)
                     frame.functions.pop(name, None)
 
-        for stmt in statements:
+        for idx, stmt in enumerate(statements):
+            rest = statements[idx + 1:]
             if isinstance(stmt, JSFuncDecl):
                 continue
             if isinstance(stmt, JSReturnStmt):
                 self._return(stmt.value, env, actions, body, expected)
                 return actions, True
+            if isinstance(stmt, JSSwitchStmt):
+                from ..react.reducer_model import _ReducerError, gather_switch_case_stmts
+
+                disc_ok, disc_val = try_eval_static(stmt.discriminant, env)
+                case_statics = [
+                    try_eval_static(c.test, env) if c.test is not None else (True, None)
+                    for c in stmt.cases
+                ]
+                try:
+                    if (
+                        disc_ok
+                        and _is_static_scalar(disc_val)
+                        and all(ok and (c.test is None or _is_static_scalar(v)) for c, (ok, v) in zip(stmt.cases, case_statics))
+                    ):
+                        match_idx = None
+                        default_idx = None
+                        for c_i, case in enumerate(stmt.cases):
+                            if case.test is None:
+                                if default_idx is None:
+                                    default_idx = c_i
+                            elif _static_strict_eq(disc_val, case_statics[c_i][1]):
+                                match_idx = c_i
+                                break
+                        chosen = match_idx if match_idx is not None else default_idx
+                        seq = (gather_switch_case_stmts(stmt.cases, chosen) + rest) if chosen is not None else rest
+                        branch, returns = self._branch(seq, frame, env, body, expected)
+                        actions.extend(branch)
+                        return actions, returns
+
+                    disc_ir, disc_t = self._value(stmt.discriminant, env)
+                    if disc_t.kind not in ("int", "string", "bool"):
+                        self._fail(env, stmt.span, f"switch discriminant must be int, string, or bool, got '{disc_t}'")
+                    disc_local = self._name("switch")
+                    actions.append(IRLetAction(disc_local, disc_t, disc_ir, explicit_type=True))
+                    body.bindings[("local", disc_local)] = disc_t
+                    self.references[("local", disc_local)] = disc_t
+                    disc_ref = IRVarRefExpr("local", disc_local)
+
+                    default_idx = next((i for i, c in enumerate(stmt.cases) if c.test is None), None)
+                    if default_idx is not None:
+                        fallback, fallback_ret = self._branch(
+                            gather_switch_case_stmts(stmt.cases, default_idx) + rest, frame, env, body, expected
+                        )
+                    else:
+                        fallback, fallback_ret = self._branch(rest, frame, env, body, expected)
+                    all_return = fallback_ret
+                    chain = fallback
+                    for c_i in range(len(stmt.cases) - 1, -1, -1):
+                        case = stmt.cases[c_i]
+                        if case.test is None:
+                            continue
+                        test_ir, test_t = self._value(case.test, env, disc_t)
+                        if test_t != disc_t:
+                            cond = IRLiteralExpr(False, IRType.bool())
+                        else:
+                            cond = IRBinaryExpr("==", disc_ref, test_ir)
+                        branch_acts, branch_ret = self._branch(
+                            gather_switch_case_stmts(stmt.cases, c_i) + rest, frame, env, body, expected
+                        )
+                        all_return = all_return and branch_ret
+                        chain = [IRIfAction(cond, branch_acts, chain)]
+                    actions.extend(chain)
+                    return actions, all_return
+                except _ReducerError as exc:
+                    self._fail(env, exc.span or stmt.span, exc.message)
             if isinstance(stmt, JSIfStmt):
                 known, static = try_eval_static(stmt.test, env)
                 if known:
@@ -627,6 +945,24 @@ class FunctionCompiler:
                     continue
                 if stmt.init is None:
                     self._fail(env, stmt.span, "uninitialized or reassigned function locals are unsupported")
+                if (
+                    isinstance(stmt, JSDestructVarDecl)
+                    and isinstance(stmt.init, JSIdent)
+                    and stmt.init.name in env.virtual_objects
+                    and isinstance(stmt.pattern, JSObjectPattern)
+                ):
+                    prefix = (stmt.init.name,)
+                    obj_b = {k: v for (o, k), v in env.object_bindings.items() if o == prefix[0]}
+                    obj_s = {
+                        k: (
+                            (None if vt.kind == "null" else JS_UNDEFINED)
+                            if vt.kind in ("null", "undefined")
+                            else (ve.value if isinstance(ve, IRLiteralExpr) else _NOT_STATIC)
+                        )
+                        for k, (ve, vt) in obj_b.items()
+                    }
+                    self._bind_virtual_object_pattern(stmt.pattern, obj_b, obj_s, env, actions, body)
+                    continue
                 value, t = self._value(stmt.init, env)
                 known, static = try_eval_static(stmt.init, env)
                 static_value = static if known else _static_ir(value)
@@ -648,7 +984,9 @@ class FunctionCompiler:
 
     def _branch(self, statements, frame, scope, body, expected):
         env = replace(scope, local_exprs=dict(scope.local_exprs), static_values=dict(scope.static_values),
-                      unsupported_locals=set(scope.unsupported_locals))
+                      unsupported_locals=set(scope.unsupported_locals),
+                      object_bindings=dict(scope.object_bindings),
+                      virtual_objects=set(scope.virtual_objects))
         branch = FunctionFrame(env, dict(frame.functions))
         env.function_frame = branch
         return self._block(statements, branch, body, expected, nested=True)

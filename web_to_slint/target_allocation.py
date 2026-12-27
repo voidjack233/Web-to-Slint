@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Any, Literal
 
 from .ir import (
-    Diagnostic, IRAction, IRBinaryExpr, IRCallExpr, IRCollectionDerivation,
+    Diagnostic, IRAction, IRBinaryExpr, IRCallExpr, IRCollectionDerivation, IRCollectionExpr,
     IRCollectionMutateAction, IRComponentInstance, IRDerivedDecl, IRDocument,
-    IREmitCallbackAction, IRCallbackDecl, IRFieldAccessExpr, IRIfAction,
-    IRIndexExpr, IRLiteralExpr, IRNode, IRPropDecl, IRRepeatNode, IRSetFieldAction,
-    IRSetStateAction, IRStateDecl, IRStruct, IRStructField, IRStructLiteralExpr, IRType, IRUnaryExpr, IRVarRefExpr, SourceSpan,
+    IREmitCallbackAction, IRExpr, IRCallbackDecl, IRCallbackHandler, IRFieldAccessExpr, IRIfAction,
+    IRIndexExpr, IRListConcatExpr, IRLiteralExpr, IRNode, IRPropDecl, IRReducerDecl, IRRepeatNode,
+    IRSetFieldAction, IRSetStateAction, IRStateDecl, IRStruct, IRStructField, IRStructLiteralExpr,
+    IRType, IRUnaryExpr, IRVarRefExpr, SourceSpan,
 )
 from .javascript.function_lowerer import reachable_functions
 
@@ -32,6 +33,7 @@ class EventPort:
     arguments: list[tuple[IRVarRefExpr, IRType]]
     actions: list[IRAction]
     span: SourceSpan | None = None
+    call_args: list[IRExpr] | None = None
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,16 @@ class CollectionFields:
 class CollectionDependencies:
     state: tuple[str, ...]
     derived: tuple[str, ...]
+    state_paths: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+
+@dataclass(frozen=True)
+class HostedDerived:
+    name: str
+    value_type: IRType
+    expression: IRExpr
+    dependencies: CollectionDependencies
+    span: SourceSpan | None = None
 
 
 @dataclass
@@ -62,6 +74,10 @@ class TargetPlan:
     attachment_callback: str
     scalar_fields: dict[str, str]
     events: list[EventPort]
+    reducers: list[IRReducerDecl] = field(default_factory=list)
+    hosted_derived: list[HostedDerived] = field(default_factory=list)
+    derived_fields: dict[str, str] = field(default_factory=dict)
+    tracked_state_fields: dict[str, tuple[tuple[str, ...], ...]] = field(default_factory=dict)
 
     @property
     def collection(self) -> IRCollectionDerivation:
@@ -99,11 +115,65 @@ def state_writes(actions):
     }
 
 
+def _resolve_field_path_type(base_type: IRType, path: tuple[str, ...], schemas: dict[str, IRStruct]) -> IRType | None:
+    cur = base_type
+    for field_name in path:
+        if cur.kind != "struct" or cur.struct_name not in schemas:
+            return None
+        match = next((f.field_type for f in schemas[cur.struct_name].fields if f.name == field_name), None)
+        if match is None:
+            return None
+        cur = match
+    return cur
+
+
+def _needs_rust_eval(expr, fn_map: dict[str, Any], rust_derived: set[str], seen_fns: set[str]) -> bool:
+    for item in walk(expr):
+        if isinstance(item, (IRCollectionExpr, IRListConcatExpr)):
+            return True
+        if isinstance(item, IRCallExpr):
+            if item.callee in ("str.trim", "str.utf16_len", "str.replace_all"):
+                return True
+            if item.callee in fn_map and item.callee not in seen_fns:
+                seen_fns.add(item.callee)
+                if _needs_rust_eval(fn_map[item.callee].body, fn_map, rust_derived, seen_fns):
+                    return True
+        if isinstance(item, IRVarRefExpr) and item.scope == "derived" and item.name in rust_derived:
+            return True
+    return False
+
+
+def _replace_refs(value: Any, mapping: dict[tuple[str, str, tuple[str, ...]], IRExpr]) -> Any:
+    if isinstance(value, IRVarRefExpr):
+        key = (value.scope, value.name, value.field_path)
+        if key in mapping:
+            return mapping[key]
+        base = (value.scope, value.name, ())
+        if base in mapping and isinstance(mapping[base], IRVarRefExpr):
+            repl = mapping[base]
+            return IRVarRefExpr(repl.scope, repl.name, (*repl.field_path, *value.field_path))
+        return value
+    if isinstance(value, list):
+        return [_replace_refs(item, mapping) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_replace_refs(item, mapping) for item in value)
+    if isinstance(value, dict):
+        return {k: _replace_refs(v, mapping) for k, v in value.items()}
+    if is_dataclass(value) and not isinstance(value, (IRType, Diagnostic, SourceSpan)):
+        return replace(value, **{f.name: _replace_refs(getattr(value, f.name), mapping) for f in fields(value)})
+    return value
+
+
 def allocate_targets(ir: IRDocument) -> TargetPlan:
     problems = [d for d in ir.diagnostics if d.level == "warning"]
     if problems:
         raise TargetError(problems)
-    span = ir.collection_derivations[0].span if ir.collection_derivations else ir.source_span
+    collections = ir.collection_derivations
+    reducers = ir.reducers
+    span = (
+        collections[0].span if collections
+        else (reducers[0].span if reducers else ir.source_span)
+    )
 
     def fail(message, location=None):
         location = location or span
@@ -112,36 +182,183 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
             line=location.line if location else None, column=location.column if location else None,
         )])
 
-    collections = ir.collection_derivations
-    if not collections:
-        fail("slint-rust requires a materialized collection operation in the exported root")
+    if not collections and not reducers:
+        fail("slint-rust requires a materialized collection operation or useReducer in the exported root")
     states = {s.name: s for s in ir.state}
     schemas = {s.name: s for s in ir.structs}
-    sources = frozenset(c.source.name for c in collections
-                        if isinstance(c.source, IRVarRefExpr) and c.source.scope == "state")
+    reducer_states = frozenset(r.state_name for r in reducers)
+    sources = frozenset(
+        c.source.name for c in collections
+        if isinstance(c.source, IRVarRefExpr) and c.source.scope == "state" and c.source.name not in reducer_states
+    )
 
     def supported(t, seen=frozenset()):
         if t.kind in SCALARS:
             return True
+        if t.kind in ("list", "nullable") and t.element_type is not None:
+            return supported(t.element_type, seen)
         return (
             t.kind == "struct" and t.struct_name in schemas and t.struct_name not in seen
+            and bool(schemas[t.struct_name].fields)
             and all(supported(f.field_type, seen | {t.struct_name}) for f in schemas[t.struct_name].fields)
         )
+
+    for r_decl in reducers:
+        if r_decl.state_name not in states:
+            fail(f"reducer state '{r_decl.state_name}' is missing", r_decl.span)
+        if not supported(states[r_decl.state_name].value_type):
+            fail(f"Rust reducer state '{r_decl.state_name}' uses unsupported type '{states[r_decl.state_name].value_type}'", r_decl.span)
 
     known = {c.name: c.value_type for c in collections}
     if len(known) != len(collections):
         fail("duplicate materialized collection declaration")
-    dependencies = {}
+    dependencies: dict[str, CollectionDependencies] = {}
     criteria = set()
+    tracked_fields: dict[str, set[tuple[str, ...]]] = {name: set() for name in reducer_states}
+    fn_map = {fn.name: fn for fn in ir.functions}
+
+    def collect_reads_in(items, location, *, allow_source=None):
+        reads: set[tuple[str, str]] = set()
+        read_paths: set[tuple[str, tuple[str, ...]]] = set()
+        seen_fns: set[str] = set()
+
+        def _valid_struct_field(state_name: str, field_name: str) -> bool:
+            st_t = states[state_name].value_type
+            if st_t.kind != "struct" or st_t.struct_name not in schemas:
+                return False
+            return any(f.name == field_name for f in schemas[st_t.struct_name].fields)
+
+        def param_field_uses(fn_body, param_name):
+            uses: set[tuple[str, ...]] = set()
+
+            def _walk(node):
+                if isinstance(node, IRFieldAccessExpr):
+                    chain = []
+                    cur = node
+                    while isinstance(cur, IRFieldAccessExpr):
+                        chain.append(cur.field)
+                        cur = cur.target
+                    if isinstance(cur, IRVarRefExpr) and cur.scope == "event" and cur.name == param_name:
+                        full_path = (*cur.field_path, *reversed(chain))
+                        uses.add(full_path[:1])
+                        return
+                    _walk(cur)
+                    return
+                if isinstance(node, IRVarRefExpr) and node.scope == "event" and node.name == param_name:
+                    uses.add(node.field_path[:1])
+                    return
+                if isinstance(node, dict):
+                    for ch in node.values():
+                        _walk(ch)
+                elif isinstance(node, (list, tuple)):
+                    for ch in node:
+                        _walk(ch)
+                elif is_dataclass(node) and not isinstance(node, (IRType, Diagnostic, SourceSpan)):
+                    for f in fields(node):
+                        _walk(getattr(node, f.name))
+
+            _walk(fn_body)
+            return uses
+
+        def _record_state_uses(target_state: str, uses: set[tuple[str, ...]]) -> None:
+            reads.add(("state", target_state))
+            if states[target_state].value_type.kind != "struct":
+                read_paths.add((target_state, ()))
+                return
+            for use_path in uses:
+                if use_path and _valid_struct_field(target_state, use_path[0]):
+                    prefix = use_path[:1]
+                    read_paths.add((target_state, prefix))
+                    tracked_fields[target_state].add(prefix)
+                else:
+                    read_paths.add((target_state, ()))
+
+        def visit_value(val, param_map=None):
+            if isinstance(val, IRCallExpr) and val.callee in fn_map:
+                fn = fn_map[val.callee]
+                sub_map = {}
+                for (pname, _), arg in zip(fn.params, val.args):
+                    if isinstance(arg, IRVarRefExpr) and arg.scope == "state" and arg.name in reducer_states and not arg.field_path:
+                        uses = param_field_uses(fn.body, pname)
+                        if uses:
+                            sub_map[pname] = arg.name
+                            _record_state_uses(arg.name, uses)
+                            continue
+                    if isinstance(arg, IRVarRefExpr) and arg.scope == "event" and param_map and arg.name in param_map:
+                        target_state = param_map[arg.name]
+                        sub_map[pname] = target_state
+                        uses = param_field_uses(fn.body, pname)
+                        if uses:
+                            _record_state_uses(target_state, uses)
+                        continue
+                    visit_value(arg, param_map)
+                visit_key = (val.callee, tuple(sorted(sub_map.items())))
+                if visit_key not in seen_fns:
+                    seen_fns.add(visit_key)
+                    visit_value(fn.body, sub_map)
+                return
+            if isinstance(val, IRVarRefExpr):
+                ref = val
+                if ref.scope in ("local", "const", "event"):
+                    return
+                if allow_source is not None and ref == allow_source:
+                    reads.add((ref.scope, ref.name))
+                    if ref.scope == "state":
+                        if ref.name in reducer_states and ref.field_path and _valid_struct_field(ref.name, ref.field_path[0]):
+                            prefix = ref.field_path[:1]
+                            read_paths.add((ref.name, prefix))
+                            tracked_fields[ref.name].add(prefix)
+                        else:
+                            read_paths.add((ref.name, ()))
+                    return
+                if ref.scope == "state" and ref.name in reducer_states:
+                    reads.add((ref.scope, ref.name))
+                    if ref.field_path and _valid_struct_field(ref.name, ref.field_path[0]):
+                        prefix = ref.field_path[:1]
+                        read_paths.add((ref.name, prefix))
+                        tracked_fields[ref.name].add(prefix)
+                    else:
+                        read_paths.add((ref.name, ()))
+                    return
+                if ref.scope == "state" and ref.name in states and states[ref.name].value_type.kind in SCALARS:
+                    criteria.add(ref.name)
+                    reads.add((ref.scope, ref.name))
+                    read_paths.add((ref.name, ()))
+                    return
+                if ref.scope == "derived" and ref.name in known and (
+                    known[ref.name].kind in SCALARS | {"struct", "nullable"}
+                    or allow_source is None
+                ):
+                    reads.add((ref.scope, ref.name))
+                    return
+                fail(f"collection stage capture '{ref.name}' must be scalar state, reducer state, or a scalar or structured scan", location)
+            if isinstance(val, dict):
+                for child in val.values():
+                    visit_value(child, param_map)
+            elif isinstance(val, (list, tuple)):
+                for child in val:
+                    visit_value(child, param_map)
+            elif is_dataclass(val) and not isinstance(val, (IRType, Diagnostic, SourceSpan)):
+                for f in fields(val):
+                    visit_value(getattr(val, f.name), param_map)
+
+        visit_value(items)
+        return reads, read_paths
+
     for collection in collections:
         location = collection.span
         source = collection.source
         if isinstance(source, IRVarRefExpr):
             if source.scope == "state":
-                if source.name not in states or not collection.exclusively_owned:
-                    fail(f"collection '{source.name}' must be freshly initialized and exclusively owned", location)
-                if states[source.name].value_type != collection.source_type:
-                    fail(f"collection source '{source.name}' has an incompatible state type", location)
+                if source.name in reducer_states:
+                    resolved_t = _resolve_field_path_type(states[source.name].value_type, source.field_path, schemas)
+                    if resolved_t is None or resolved_t != collection.source_type:
+                        fail(f"collection source '{source.name}' has an incompatible state type", location)
+                else:
+                    if source.name not in states or not collection.exclusively_owned:
+                        fail(f"collection '{source.name}' must be freshly initialized and exclusively owned", location)
+                    if states[source.name].value_type != collection.source_type:
+                        fail(f"collection source '{source.name}' has an incompatible state type", location)
             if source.scope == "derived" and known.get(source.name) != collection.source_type:
                 fail(f"collection '{source.name}' must be a materialized list of type '{collection.source_type}'", location)
 
@@ -150,55 +367,94 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
             payload = value_type.element_type if value_type.kind in ("list", "nullable") else value_type
             if not supported(stage.input_type) or not supported(payload):
                 fail("Rust collections require dense bool, int, string, or supported structured values", location)
-        reads = set()
-        for ref in walk((source, collection.stages)):
-            if not isinstance(ref, IRVarRefExpr) or ref.scope in ("local", "const"):
-                continue
-            if ref == source:
-                reads.add((ref.scope, ref.name))
-                continue
-            if ref.scope == "state" and ref.name in states and states[ref.name].value_type.kind in SCALARS:
-                criteria.add(ref.name)
-                reads.add((ref.scope, ref.name))
-                continue
-            if ref.scope == "derived" and ref.name in known and known[ref.name].kind in SCALARS | {"struct"}:
-                reads.add((ref.scope, ref.name))
-                continue
-            fail(f"collection stage capture '{ref.name}' must be scalar state or a scalar or structured scan", location)
+        reads, read_paths = collect_reads_in((source, collection.stages), location, allow_source=source)
         if collection.dependencies is not None:
-            deps = set()
+            deps: set[tuple[str, str]] = set()
+            dep_paths: set[tuple[str, tuple[str, ...]]] = set()
             for dependency in collection.dependencies:
                 if isinstance(dependency, IRLiteralExpr) and dependency.value_type.kind in SCALARS:
                     continue
-                if isinstance(dependency, IRVarRefExpr) and not dependency.field_path:
+                if isinstance(dependency, IRVarRefExpr):
                     if dependency.scope == "state" and dependency.name in states:
-                        if states[dependency.name].value_type.kind in SCALARS:
-                            criteria.add(dependency.name)
-                        elif dependency.name not in sources:
-                            fail("collection useMemo cannot depend on an unrelated collection", location)
+                        if dependency.name in reducer_states:
+                            deps.add((dependency.scope, dependency.name))
+                            if dependency.field_path and states[dependency.name].value_type.kind == "struct":
+                                st_t = states[dependency.name].value_type
+                                valid_f = st_t.struct_name in schemas and any(
+                                    f.name == dependency.field_path[0] for f in schemas[st_t.struct_name].fields
+                                )
+                                if valid_f:
+                                    dep_paths.add((dependency.name, dependency.field_path))
+                                    tracked_fields[dependency.name].add(dependency.field_path[:1])
+                                else:
+                                    dep_paths.add((dependency.name, ()))
+                            else:
+                                dep_paths.add((dependency.name, ()))
+                            continue
+                        if not dependency.field_path:
+                            if states[dependency.name].value_type.kind in SCALARS:
+                                criteria.add(dependency.name)
+                            elif dependency.name not in sources:
+                                fail("collection useMemo cannot depend on an unrelated collection", location)
+                            deps.add((dependency.scope, dependency.name))
+                            dep_paths.add((dependency.name, ()))
+                            continue
+                    if not dependency.field_path and dependency.scope == "derived" and dependency.name in known:
                         deps.add((dependency.scope, dependency.name))
                         continue
-                    if dependency.scope == "derived" and dependency.name in known:
-                        deps.add((dependency.scope, dependency.name))
-                        continue
-                fail("collection useMemo dependencies must be source collections, earlier results, or scalar state or literals", location)
-            if missing := reads - deps:
-                fail("collection useMemo dependency array omits " + ", ".join(sorted(name for _, name in missing)), location)
+                fail("collection useMemo dependencies must be source collections, earlier results, or scalar or reducer state or literals", location)
+            missing_names = set()
+            for scope, name in reads:
+                if scope == "derived":
+                    if (scope, name) not in deps:
+                        missing_names.add(name)
+                elif scope == "state":
+                    needed_for_state = [p for n, p in read_paths if n == name]
+                    if not needed_for_state:
+                        if (scope, name) not in deps:
+                            missing_names.add(name)
+                    else:
+                        covered = [p for n, p in dep_paths if n == name]
+                        for rp in needed_for_state:
+                            if not any(rp[:len(cp)] == cp for cp in covered):
+                                missing_names.add(".".join([name, *rp]) if rp else name)
+            if missing_names:
+                fail("collection useMemo dependency array omits " + ", ".join(sorted(missing_names)), location)
             reads.update(deps)
+            read_paths.update(dep_paths)
         dependencies[collection.name] = CollectionDependencies(
             tuple(name for name in states if ("state", name) in reads),
             tuple(name for name in known if ("derived", name) in reads),
+            tuple(sorted(read_paths)),
         )
 
-    # Source order already respects JavaScript's temporal dead zone. Validate
-    # the graph separately so target lowering always receives a checked DAG.
+    # Identify derived declarations that require Rust evaluation (e.g. inline
+    # collection pipelines, exact JS trim, UTF-16 length, or reading derived lists).
+    hosted_derived: list[HostedDerived] = []
+    hosted_derived_names: set[str] = set()
+    derived_by_name = {d.name: d for d in ir.derived}
+    for d in ir.derived:
+        if _needs_rust_eval(d.expression, fn_map, set(known) | hosted_derived_names, set()):
+            if not supported(d.value_type):
+                fail(f"Rust derived value '{d.name}' uses unsupported type '{d.value_type}'")
+            reads, read_paths = collect_reads_in(d.expression, span)
+            deps_obj = CollectionDependencies(
+                tuple(name for name in states if ("state", name) in reads),
+                tuple(name for name in [*known, *hosted_derived_names] if ("derived", name) in reads),
+                tuple(sorted(read_paths)),
+            )
+            hosted_derived.append(HostedDerived(d.name, d.value_type, d.expression, deps_obj, span))
+            hosted_derived_names.add(d.name)
+            known[d.name] = d.value_type
+
+    # Validate collection DAG order.
     by_name = {c.name: c for c in collections}
     ordered = []
     visiting = []
     visited = set()
 
     def visit(name):
-        if name in visited:
+        if name in visited or name not in by_name:
             return
         if name in visiting:
             trail = visiting[visiting.index(name):] + [name]
@@ -213,7 +469,7 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
     for collection in collections:
         visit(collection.name)
 
-    owned = sources | criteria
+    owned = sources | criteria | reducer_states
     for name in states:
         if name not in owned:
             continue
@@ -241,45 +497,149 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
         fail("effects or initialization that access Rust-owned state require hosted lifecycle scheduling")
 
     # Compiler-created scratch states travel with the transaction that uses them.
-    # Source-visible state unrelated to the collection stays in Slint.
+    # Source-visible state unrelated to the collection or reducer stays in Slint.
+    component_callbacks = {
+        (comp.name, cb.name): cb.param_types
+        for comp in ir.components for cb in comp.callbacks
+    }
     events: list[EventPort] = []
-    event_nodes: list[tuple[dict, str, EventPort]] = []
-    event_maps = [
-        (node, node.events if isinstance(node, IRNode) else node.event_handlers)
-        for node in walk(ir.root) if isinstance(node, (IRNode, IRComponentInstance))
-    ]
+    event_nodes: list[tuple[dict, str, EventPort, bool]] = []
     hosted_scratch = set()
-    for node, handlers in event_maps:
-        location = node.source_span if isinstance(node, IRNode) else None
-        for event, actions in handlers.items():
-            actions = actions if isinstance(actions, list) else actions.actions
-            writes = state_writes(actions)
-            if not writes & owned:
-                continue
-            scratch = {name for name in writes - owned if name in states and states[name].visibility == "private"}
-            if writes - owned - scratch:
-                fail("one handler cannot mix Rust state writes and independent Slint state writes", location)
-            hosted_scratch.update(scratch)
-            if not isinstance(node, IRNode) or event not in {"click", "input", "change"}:
-                fail(f"Rust transaction from '{event}' needs a supported native event signature", location)
-            arguments = {}
-            for item in walk(actions):
-                if isinstance(item, IREmitCallbackAction):
-                    fail("a Rust transaction cannot interleave an external callback with state updates", location)
-                if not isinstance(item, IRVarRefExpr):
+
+    def _infer_iterable_elem_type(iterable: IRExpr, loop_env: dict[str, IRType]) -> IRType | None:
+        if isinstance(iterable, IRVarRefExpr):
+            if iterable.scope == "state" and iterable.name in states:
+                t = _resolve_field_path_type(states[iterable.name].value_type, iterable.field_path, schemas)
+                return t.element_type if t is not None and t.kind == "list" else None
+            if iterable.scope == "derived" and iterable.name in known:
+                t = _resolve_field_path_type(known[iterable.name], iterable.field_path, schemas)
+                return t.element_type if t is not None and t.kind == "list" else None
+            if iterable.scope == "derived" and iterable.name in derived_by_name:
+                t = _resolve_field_path_type(derived_by_name[iterable.name].value_type, iterable.field_path, schemas)
+                return t.element_type if t is not None and t.kind == "list" else None
+            if iterable.scope == "loop_item" and iterable.name in loop_env:
+                t = _resolve_field_path_type(loop_env[iterable.name], iterable.field_path, schemas)
+                return t.element_type if t is not None and t.kind == "list" else None
+        return None
+
+    def _collect_event_sites(node: Any, loop_env: dict[str, IRType]):
+        if isinstance(node, IRRepeatNode):
+            elem_t = _infer_iterable_elem_type(node.iterable, loop_env)
+            inner_env = dict(loop_env)
+            if elem_t is not None:
+                inner_env[node.item_name] = elem_t
+            if node.index_name:
+                inner_env[node.index_name] = IRType.int()
+            _collect_event_sites(node.template, inner_env)
+            return
+        if isinstance(node, (IRNode, IRComponentInstance)):
+            handlers = node.events if isinstance(node, IRNode) else node.event_handlers
+            location = node.source_span if isinstance(node, IRNode) else None
+            for event, raw_handler in handlers.items():
+                is_cb_handler = isinstance(raw_handler, IRCallbackHandler)
+                actions = raw_handler.actions if is_cb_handler else raw_handler
+                writes = state_writes(actions)
+                if not writes & owned:
                     continue
-                if item.scope == "state" and item.name not in owned | scratch:
-                    fail(f"Rust transaction reads independent Slint state '{item.name}'", location)
-                if item.scope in {"derived", "prop", "loop_item", "loop_index"}:
-                    fail(f"Rust transaction cannot capture {item.scope} value '{item.name}'", location)
-                if item.scope == "event":
-                    signatures = {"input": {"value": IRType.string()}, "change": {"checked": IRType.bool()}, "click": {}}
-                    if item.name not in signatures[event] or item.field_path:
-                        fail(f"unsupported native event parameter '{item.name}'", location)
-                    arguments[item.name] = (item, signatures[event][item.name])
-            port = EventPort(f"w2s-dispatch-{len(events) + 1}", list(arguments.values()), actions, location)
-            events.append(port)
-            event_nodes.append((handlers, event, port))
+                scratch = {name for name in writes - owned if name in states and states[name].visibility == "private"}
+                if writes - owned - scratch:
+                    fail("one handler cannot mix Rust state writes and independent Slint state writes", location)
+                hosted_scratch.update(scratch)
+                if isinstance(node, IRNode) and event not in {"click", "input", "change", "submit"}:
+                    fail(f"Rust transaction from '{event}' needs a supported native event signature", location)
+                arguments: dict[tuple[str, str, tuple[str, ...]], tuple[IRVarRefExpr, IRType, IRExpr]] = {}
+                ref_rewrites: dict[tuple[str, str, tuple[str, ...]], IRExpr] = {}
+                cb_param_types = (
+                    component_callbacks.get((node.component_name, event), [])
+                    if isinstance(node, IRComponentInstance) else []
+                )
+                cb_param_map = (
+                    {nm: cb_param_types[i] for i, nm in enumerate(raw_handler.params) if i < len(cb_param_types)}
+                    if is_cb_handler else {}
+                )
+                for item in walk(actions):
+                    if isinstance(item, IREmitCallbackAction):
+                        fail("a Rust transaction cannot interleave an external callback with state updates", location)
+                    if not isinstance(item, IRVarRefExpr):
+                        continue
+                    if item.scope == "state" and item.name not in owned | scratch:
+                        if item.name not in states:
+                            fail(f"Rust transaction reads unresolved state '{item.name}'", location)
+                        if not supported(states[item.name].value_type):
+                            fail(f"Rust transaction reads independent Slint state '{item.name}'", location)
+                        key = ("state", item.name, ())
+                        if key not in arguments:
+                            cap_name = f"cap_state_{len(arguments)}"
+                            cap_ref = IRVarRefExpr("event", cap_name)
+                            arguments[key] = (cap_ref, states[item.name].value_type, IRVarRefExpr("state", item.name))
+                            ref_rewrites[key] = cap_ref
+                        continue
+                    if item.scope == "loop_item":
+                        elem_t = loop_env.get(item.name)
+                        if elem_t is None:
+                            fail(f"Rust transaction cannot capture loop_item value '{item.name}'", location)
+                        field_t = _resolve_field_path_type(elem_t, item.field_path, schemas) if item.field_path else elem_t
+                        if field_t is None or not supported(field_t):
+                            fail(f"Rust transaction cannot capture loop_item value '{item.name}'", location)
+                        key = ("loop_item", item.name, item.field_path)
+                        if key not in arguments:
+                            cap_name = f"cap_item_{len(arguments)}"
+                            cap_ref = IRVarRefExpr("event", cap_name)
+                            arguments[key] = (cap_ref, field_t, item)
+                            ref_rewrites[key] = cap_ref
+                        continue
+                    if item.scope == "loop_index":
+                        key = ("loop_index", item.name, ())
+                        if key not in arguments:
+                            cap_name = f"cap_index_{len(arguments)}"
+                            cap_ref = IRVarRefExpr("event", cap_name)
+                            arguments[key] = (cap_ref, IRType.int(), item)
+                            ref_rewrites[key] = cap_ref
+                        continue
+                    if item.scope in {"derived", "prop"}:
+                        fail(f"Rust transaction cannot capture {item.scope} value '{item.name}'", location)
+                    if item.scope == "event":
+                        if isinstance(node, IRNode):
+                            signatures = {
+                                "input": {"value": IRType.string()},
+                                "change": {"checked": IRType.bool()},
+                                "click": {},
+                                "submit": {"value": IRType.string()},
+                            }
+                            if item.name not in signatures[event] or item.field_path:
+                                fail(f"unsupported native event parameter '{item.name}'", location)
+                            ev_t = signatures[event][item.name]
+                            key = ("event", item.name, ())
+                            arguments[key] = (item, ev_t, item)
+                        else:
+                            ev_t = cb_param_map.get(item.name)
+                            if ev_t is None or not supported(ev_t):
+                                fail(f"unsupported callback event parameter '{item.name}'", location)
+                            key = ("event", item.name, ())
+                            if key not in arguments:
+                                base_ref = IRVarRefExpr("event", item.name)
+                                arguments[key] = (base_ref, ev_t, base_ref)
+                rewritten_actions = _replace_refs(actions, ref_rewrites) if ref_rewrites else actions
+                port = EventPort(
+                    f"w2s-dispatch-{len(events) + 1}",
+                    [(ref, t) for ref, t, _ in arguments.values()],
+                    rewritten_actions,
+                    location,
+                    call_args=[orig for _, _, orig in arguments.values()],
+                )
+                events.append(port)
+                event_nodes.append((handlers, event, port, is_cb_handler))
+        if isinstance(node, dict):
+            for child in node.values():
+                _collect_event_sites(child, loop_env)
+        elif isinstance(node, (list, tuple)):
+            for child in node:
+                _collect_event_sites(child, loop_env)
+        elif is_dataclass(node) and not isinstance(node, (IRType, Diagnostic, SourceSpan)):
+            for f in fields(node):
+                _collect_event_sites(getattr(node, f.name), loop_env)
+
+    _collect_event_sites(ir.root, {})
 
     # Use the existing Slint symbol allocator for final spelling. Generated source
     # names are kept distinct from source declarations even before normalization.
@@ -296,7 +656,8 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
     snapshot_name = fresh("W2sSnapshot")
     snapshot_property = fresh("w2s-snapshot")
     attachment_callback = fresh("w2s-bridge-attached")
-    scalar_fields = {s.name: f"value-{i}" for i, s in enumerate(ir.state) if s.name in criteria}
+    published_states = [s for s in ir.state if s.name in criteria or s.name in reducer_states]
+    scalar_fields = {s.name: f"value-{i}" for i, s in enumerate(published_states)}
     collection_fields = {}
     model_index = scan_index = 0
     output_fields = []
@@ -315,20 +676,31 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
             fields_for_result = CollectionFields(f"scan-{scan_index}")
             output_fields.append(IRStructField(fields_for_result.value, collection.value_type))
         collection_fields[collection.name] = fields_for_result
+    derived_fields: dict[str, str] = {}
+    for idx, item in enumerate(hosted_derived, 1):
+        field_name = f"derived-{idx}"
+        derived_fields[item.name] = field_name
+        output_fields.append(IRStructField(field_name, item.value_type))
     snapshot = IRStruct(snapshot_name, [
         IRStructField("ready", IRType.bool()), *output_fields,
         *(IRStructField(field, states[name].value_type) for name, field in scalar_fields.items()),
     ])
     ready = IRLiteralExpr(False, IRType.bool())
     snapshot_ref = IRVarRefExpr("prop", snapshot_property)
-    replacements = {}
-    for handlers, event, port in event_nodes:
+    replacements: dict[int, Any] = {}
+    for handlers, event, port, is_cb_handler in event_nodes:
         port.name = fresh(port.name)
-        replacements[id(handlers[event])] = [
+        emit_args = port.call_args if port.call_args is not None else [arg for arg, _ in port.arguments]
+        guarded = [
             IRIfAction(IRFieldAccessExpr(snapshot_ref, "ready"), [
-                IREmitCallbackAction(port.name, [arg for arg, _ in port.arguments]),
+                IREmitCallbackAction(port.name, emit_args),
             ])
         ]
+        if is_cb_handler:
+            orig_cb = handlers[event]
+            replacements[id(orig_cb)] = IRCallbackHandler(params=list(orig_cb.params), actions=guarded)
+        else:
+            replacements[id(handlers[event])] = guarded
 
     def counted_model(value):
         if isinstance(value, IRCallExpr) and value.callee == "len" and len(value.args) == 1:
@@ -340,10 +712,13 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
         return None
 
     def rewrite(value: Any):
+        if isinstance(value, IRCallbackHandler) and id(value) in replacements:
+            return replacements[id(value)]
         if isinstance(value, IRRepeatNode):
             iterable = value.iterable
             if not (isinstance(iterable, IRVarRefExpr) and iterable.scope == "derived"
-                    and not iterable.field_path and iterable.name in known and known[iterable.name].kind == "list"):
+                    and not iterable.field_path and iterable.name in collection_fields
+                    and known[iterable.name].kind == "list"):
                 iterable = rewrite(iterable)
             return replace(
                 value, iterable=iterable, template=rewrite(value.template),
@@ -364,7 +739,7 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
                 return IRVarRefExpr("prop", snapshot_property, (scalar_fields[value.name], *value.field_path))
             if value.scope == "state" and value.name in sources | hosted_scratch:
                 fail(f"Rust state '{value.name}' escapes its owning transaction or projection")
-            if value.scope == "derived" and value.name in known and known[value.name].kind == "list":
+            if value.scope == "derived" and value.name in collection_fields and known[value.name].kind == "list":
                 fail("materialized collection may only feed a repeater, its length, or another collection operation")
             return value
         if isinstance(value, list):
@@ -383,13 +758,13 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
     hosted = owned | hosted_scratch
     props = rewrite(ir.props)
     state = rewrite([s for s in ir.state if s.name not in hosted])
-    derived = rewrite(ir.derived)
+    derived = rewrite([d for d in ir.derived if d.name not in hosted_derived_names])
     root = rewrite(ir.root)
     # Drop pure functions reachable only from Rust. The original declarations stay in
     # the semantic document and are emitted by the Rust generator when needed.
     functions = rewrite(reachable_functions(ir.functions, (props, state, derived, root, lifecycle)))
     slint = replace(
-        ir, root=root, state=state, functions=functions, collection_derivations=[],
+        ir, root=root, state=state, functions=functions, collection_derivations=[], reducers=[],
         structs=[*ir.structs, snapshot],
         props=[*props, IRPropDecl(snapshot_property, IRType.struct_ref(snapshot_name),
                                  IRStructLiteralExpr(snapshot_name, {
@@ -397,9 +772,13 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
                                      **{f.empty: IRLiteralExpr(True, IRType.bool())
                                         for f in collection_fields.values() if f.empty is not None},
                                  }))],
-        derived=[*derived, *(IRDerivedDecl(
-            name, t, IRFieldAccessExpr(snapshot_ref, collection_fields[name].value),
-        ) for name, t in known.items())],
+        derived=[
+            *derived,
+            *(IRDerivedDecl(name, known[name], IRFieldAccessExpr(snapshot_ref, f.value))
+              for name, f in collection_fields.items()),
+            *(IRDerivedDecl(d.name, d.value_type, IRFieldAccessExpr(snapshot_ref, derived_fields[d.name]))
+              for d in hosted_derived),
+        ],
         callbacks=[
             *ir.callbacks, IRCallbackDecl(attachment_callback, [], IRType.bool()),
             *(IRCallbackDecl(e.name, [t for _, t in e.arguments]) for e in events),
@@ -408,5 +787,8 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
     return TargetPlan(
         ir, slint, ordered, sources, collection_fields, dependencies,
         {name: "rust" if name in hosted else "slint" for name in states},
-        [s for s in ir.state if s.name in hosted], snapshot, snapshot_property, attachment_callback, scalar_fields, events,
+        [s for s in ir.state if s.name in hosted], snapshot, snapshot_property, attachment_callback,
+        scalar_fields, events, reducers=reducers, hosted_derived=hosted_derived,
+        derived_fields=derived_fields,
+        tracked_state_fields={k: tuple(sorted(v)) for k, v in tracked_fields.items() if v},
     )

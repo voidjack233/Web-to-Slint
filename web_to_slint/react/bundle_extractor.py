@@ -911,6 +911,9 @@ def _analyze_immutability(
                 shadowed.update(statement_names(st))
             for h in item.state_hooks:
                 _visit_expr(h.initial_expr)
+            for h in item.reducer_hooks:
+                _visit_expr(h.reducer)
+                _visit_expr(h.initial_expr)
             for call in item.effect_calls:
                 if call.args:
                     _visit_expr(call.args[0])
@@ -1610,6 +1613,9 @@ def _extract_bundle_js_into_model(
     for node in app_nodes:
         if isinstance(node, ReactComponentDef):
             for h in node.state_hooks:
+                _collect_idents_in_expr(h.initial_expr, referenced)
+            for h in node.reducer_hooks:
+                _collect_idents_in_expr(h.reducer, referenced)
                 _collect_idents_in_expr(h.initial_expr, referenced)
             for call in node.effect_calls:
                 for arg in call.args:

@@ -28,6 +28,7 @@ from ..ir import (
     IRNode,
     IRPropDecl,
     IRPropertyChange,
+    IRReducerDecl,
     IRRepeatNode,
     IRSlotNode,
     IRStateDecl,
@@ -88,7 +89,7 @@ from ..javascript.type_infer import unify_types
 from ..parser import apply_css_to_ir, resolve_dynamic_classes_on_ir
 from ..registry import Registry, strategy_for_role
 from .collection_analysis import analyze_component_collection_ownership
-from .reducer_model import desugar_reducers
+from .reducer_model import desugar_reducers, resolve_reducer_hook
 from .react_ast import (
     ReactAppModel,
     ReactChild,
@@ -98,13 +99,15 @@ from .react_ast import (
     ReactExprChild,
     ReactFragmentNode,
     ReactPropParam,
+    ReactReducerHook,
+    ReactStateHook,
     ReactTextNode,
 )
 from .effect_model import lower_effects
 from .collection_derivation import collection_candidate, lower_collection
 from .memo_model import lower_memo, memo_issues, statement_names
 from .react_types import ReactTypes, infer_react_types, prop_reference
-from .state_model import HandlerBatchSummary, HandlerStateEnv, lower_react_event_handler
+from .state_model import HandlerBatchSummary, HandlerStateEnv, ReducerBinding, lower_react_event_handler
 
 _UNITLESS_CSS_PROPS = frozenset(
     {
@@ -889,6 +892,7 @@ class _ComponentLowerer:
         self.diagnostics = diagnostics
         self.materialize_collections = materialize_collections
         self.collection_derivations = []
+        self.reducer_decls: list[IRReducerDecl] = []
         self.seen_diags: set[tuple[str, str | None, int | None, int | None, str]] = set()
         self.comp_multi_cb_paths: dict[str, list[tuple[list[str], SourceSpan | None]]] = {}
 
@@ -970,6 +974,8 @@ class _ComponentLowerer:
         state_order: list[str] = []
         state_types: dict[str, IRType] = {}
         setter_to_state: dict[str, str] = {}
+        reducer_bindings: dict[str, ReducerBinding] = {}
+        reducer_states: set[str] = set()
         scratch_decls: list[IRStateDecl] = []
         scratch_counter = 0
 
@@ -1088,9 +1094,13 @@ class _ComponentLowerer:
         stmt = next(init_stmts, None)
         init_memo_env = replace(init_env, diagnostics=[], seen_diagnostics=set())
 
-        # First pass for state hooks (preserving declaration order); retry untyped `useState([])`
+        # First pass for state and reducer hooks (preserving declaration order); retry untyped `useState([])`
         # after scalar states are registered so setter payloads referencing e.g. `nextId`/`draft` infer cleanly.
-        for hook in comp.state_hooks:
+        ordered_hooks = sorted(
+            [*comp.state_hooks, *(comp.reducer_hooks if (self.materialize_collections and is_root) else ())],
+            key=lambda h: (h.span.line, h.span.column) if h.span is not None else (0, 0),
+        )
+        for hook in ordered_hooks:
             while stmt is not None and hook.span is not None and stmt.span is not None and (
                 stmt.span.line, stmt.span.column
             ) < (hook.span.line, hook.span.column):
@@ -1112,6 +1122,51 @@ class _ComponentLowerer:
                         if ok:
                             init_env.local_exprs.update({n: (e, bt) for n, e, bt, _, _ in bindings})
                 stmt = next(init_stmts, None)
+
+            if isinstance(hook, ReactReducerHook):
+                resolved = resolve_reducer_hook(hook, comp, self.model)
+                if resolved is None:
+                    self.diag("warning", f"could not resolve reducer for useReducer '{hook.state_name}' in '{comp.name}'", hook.span)
+                    continue
+                reducer_name, r_fn, owner_file = resolved
+                if r_fn.variadic or not (1 <= len(r_fn.params) <= 2):
+                    self.diag("warning", f"could not resolve reducer for useReducer '{hook.state_name}' in '{comp.name}'", hook.span)
+                    continue
+                r_hint = None
+                if r_fn.return_type is not None and r_fn.return_type.kind != "unknown":
+                    r_hint = r_fn.return_type
+                elif r_fn.param_types and r_fn.param_types[0].kind != "unknown":
+                    r_hint = r_fn.param_types[0]
+                hint = self.types.states.get((comp.name, hook.state_name), r_hint)
+                init_ir, s_type = lower_js_expr(hook.initial_expr, init_env, expected_type=hint, struct_hint=hook.state_name)
+                if hint is not None and self.struct_registry.is_resolved(hint):
+                    converted = coerce_value(init_ir, s_type, hint, self.struct_registry)
+                    if converted is not None:
+                        init_ir, s_type = converted, hint
+                    else:
+                        self.diag("warning", f"incompatible initializer for useReducer '{hook.state_name}' in '{comp.name}'", hook.span)
+                        continue
+                if contains_unsupported(init_ir) or not self.struct_registry.is_resolved(s_type):
+                    self.diag("warning", f"could not infer type for useReducer '{hook.state_name}' in '{comp.name}'", hook.span)
+                    continue
+                state_decls.append(IRStateDecl(hook.state_name, s_type, init_ir, visibility="in-out"))
+                state_order.append(hook.state_name)
+                state_types[hook.state_name] = s_type
+                reducer_states.add(hook.state_name)
+                self.reducer_decls.append(IRReducerDecl(hook.state_name, hook.span))
+                is_local = isinstance(hook.reducer, JSArrowFunc) or (
+                    isinstance(hook.reducer, JSIdent) and hook.reducer.name in comp.helpers
+                )
+                reducer_bindings[hook.dispatch_name] = ReducerBinding(
+                    state_name=hook.state_name,
+                    reducer_name=reducer_name,
+                    fn=r_fn,
+                    owner_file=owner_file,
+                    is_local=is_local,
+                    span=hook.span,
+                )
+                init_env.local_exprs[hook.state_name] = (IRVarRefExpr("state", hook.state_name), s_type)
+                continue
 
             hint = self.types.states.get((comp.name, hook.state_name), hook.type_hint)
             empty = isinstance(hook.initial_expr, JSArrayLiteral) and not hook.initial_expr.elements
@@ -1216,7 +1271,10 @@ class _ComponentLowerer:
             )
             if candidate is not None:
                 if self.materialize_collections and is_root:
-                    collection = lower_collection(st.name, candidate, js_env, invalid_memos.get(st.init.span))
+                    collection = lower_collection(
+                        st.name, candidate, js_env, invalid_memos.get(st.init.span),
+                        reducer_states=frozenset(reducer_states),
+                    )
                     if collection is not None:
                         collections.append(collection)
                         t = collection.value_type
@@ -1328,7 +1386,7 @@ class _ComponentLowerer:
             model=self.model,
             struct_registry=self.struct_registry,
         )
-        hosted_states = set()
+        hosted_states = set(reducer_states)
 
         def collect_state_reads(item):
             if isinstance(item, IRVarRefExpr) and item.scope == "state":
@@ -1356,6 +1414,8 @@ class _ComponentLowerer:
             memo_types=memo_types,
             helpers=helpers,
             alloc_scratch=_alloc_scratch,
+            reducers=reducer_bindings,
+            reducer_states=frozenset(reducer_states),
             props_object_name=comp.props_object_name,
             ownership=ownership_report,
         )
@@ -1393,6 +1453,9 @@ class _ComponentLowerer:
                         expr.span,
                     )
                     return IRUnsupportedExpr(".filter().length", "filtered length unsupported", IRType.int(), reported=True), IRType.int()
+                if isinstance(expr, JSIdent) and expr.name in reducer_bindings and expr.name not in extra_loop:
+                    self.diag("warning", f"useReducer dispatch '{expr.name}' must be called directly with one action", expr.span)
+                    return IRUnsupportedExpr(expr.name, "bare dispatch used as value", IRType.unknown(), reported=True), IRType.unknown()
                 if isinstance(expr, JSIdent) and expr.name in self.model.asset_bindings:
                     fmt = self.asset_path(self.model.asset_bindings[expr.name])
                     return IRAssetExpr(fmt), IRType.image()
@@ -1810,6 +1873,9 @@ class _ComponentLowerer:
                         elif isinstance(pv, JSIdent) and pv.name in setter_to_state:
                             arg = JSIdent("value", pv.span)
                             handler = JSArrowFunc(["value"], JSCallExpr(pv, [arg], pv.span), pv.span)
+                        elif isinstance(pv, JSIdent) and pv.name in reducer_bindings:
+                            arg = JSIdent("action", pv.span)
+                            handler = JSArrowFunc(["action"], JSCallExpr(pv, [arg], pv.span), pv.span)
                         if isinstance(handler, (JSArrowFunc, JSFuncDecl)):
                             if len(handler.params) > len(sig.params):
                                 self.diag("warning", f"handler for '{pk}' on '<{node.tag}>' requires {len(handler.params)} arguments, callback provides {len(sig.params)}", handler.span)
@@ -2256,7 +2322,8 @@ def lower_react_app_to_ir(
             )
         )
 
-    model = desugar_reducers(model, _diag)
+    skip_reducer_desugar = {model.root_component} if (materialize_collections and model.root_component) else frozenset()
+    model = desugar_reducers(model, _diag, skip_components=skip_reducer_desugar)
     struct_registry = StructRegistry(share_equivalent_models=True)
     for s_name, s_fields in model.type_aliases.items():
         struct_registry.add_named_schema(s_name, s_fields)
@@ -2285,7 +2352,7 @@ def lower_react_app_to_ir(
 
     bindings = {k: (IRVarRefExpr("const", k), t) for k, (_, _, t) in const_decls.items()}
     bindings.update({k: (IRAssetExpr(asset_path(v)), IRType.image()) for k, v in model.asset_bindings.items()})
-    types = infer_react_types(model, params, struct_registry, bindings, warn)
+    types = infer_react_types(model, params, struct_registry, bindings, warn, collection_target=materialize_collections)
     lowerer = _ComponentLowerer(
         model=model,
         registry=reg,
@@ -2359,6 +2426,7 @@ def lower_react_app_to_ir(
         public_dir=model.public_dir,
         base_url=base_url,
         collection_derivations=lowerer.collection_derivations,
+        reducers=lowerer.reducer_decls,
         source_span=model.components[model.root_component].span if model.root_component in model.components else None,
     )
 

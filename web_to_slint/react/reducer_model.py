@@ -815,17 +815,43 @@ def _rewrite_dispatch_refs(
     return walk(value)
 
 
+def gather_switch_case_stmts(cases: list[JSSwitchCase], start_idx: int) -> list[JSStmt]:
+    """Collect reachable switch statements starting at ``start_idx`` with fall-through."""
+    gathered: list[JSStmt] = []
+    for case in cases[start_idx:]:
+        done = False
+        for st in case.body:
+            if _has_nested_break([st]):
+                raise _ReducerError("nested break inside switch case is unsupported", st.span)
+            if isinstance(st, JSBreakStmt):
+                done = True
+                break
+            gathered.append(st)
+            if isinstance(st, JSReturnStmt):
+                done = True
+                break
+        if done:
+            break
+    return gathered
+
+
+has_nested_switch_break = _has_nested_break
+resolve_reducer_hook = _resolve_reducer
+
+
 def desugar_reducers(
     model: ReactAppModel,
     diag: Callable[[str, SourceSpan | None], None],
+    *,
+    skip_components: set[str] | frozenset[str] = frozenset(),
 ) -> ReactAppModel:
     """Desugar ``useReducer`` hooks across all components before type inference."""
-    if not any(comp.reducer_hooks for comp in model.components.values()):
+    if not any(comp.reducer_hooks for name, comp in model.components.items() if name not in skip_components):
         return model
 
     new_components: dict[str, ReactComponentDef] = {}
     for comp_name, comp in model.components.items():
-        if not comp.reducer_hooks:
+        if not comp.reducer_hooks or comp_name in skip_components:
             new_components[comp_name] = comp
             continue
 

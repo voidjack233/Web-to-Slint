@@ -29,19 +29,85 @@ class BridgeLowerer:
         self.fields = fields
         self.symbols, self.scope = register_document_symbols(plan.slint)
 
-    def _boundary(self, t, value):
+    def _boundary(self, t, value, *, borrowed=False):
         if t.kind == "nullable":
+            if t.absence == {"null", "undefined"}:
+                ref = value if borrowed else r.Unary("&", value)
+                return r.Choose(
+                    r.Binary(r.Method(ref, "tag"), "==", r.Literal(2)),
+                    r.TupleValue((r.Literal(2), self._boundary(t.element_type, r.Method(ref, "as_value"), borrowed=True))),
+                    r.TupleValue((r.Method(ref, "tag"), r.Call("Default::default"))),
+                )
+            absent_tag = 1 if t.absence == {"null"} else 0
             return r.Method(r.Method(value, "as_ref"), "map_or_else", (
-                r.Closure((), (r.Return(r.TupleValue((r.Literal(0), r.Call("Default::default")))),)),
+                r.Closure((), (r.Return(r.TupleValue((r.Literal(absent_tag), r.Call("Default::default")))),)),
                 r.Closure(("payload",), (r.Return(r.TupleValue((
-                    r.Literal(2), self._boundary(t.element_type, r.Unary("*", r.Name("payload"))),
+                    r.Literal(2), self._boundary(t.element_type, r.Name("payload"), borrowed=True),
                 ))),)),
             ))
+        if t.kind == "list":
+            transform = r.Closure(("row",), (r.Return(self._boundary(t.element_type, r.Name("row"), borrowed=True)),))
+            rows = r.Method(r.Method(r.Method(value, "iter"), "map", (transform,)), "collect")
+            return r.Call("slint::ModelRc::new", (r.StructValue("PublishedRows", (("rows", rows),)),))
         if t.kind == "struct":
-            return r.Call("publish_" + self.domain[t.struct_name].lower(), (r.Unary("&", value),))
+            arg = value if borrowed else r.Unary("&", value)
+            return r.Call("publish_" + self.domain[t.struct_name].lower(), (arg,))
         if t.kind == "string":
             return r.Call("slint::SharedString::from", (r.Method(value, "as_str"),))
-        return value
+        return r.Unary("*", value) if borrowed else value
+
+    def _ingress(self, t, value, *, borrowed=False):
+        if t.kind == "nullable":
+            tag = r.Field(value, "0")
+            payload = r.Field(value, "1")
+            if t.absence == {"null", "undefined"}:
+                inner = self._ingress(t.element_type, payload, borrowed=True)
+                return r.Choose(
+                    r.Binary(tag, "==", r.Literal(2)),
+                    r.Call("logic::Nullable::Value", (inner,)),
+                    r.Choose(
+                        r.Binary(tag, "==", r.Literal(1)),
+                        r.Name("logic::Nullable::Null"),
+                        r.Name("logic::Nullable::Undefined"),
+                    ),
+                )
+            inner = self._ingress(t.element_type, payload, borrowed=True)
+            return r.Choose(r.Binary(tag, "==", r.Literal(2)), r.Call("Some", (inner,)), r.Name("None"))
+        if t.kind == "list":
+            transform = r.Closure(("row",), (r.Return(self._ingress(t.element_type, r.Name("row"))),))
+            return r.Method(r.Method(r.Method(value, "iter"), "map", (transform,)), "collect")
+        if t.kind == "struct":
+            arg = value if borrowed else r.Unary("&", value)
+            return r.Call("ingest_" + self.domain[t.struct_name].lower(), (arg,))
+        if t.kind == "string":
+            return r.Method(value, "to_string")
+        return r.Unary("*", value) if borrowed else value
+
+    def _type_contains_list(self, t, seen=frozenset()):
+        if t.kind == "list":
+            return True
+        if t.kind == "nullable" and t.element_type is not None:
+            return self._type_contains_list(t.element_type, seen)
+        if t.kind == "struct" and t.struct_name in self.fields and t.struct_name not in seen:
+            return any(self._type_contains_list(ft, seen | {t.struct_name}) for _, ft in self.fields[t.struct_name].values())
+        return False
+
+    def _collect_structs(self, types):
+        ordered = []
+        seen = set()
+
+        def visit(t):
+            if t.kind in ("list", "nullable") and t.element_type is not None:
+                visit(t.element_type)
+            elif t.kind == "struct" and t.struct_name in self.domain and t.struct_name not in seen:
+                seen.add(t.struct_name)
+                for _, (_, ft) in self.fields[t.struct_name].items():
+                    visit(ft)
+                ordered.append(t.struct_name)
+
+        for t in types:
+            visit(t)
+        return ordered
 
     def _module(self, property_name, attachment_callback, event_names):
         ui_row = r.Type("T")
@@ -56,37 +122,44 @@ class BridgeLowerer:
             r.Function("model_tracker", (("&self", None),), (r.Return(r.Name("&()")),), r.Type("dyn slint::ModelTracker", reference="&")),
         ), "slint::Model", (("Data", ui_row),), ("T: Clone + 'static",))
 
+        publish_types = [
+            *(c.value_type for c in self.plan.collections),
+            *(d.value_type for d in self.plan.hosted_derived),
+            *(s.value_type for s in self.plan.hosted_state if s.name in self.plan.scalar_fields),
+        ]
+        ingress_types = [t for event in self.plan.events for _, t in event.arguments]
+        has_models = any(self._type_contains_list(t) for t in publish_types)
+        uses_model_trait = any(self._type_contains_list(t) for t in ingress_types)
+
         conversions = []
-        pending = []
-        for collection in self.plan.collections:
-            t = collection.value_type
-            payload = t.element_type if t.kind in ("list", "nullable") else t
-            if payload.kind == "struct":
-                pending.append(payload.struct_name)
-        seen = set()
-        while pending:
-            name = pending.pop()
-            if name in seen:
-                continue
-            seen.add(name)
+        for name in self._collect_structs(publish_types):
             fields = []
             for raw, (field, t) in self.fields[name].items():
                 dest = _rust_member(self.symbols.struct_fields[name][raw])
                 fields.append((dest, self._boundary(t, r.Field(r.Name("value"), field))))
-                if t.kind == "struct":
-                    pending.append(t.struct_name)
             domain_type = self.domain[name]
             ui_type = "ui::" + _rust_member(self.symbols.struct_names[name])
             conversions.append(r.Function(
                 "publish_" + domain_type.lower(), (("value", r.Type("logic::" + domain_type, reference="&")),),
                 (r.Return(r.StructValue(ui_type, tuple(fields))),), r.Type(ui_type),
             ))
+        for name in self._collect_structs(ingress_types):
+            fields = []
+            for raw, (field, t) in self.fields[name].items():
+                src = _rust_member(self.symbols.struct_fields[name][raw])
+                fields.append((field, self._ingress(t, r.Field(r.Name("value"), src))))
+            domain_type = self.domain[name]
+            ui_type = "ui::" + _rust_member(self.symbols.struct_names[name])
+            conversions.append(r.Function(
+                "ingest_" + domain_type.lower(), (("value", r.Type(ui_type, reference="&")),),
+                (r.Return(r.StructValue("logic::" + domain_type, tuple(fields))),), r.Type("logic::" + domain_type),
+            ))
+
         snapshot = r.Name("snapshot")
         prepare = [
             r.Let("snapshot", r.Method(r.Name("ui"), "get_" + property_name), mutable=True),
             r.Assign(r.Field(snapshot, "ready"), r.Literal(True)),
         ]
-        has_models = False
         for collection in self.plan.collections:
             fields = self.plan.collection_fields[collection.name]
             name = fields.value.replace("-", "_")
@@ -95,13 +168,12 @@ class BridgeLowerer:
             value = r.Name("value")
             if fields.count is None:
                 prepare.append(r.IfLet("Some(value)", projected, (
-                    r.Assign(r.Field(snapshot, name), self._boundary(t, r.Unary("*", value))),
+                    r.Assign(r.Field(snapshot, name), self._boundary(t, r.Method(value, "as_ref"), borrowed=True)),
                 )))
                 continue
-            has_models = True
             count = fields.count.replace("-", "_")
             empty = fields.empty.replace("-", "_")
-            transform = r.Closure(("row",), (r.Return(self._boundary(t.element_type, r.Unary("*", r.Name("row")))),))
+            transform = r.Closure(("row",), (r.Return(self._boundary(t.element_type, r.Name("row"), borrowed=True)),))
             rows = r.Method(r.Method(r.Method(value, "iter"), "map", (transform,)), "collect")
             prepare.append(r.IfLet("Some(value)", projected, (
                 r.Let("count", r.Call("logic::count_as_int", (r.Method(value, "len"),))),
@@ -110,6 +182,12 @@ class BridgeLowerer:
                 r.Assign(r.Field(snapshot, name), r.Call("slint::ModelRc::new", (
                     r.StructValue("PublishedRows", (("rows", rows),)),
                 ))),
+            )))
+        for item in self.plan.hosted_derived:
+            name = self.plan.derived_fields[item.name].replace("-", "_")
+            projected = r.Field(r.Name("view"), name)
+            prepare.append(r.IfLet("Some(value)", projected, (
+                r.Assign(r.Field(snapshot, name), self._boundary(item.value_type, r.Method(r.Name("value"), "as_ref"), borrowed=True)),
             )))
         for state in self.plan.hosted_state:
             if field := self.plan.scalar_fields.get(state.name):
@@ -122,7 +200,7 @@ class BridgeLowerer:
         for i, (name, event) in enumerate(zip(event_names, self.plan.events)):
             params = tuple(f"arg_{n}" for n in range(len(event.arguments)))
             args = tuple(
-                r.Method(r.Name(param), "to_string") if t.kind == "string" else r.Name(param)
+                self._ingress(t, r.Name(param))
                 for param, (_, t) in zip(params, event.arguments)
             )
             transaction = r.Closure(("state",), (
@@ -157,6 +235,8 @@ class BridgeLowerer:
             r.Return(r.Call("Ok", (r.Name("()"),))),
         ), r.Type("Result", (r.Type("()"), r.Type("str", reference="&'static "))), "pub ")
         imports = ("use super::{logic, super::ui};",)
+        if uses_model_trait:
+            imports += ("use slint::Model;",)
         if register:
             imports += (
                 "use slint::ComponentHandle;",

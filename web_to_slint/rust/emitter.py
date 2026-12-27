@@ -67,6 +67,11 @@ def expr_code(value: r.Expr, parent: int = 0) -> str:
             return expr_code(value, 7) + "?"
         case r.Closure(args, body, move):
             return ("move " if move else "") + "|" + ", ".join(args) + "| " + _block(map(_stmt, body))
+        case r.Block(stmts, tail):
+            lines = [*map(_stmt, stmts)]
+            if tail is not None:
+                lines.append(expr_code(tail))
+            return _block(lines)
     raise TypeError(f"unknown Rust expression {value!r}")
 
 
@@ -106,6 +111,11 @@ def _item(item) -> str:
             attributes = "#[derive(" + ", ".join(derives) + ")]\n" if derives else ""
             arguments = "<" + ", ".join(generics) + ">" if generics else ""
             return f"{attributes}{visibility}struct {name}{arguments} " + _block(f"{f}: {type_code(t)}," for f, t in fields)
+        case r.Enum(name, variants, derives, visibility, generics):
+            attributes = "#[derive(" + ", ".join(derives) + ")]\n" if derives else ""
+            arguments = "<" + ", ".join(generics) + ">" if generics else ""
+            lines = [f"{v}({type_code(t)})," if t is not None else f"{v}," for v, t in variants]
+            return f"{attributes}{visibility}enum {name}{arguments} " + _block(lines)
         case r.Impl(target, functions, trait, associated, generics):
             args = "<" + ", ".join(generics) + ">" if generics else ""
             head = f"impl{args} {trait} for {target}" if trait else f"impl{args} {target}"
