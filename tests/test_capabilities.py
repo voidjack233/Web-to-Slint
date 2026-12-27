@@ -182,8 +182,16 @@ export default function App() {
             derived=[IRDerivedDecl("out", IRType.string(), IRCallExpr("env.json.stringify", [IRVarRefExpr("state", "s")]))],
             root=IRNode(tag="p", role="Text", strategy=ConversionStrategy.DIRECT, dynamic_text=IRVarRefExpr("derived", "out")),
         )
-        with self.assertRaisesRegex(TargetError, "JSON capability lowering is not yet implemented"):
-            compile_ir_bundle(ir, output_dir=self.path / "json-dep")
+        result = compile_ir_bundle(ir, output_dir=self.path / "json-dep")
+        self.assertEqual(result.plan.capabilities.required, frozenset({Capability.JSON}))
+        self.assertFalse(result.plan.capabilities.uses_environment)
+        self.assertEqual(result.plan.capabilities.rust_dependencies, ("serde", "serde_json"))
+        self.assertEqual(result.plan.capabilities.manifest_entries(), [{"name": "json", "origin": "ecmascript"}])
+        self.assertIn("js_json_stringify", result.files["rust/logic.rs"])
+        self.assertNotIn("rust/env.rs", result.files)
+        manifest = json.loads(result.files["manifest.json"])
+        self.assertEqual(manifest["rust_dependencies"], ["serde", "serde_json"])
+        self.assertEqual(manifest["capabilities"], [{"name": "json", "origin": "ecmascript"}])
 
         # Verify pure analysis distinguishes JSON's ECMAScript origin and optional deps directly.
         from web_to_slint.capabilities import analyze_capabilities

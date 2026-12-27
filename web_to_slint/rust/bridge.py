@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from ..converter.symbols import register_document_symbols
 from . import ast as r
-from .dispatch import dispatch_items
+from .dispatch import dispatch_items, hosted_effect_driver_item
 
 
 def _rust_member(name):
@@ -23,10 +23,11 @@ class BridgeOutput:
 
 
 class BridgeLowerer:
-    def __init__(self, plan, domain, fields):
+    def __init__(self, plan, domain, fields, timer_callbacks=()):
         self.plan = plan
         self.domain = domain
         self.fields = fields
+        self.timer_callbacks = [(slot, uses_env) for slot, uses_env, _ in timer_callbacks]
         self.symbols, self.scope = register_document_symbols(plan.slint)
 
     def _boundary(self, t, value, *, borrowed=False):
@@ -56,6 +57,8 @@ class BridgeLowerer:
             return r.Cast(r.Unary("*", value) if borrowed else value, r.Type("f32"))
         if t.kind == "int64":
             raise ValueError("internal int64 type cannot cross the Slint boundary")
+        if t.kind == "date":
+            raise ValueError("JavaScript Date type cannot cross the Slint boundary")
         if t.kind == "string":
             return r.Call("slint::SharedString::from", (r.Method(value, "as_str"),))
         return r.Unary("*", value) if borrowed else value
@@ -87,6 +90,8 @@ class BridgeLowerer:
             return r.Call("f64::from", (r.Unary("*", value) if borrowed else value,))
         if t.kind == "int64":
             raise ValueError("internal int64 type cannot cross the Slint boundary")
+        if t.kind == "date":
+            raise ValueError("JavaScript Date type cannot cross the Slint boundary")
         if t.kind == "string":
             return r.Method(value, "to_string")
         return r.Unary("*", value) if borrowed else value
@@ -220,6 +225,8 @@ class BridgeLowerer:
         ))
         register = []
         uses_env = self.plan.capabilities.uses_environment
+        has_effects = bool(self.plan.hosted_effects)
+        needs_driver = bool(self.plan.events) or has_effects
         for i, (name, event) in enumerate(zip(event_names, self.plan.events)):
             params = tuple(f"arg_{n}" for n in range(len(event.arguments)))
             args = tuple(
@@ -237,12 +244,17 @@ class BridgeLowerer:
                 transaction = r.Closure(("state",), (
                     r.Return(r.Method(r.Name("state"), f"dispatch_{i}", args)),
                 ), move=True)
+            submit_stmt = (
+                r.Evaluate(r.Method(r.Name("driver"), "submit_with_ui", (r.Unary("&", r.Name("ui")), r.Call("Box::new", (transaction,)))))
+                if has_effects
+                else self._submit("driver", transaction, r.Unary("&", r.Name("ui")))
+            )
             register.extend((
                 r.Let("driver", r.Call("Rc::clone", (r.Unary("&", r.Name("owner")),))),
                 r.Let("weak", r.Method(r.Name("ui"), "as_weak")),
                 r.Evaluate(r.Method(r.Name("ui"), "on_" + name, (r.Closure(params, (
                     r.IfLet("Some(ui)", r.Method(r.Name("weak"), "upgrade"), (
-                        self._submit("driver", transaction, r.Unary("&", r.Name("ui"))),
+                        submit_stmt,
                     )),
                 ), move=True),))),
             ))
@@ -251,6 +263,37 @@ class BridgeLowerer:
             first_view = r.Closure(("_state", "_env"), (
                 r.Return(r.Call("Ok", (r.Call("Some", (r.Name("view"),)),))),
             ), move=True)
+            if needs_driver:
+                if has_effects:
+                    # Keep Driver alive for the lifetime of `ui` (drops cleanly when `ui` drops, zero cycles).
+                    attach_owner_stmts = (
+                        r.Let("owner", r.Call("Rc::new", (r.Call("Driver::new", (r.Name("initial"), r.Name("env"))),))),
+                        r.Let("keep_owner", r.Call("Rc::clone", (r.Unary("&", r.Name("owner")),))),
+                        r.Evaluate(r.Method(r.Name("ui"), "on_" + attachment_callback, (
+                            r.Closure((), (
+                                r.Let("_keep", r.Unary("&", r.Name("keep_owner"))),
+                                r.Return(r.Literal(True)),
+                            ), move=True),
+                        ))),
+                        *register,
+                        r.Evaluate(r.Method(r.Name("owner"), "submit_with_ui", (r.Name("ui"), r.Call("Box::new", (first_view,))))),
+                    )
+                else:
+                    attach_owner_stmts = (
+                        r.Evaluate(r.Method(r.Name("ui"), "on_" + attachment_callback, (
+                            r.Closure((), (r.Return(r.Literal(True)),)),
+                        ))),
+                        r.Let("owner", r.Call("Rc::new", (r.Call("Driver::new", (r.Name("initial"), r.Name("env"))),))),
+                        *register,
+                        self._submit("owner", first_view, r.Name("ui")),
+                    )
+            else:
+                attach_owner_stmts = (
+                    r.Evaluate(r.Method(r.Name("ui"), "on_" + attachment_callback, (
+                        r.Closure((), (r.Return(r.Literal(True)),)),
+                    ))),
+                    r.Evaluate(r.Call("publish", (r.Name("ui"), r.Name("view")))),
+                )
             attach_with_env = r.Function(
                 "attach_with_env",
                 (("ui", r.Type(ui_app, reference="&")), ("mut env", r.Type("E"))),
@@ -270,14 +313,7 @@ class BridgeLowerer:
                         r.Return(r.Call("Err", (r.Name("err"),))),
                     )),
                     r.Let("view", r.Method(r.Name("view_result"), "expect", (r.Literal("checked above"),))),
-                    r.Evaluate(r.Method(r.Name("ui"), "on_" + attachment_callback, (
-                        r.Closure((), (r.Return(r.Literal(True)),)),
-                    ))),
-                    *((r.Let("owner", r.Call("Rc::new", (r.Call("Driver::new", (r.Name("initial"), r.Name("env"))),))),
-                       *register, self._submit("owner", first_view, r.Name("ui")))
-                      if register else (
-                          r.Evaluate(r.Call("publish", (r.Name("ui"), r.Name("view")))),
-                      )),
+                    *attach_owner_stmts,
                     r.Return(r.Call("Ok", (r.Name("()"),))),
                 ),
                 r.Type("Result", (r.Type("()"), r.Type("str", reference="&'static "))),
@@ -292,26 +328,49 @@ class BridgeLowerer:
             first_view = r.Closure(("_state",), (
                 r.Return(r.Call("Ok", (r.Call("Some", (r.Name("view"),)),))),
             ), move=True)
+            if needs_driver:
+                if has_effects:
+                    attach_owner_stmts = (
+                        r.Let("owner", r.Call("Rc::new", (r.Call("Driver::new", (r.Name("initial"),)),))),
+                        r.Let("keep_owner", r.Call("Rc::clone", (r.Unary("&", r.Name("owner")),))),
+                        r.Evaluate(r.Method(r.Name("ui"), "on_" + attachment_callback, (
+                            r.Closure((), (
+                                r.Let("_keep", r.Unary("&", r.Name("keep_owner"))),
+                                r.Return(r.Literal(True)),
+                            ), move=True),
+                        ))),
+                        *register,
+                        r.Evaluate(r.Method(r.Name("owner"), "submit_with_ui", (r.Name("ui"), r.Call("Box::new", (first_view,))))),
+                    )
+                else:
+                    attach_owner_stmts = (
+                        r.Evaluate(r.Method(r.Name("ui"), "on_" + attachment_callback, (
+                            r.Closure((), (r.Return(r.Literal(True)),)),
+                        ))),
+                        r.Let("owner", r.Call("Rc::new", (r.Call("Driver::new", (r.Name("initial"),)),))),
+                        *register,
+                        self._submit("owner", first_view, r.Name("ui")),
+                    )
+            else:
+                attach_owner_stmts = (
+                    r.Evaluate(r.Method(r.Name("ui"), "on_" + attachment_callback, (
+                        r.Closure((), (r.Return(r.Literal(True)),)),
+                    ))),
+                    r.Evaluate(r.Call("publish", (r.Name("ui"), r.Name("view")))),
+                )
             attach = r.Function("attach", (("ui", r.Type(ui_app, reference="&")),), (
                 r.If(r.Method(r.Name("ui"), "invoke_" + attachment_callback),
                      (r.Return(r.Call("Err", (r.Literal("generated application is already attached"),))),)),
                 r.Let("initial", r.Try(r.Call("logic::State::new")), mutable=True),
                 r.Let("view", r.Try(r.Method(r.Name("initial"), "view"))),
-                r.Evaluate(r.Method(r.Name("ui"), "on_" + attachment_callback, (
-                    r.Closure((), (r.Return(r.Literal(True)),)),
-                ))),
-                *((r.Let("owner", r.Call("Rc::new", (r.Call("Driver::new", (r.Name("initial"),)),))),
-                   *register, self._submit("owner", first_view, r.Name("ui")))
-                  if register else (
-                      r.Evaluate(r.Call("publish", (r.Name("ui"), r.Name("view")))),
-                  )),
+                *attach_owner_stmts,
                 r.Return(r.Call("Ok", (r.Name("()"),))),
             ), r.Type("Result", (r.Type("()"), r.Type("str", reference="&'static "))), "pub ")
             attach_items = (attach,)
         imports = ("use super::{logic, super::ui};",)
         if uses_model_trait:
             imports += ("use slint::Model;",)
-        if register:
+        if needs_driver:
             imports += (
                 "use slint::ComponentHandle;",
                 "use std::{cell::{Cell, RefCell}, collections::VecDeque, rc::Rc};",
@@ -326,9 +385,27 @@ class BridgeLowerer:
             transaction = r.TypeAlias("Transaction", r.Type("Box", (
                 r.Type("dyn FnOnce(&mut logic::State) -> logic::DispatchResult"),
             )))
+        if needs_driver:
+            if has_effects:
+                total_timers = sum(e.timer_slots for e in self.plan.hosted_effects)
+                driver_items = (
+                    transaction,
+                    hosted_effect_driver_item(
+                        uses_env=uses_env,
+                        ui_app=ui_app,
+                        effects_count=len(self.plan.hosted_effects),
+                        effect_uses_env=[self.plan.capabilities.effect_uses_env(i) for i in range(len(self.plan.hosted_effects))],
+                        total_timer_slots=total_timers,
+                        timer_callbacks=self.timer_callbacks,
+                    ),
+                )
+            else:
+                driver_items = (transaction, *dispatch_items(uses_env))
+        else:
+            driver_items = ()
         return r.Module((
             *((model, model_impl) if has_models else ()), *conversions, publish,
-            *((transaction, *dispatch_items(uses_env)) if register else ()), *attach_items,
+            *driver_items, *attach_items,
         ), imports)
 
     @staticmethod

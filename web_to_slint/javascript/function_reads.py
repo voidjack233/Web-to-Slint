@@ -5,9 +5,9 @@ from __future__ import annotations
 from .module_scope import Function
 from .script_ast import (
     JSArrayLiteral, JSArrowFunc, JSBinaryExpr, JSCallExpr, JSIdent, JSIfStmt, JSLiteral,
-    JSMemberExpr, JSObjectLiteral, JSReturnStmt, JSTemplateLiteral, JSTernaryExpr,
+    JSMemberExpr, JSNewExpr, JSObjectLiteral, JSReturnStmt, JSTemplateLiteral, JSTernaryExpr,
     JSAssignExpr, JSDestructVarDecl, JSExpr, JSExprStmt, JSForOfStmt, JSFuncDecl,
-    JSLetExpr, JSSpreadElement, JSStmt, JSSwitchStmt, JSUpdateExpr,
+    JSLetExpr, JSSpreadElement, JSStmt, JSSwitchStmt, JSTryStmt, JSUpdateExpr,
     JSUnaryExpr, JSVarDecl, pattern_names, static_member_key,
 )
 
@@ -128,7 +128,7 @@ def free_identifiers(fn: Function, global_names: frozenset[str] = frozenset()) -
         elif isinstance(expr, JSArrayLiteral):
             for el in expr.elements:
                 visit_expr(el, local_bound)
-        elif isinstance(expr, JSCallExpr):
+        elif isinstance(expr, (JSCallExpr, JSNewExpr)):
             visit_expr(expr.callee, local_bound)
             for a in expr.args:
                 visit_expr(a, local_bound)
@@ -196,6 +196,13 @@ def free_identifiers(fn: Function, global_names: frozenset[str] = frozenset()) -
             elif isinstance(st, JSForOfStmt):
                 visit_expr(st.iterable, cur)
                 visit_stmts(st.body, cur | {st.var_name})
+            elif isinstance(st, JSTryStmt):
+                visit_stmts(st.try_body, cur)
+                if st.catch_body is not None:
+                    catch_bound = cur | ({st.catch_param} if st.catch_param else set())
+                    visit_stmts(st.catch_body, catch_bound)
+                if st.finally_body is not None:
+                    visit_stmts(st.finally_body, cur)
             elif isinstance(st, JSFuncDecl):
                 inner = set(cur) | {st.name}
                 fp = dict(st.param_patterns)

@@ -234,6 +234,11 @@ class Trait:
 
 
 @dataclass(frozen=True)
+class RawItem:
+    code: str
+
+
+@dataclass(frozen=True)
 class Module:
-    items: tuple[Function | Struct | Enum | Trait | Impl | TypeAlias | Constant, ...]
+    items: tuple[Function | Struct | Enum | Trait | Impl | TypeAlias | Constant | RawItem, ...]
     imports: tuple[str, ...] = ()

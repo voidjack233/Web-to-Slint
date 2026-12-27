@@ -9,10 +9,11 @@ from .ir import (
     COLLECTION_ACCUMULATOR, COLLECTION_INDEX, COLLECTION_ITEM,
     Diagnostic, IRAction, IRBinaryExpr, IRCallExpr, IRCollectionDerivation, IRCollectionExpr,
     IRCollectionMutateAction, IRCollectionStage, IRComponentInstance, IRConditionalNode, IRDerivedDecl, IRDocument,
-    IREmitCallbackAction, IRExpr, IRCallbackDecl, IRCallbackHandler, IRFieldAccessExpr, IRIfAction,
-    IRIndexExpr, IRListConcatExpr, IRLiteralExpr, IRNode, IRPropDecl, IRReducerDecl, IRRepeatNode,
-    IRSetFieldAction, IRSetStateAction, IRStateDecl, IRStruct, IRStructField, IRStructLiteralExpr,
-    IRTernaryExpr, IRType, IRUnaryExpr, IRVarRefExpr, SourceSpan,
+    IREmitCallbackAction, IRExpr, IRCallbackDecl, IRCallbackHandler, IRFieldAccessExpr, IRHostedEffectDecl,
+    IRIfAction, IRIndexExpr, IRJsonParseExpr, IRListConcatExpr, IRLiteralExpr, IRNode, IRPropDecl,
+    IRReducerDecl, IRRepeatNode, IRSetFieldAction, IRSetLocalAction, IRSetStateAction, IRStateDecl,
+    IRStorageAction, IRStruct, IRStructField, IRStructLiteralExpr, IRTernaryExpr, IRTimerCancelAction,
+    IRTimerScheduleAction, IRTryCatchAction, IRType, IRUnaryExpr, IRVarRefExpr, SourceSpan,
 )
 from .capabilities import BUILTIN_CAPABILITIES, CAPABILITY_SPECS, CapabilityAnalysis, analyze_capabilities
 from .css.values import _LENGTH_PROPERTIES
@@ -87,6 +88,7 @@ class TargetPlan:
     scalar_fields: dict[str, str]
     events: list[EventPort]
     reducers: list[IRReducerDecl] = field(default_factory=list)
+    hosted_effects: list[IRHostedEffectDecl] = field(default_factory=list)
     hosted_derived: list[HostedDerived] = field(default_factory=list)
     derived_fields: dict[str, str] = field(default_factory=dict)
     tracked_state_fields: dict[str, tuple[tuple[str, ...], ...]] = field(default_factory=dict)
@@ -108,7 +110,11 @@ _RUST_NUMERIC_BUILTINS = frozenset({
     "math.trunc", "math.pow", "math.sqrt", "math.sign",
     "math.is_nan", "math.is_finite", "math.is_integer", "math.is_safe_integer",
     "bool.from_float",
+    "num.to_radix_string",
 })
+
+_RUST_ENV_BUILTIN_PREFIXES = ("env.", "date.", "num.")
+_RUST_EXTRA_STRING_BUILTINS = frozenset({"str.slice", "str.pad_start", "str.pad_end", "str.split", "list.join"})
 
 
 def walk(value):
@@ -165,7 +171,7 @@ def _needs_rust_eval(
     for item in walk(expr):
         if numeric is not None and numeric(item):
             return True
-        if isinstance(item, (IRCollectionExpr, IRListConcatExpr)):
+        if isinstance(item, (IRCollectionExpr, IRListConcatExpr, IRJsonParseExpr, IRTryCatchAction, IRSetLocalAction, IRStorageAction, IRTimerScheduleAction, IRTimerCancelAction)):
             return True
         if isinstance(item, IRBinaryExpr) and item.op == "**":
             return True
@@ -175,7 +181,9 @@ def _needs_rust_eval(
             if (
                 item.callee in ("str.trim", "str.utf16_len", "str.replace_all")
                 or item.callee in _RUST_NUMERIC_BUILTINS
+                or item.callee in _RUST_EXTRA_STRING_BUILTINS
                 or item.callee in BUILTIN_CAPABILITIES
+                or item.callee.startswith(_RUST_ENV_BUILTIN_PREFIXES)
             ):
                 return True
             if item.callee in fn_map and item.callee not in seen_fns:
@@ -248,6 +256,12 @@ def allocate_targets(
 
     def contains_int64(t):
         return contains_kind(t, "int64")
+
+    def contains_date(t):
+        return contains_kind(t, "date")
+
+    def contains_rust_only(t):
+        return contains_int64(t) or contains_date(t)
 
     def contains_float(t):
         return contains_kind(t, "float")
@@ -545,9 +559,47 @@ def allocate_targets(
         if wrapped_models:
             root = resolve_repeat_indices(root, {})
         ir = replace(ir, root=root, derived=[*ir.derived, *ui_fields.values()], collection_derivations=collections)
-    domain_states = reducer_states | numeric_states
-    if not collections and not reducers and not numeric_states and not has_numeric(ir.derived):
-        fail("slint-rust requires a materialized collection operation, useReducer, or hosted numeric computation in the exported root")
+    def has_env_or_rust_builtin(value, seen_fns=frozenset()):
+        for item in walk(value):
+            if isinstance(item, (IRJsonParseExpr, IRTryCatchAction, IRSetLocalAction, IRStorageAction, IRTimerScheduleAction, IRTimerCancelAction)):
+                return True
+            if isinstance(item, IRCallExpr):
+                if (
+                    item.callee in BUILTIN_CAPABILITIES
+                    or item.callee in _RUST_EXTRA_STRING_BUILTINS
+                    or item.callee.startswith(_RUST_ENV_BUILTIN_PREFIXES)
+                ):
+                    return True
+                if item.callee in fn_map and item.callee not in seen_fns:
+                    if has_env_or_rust_builtin(fn_map[item.callee].body, seen_fns | {item.callee}):
+                        return True
+        return False
+
+    env_states: set[str] = set()
+    if frontend_numeric:
+        for name, decl in states.items():
+            if contains_date(decl.value_type) or has_env_or_rust_builtin(decl.initial_value):
+                env_states.add(name)
+        for node in walk(ir.root):
+            if isinstance(node, (IRNode, IRComponentInstance)):
+                handlers = node.events if isinstance(node, IRNode) else node.event_handlers
+                for handler in handlers.values():
+                    if has_env_or_rust_builtin(handler):
+                        env_states.update(state_writes(handler))
+    hosted_effects = list(ir.hosted_effects)
+    for eff in hosted_effects:
+        env_states.update(state_writes((eff.setup, eff.cleanup)))
+        for ref in walk((eff.dependencies, eff.setup, eff.cleanup)):
+            if isinstance(ref, IRVarRefExpr) and ref.scope == "state" and ref.name in states:
+                env_states.add(ref.name)
+
+    domain_states = reducer_states | numeric_states | env_states
+    if (
+        not collections and not reducers and not numeric_states and not env_states
+        and not hosted_effects and not has_numeric(ir.derived)
+        and not (frontend_numeric and has_env_or_rust_builtin(ir.derived))
+    ):
+        fail("slint-rust requires a materialized collection operation, useReducer, hosted effect, environment API, or hosted numeric computation in the exported root")
 
     def supported(t, seen=frozenset()):
         if t.kind in active_scalars:
@@ -561,7 +613,7 @@ def allocate_targets(
         )
 
     def rust_supported(t, seen=frozenset()):
-        if t.kind in active_scalars or t.kind == "int64":
+        if t.kind in active_scalars or t.kind in ("int64", "date"):
             return True
         if t.kind in ("list", "nullable") and t.element_type is not None:
             return rust_supported(t.element_type, seen)
@@ -574,6 +626,8 @@ def allocate_targets(
     def reject_int64_boundary(t, context_desc: str, location=None):
         if contains_int64(t):
             fail(f"internal int64 type cannot be exposed directly to Slint ({context_desc}); convert explicitly in Rust", location)
+        if contains_date(t):
+            fail(f"JavaScript Date type cannot be exposed directly to Slint ({context_desc}); format or convert explicitly in Rust", location)
 
     for r_decl in reducers:
         if r_decl.state_name not in states:
@@ -581,10 +635,10 @@ def allocate_targets(
         if not rust_supported(states[r_decl.state_name].value_type):
             fail(f"Rust reducer state '{r_decl.state_name}' uses unsupported type '{states[r_decl.state_name].value_type}'", r_decl.span)
 
-    int64_states = frozenset(name for name in reducer_states if contains_int64(states[name].value_type))
-    int64_consts = frozenset(c.name for c in ir.constants if contains_int64(c.value_type))
+    int64_states = frozenset(name for name in domain_states if contains_rust_only(states[name].value_type))
+    int64_consts = frozenset(c.name for c in ir.constants if contains_rust_only(c.value_type))
     for st in ir.state:
-        if st.name not in reducer_states:
+        if st.name not in domain_states:
             reject_int64_boundary(st.value_type, f"Slint state '{st.name}'")
     for prop in ir.props:
         reject_int64_boundary(prop.value_type, f"prop '{prop.name}'")
@@ -875,6 +929,12 @@ def allocate_targets(
         if _needs_rust_eval(d.expression, fn_map, set(known), set(), int64_states,
                            numeric if frontend_numeric else None):
             host_derived(d)
+
+    for eff in hosted_effects:
+        for item in walk((eff.dependencies, eff.setup, eff.cleanup)):
+            if (isinstance(item, IRVarRefExpr) and item.scope == "derived"
+                    and item.name in derived_by_name and item.name not in hosted_derived_names):
+                host_derived(derived_by_name[item.name])
 
     if frontend_numeric:
         hosted_changed = True
@@ -1279,7 +1339,7 @@ def allocate_targets(
     attachment_callback = fresh("w2s-bridge-attached")
     published_states = [
         s for s in ir.state
-        if (s.name in criteria or s.name in domain_states) and s.name not in sources and not contains_int64(s.value_type)
+        if (s.name in criteria or s.name in domain_states) and s.name not in sources and not contains_rust_only(s.value_type)
     ]
     scalar_fields = {s.name: f"value-{i}" for i, s in enumerate(published_states)}
     collection_fields = {}
@@ -1410,8 +1470,8 @@ def allocate_targets(
         for _, pt in fn.params:
             reject_int64_boundary(pt, f"Slint function '{fn.name}' parameter")
         reject_int64_boundary(fn.return_type, f"Slint function '{fn.name}' return")
-    slint_structs = [s for s in ir.structs if not contains_int64(IRType.struct_ref(s.name))]
-    slint_constants = [c for c in ir.constants if c.name not in int64_consts and not has_numeric(c.value)]
+    slint_structs = [s for s in ir.structs if not contains_rust_only(IRType.struct_ref(s.name))]
+    slint_constants = [c for c in ir.constants if c.name not in int64_consts and not has_numeric(c.value) and not has_env_or_rust_builtin(c.value)]
     if frontend_numeric:
         for component in ir.components:
             scope_types = {
@@ -1427,7 +1487,7 @@ def allocate_targets(
         if has_numeric((props, state, derived, functions, lifecycle)):
             fail("floating-point logic cannot execute on a Slint f32 projection")
     slint = replace(
-        ir, root=root, state=state, functions=functions, collection_derivations=[], reducers=[],
+        ir, root=root, state=state, functions=functions, collection_derivations=[], reducers=[], hosted_effects=[],
         structs=[*slint_structs, *model_rows.values(), snapshot],
         constants=slint_constants,
         props=[*props, IRPropDecl(snapshot_property, IRType.struct_ref(snapshot_name),
@@ -1452,7 +1512,7 @@ def allocate_targets(
     hosted_state = [s for s in ir.state if s.name in hosted]
     capabilities = analyze_capabilities(
         ir, slint, hosted_state, reducers, ordered, hosted_derived, events,
-        walk, state_writes, fail,
+        walk, state_writes, fail, hosted_effects=hosted_effects,
     )
     if capabilities.uses_environment:
         slint_constants = [
@@ -1465,7 +1525,7 @@ def allocate_targets(
         ir, slint, ordered, sources, collection_fields, dependencies,
         {name: "rust" if name in hosted else "slint" for name in states},
         hosted_state, snapshot, snapshot_property, attachment_callback,
-        scalar_fields, events, reducers=reducers, hosted_derived=hosted_derived,
+        scalar_fields, events, reducers=reducers, hosted_effects=hosted_effects, hosted_derived=hosted_derived,
         derived_fields=derived_fields,
         tracked_state_fields={k: tuple(sorted(v)) for k, v in tracked_fields.items() if v},
         capabilities=capabilities, model_rows=model_rows, evaluation_order=tuple(evaluation_order),

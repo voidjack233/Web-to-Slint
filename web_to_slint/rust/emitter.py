@@ -152,6 +152,8 @@ def _item(item) -> str:
             return f"{visibility}type {name}{args} = {type_code(t)};"
         case r.Constant(name, t, value):
             return f"const {name}: {type_code(t)} = {expr_code(value)};"
+        case r.RawItem(code):
+            return code
     raise TypeError(f"unknown Rust item {item!r}")
 
 

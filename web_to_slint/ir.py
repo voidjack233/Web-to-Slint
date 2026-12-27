@@ -39,6 +39,7 @@ IRTypeKind = Literal[
     "int",
     "int64",
     "float",
+    "date",
     "string",
     "bool",
     "color",
@@ -91,6 +92,10 @@ class IRType:
     @classmethod
     def float(cls) -> IRType:
         return cls("float")
+
+    @classmethod
+    def date(cls) -> IRType:
+        return cls("date")
 
     @classmethod
     def string(cls) -> IRType:
@@ -251,6 +256,14 @@ class IRListConcatExpr:
 
 
 @dataclass
+class IRJsonParseExpr:
+    """Typed JSON.parse(text) expression with an explicit resolved target type."""
+
+    text: IRExpr
+    value_type: IRType
+
+
+@dataclass
 class IRUnsupportedExpr:
     source: str
     reason: str
@@ -273,6 +286,7 @@ IRExpr = (
     | IRTernaryExpr
     | IRTemplateExpr
     | IRCallExpr
+    | IRJsonParseExpr
     | IRUnsupportedExpr
 )
 
@@ -332,6 +346,47 @@ class IRIfAction:
 
 
 @dataclass
+class IRSetLocalAction:
+    """Reassign a mutable local binding inside a Rust-owned function, handler, or effect."""
+
+    name: str
+    value: IRExpr
+
+
+@dataclass
+class IRTryCatchAction:
+    """Fallible block with catch recovery (Rust backend only)."""
+
+    try_actions: list[IRAction] = field(default_factory=list)
+    catch_actions: list[IRAction] = field(default_factory=list)
+
+
+@dataclass
+class IRStorageAction:
+    """Post-commit persistent storage write (setItem / removeItem / clear)."""
+
+    op: Literal["set", "remove", "clear"]
+    key: IRExpr | None = None
+    value: IRExpr | None = None
+
+
+@dataclass
+class IRTimerScheduleAction:
+    """Schedule a one-shot timer in a Rust-hosted useEffect slot."""
+
+    slot: int
+    delay_ms: IRExpr
+    actions: list[IRAction] = field(default_factory=list)
+
+
+@dataclass
+class IRTimerCancelAction:
+    """Cancel an active one-shot timer in a Rust-hosted useEffect slot."""
+
+    slot: int
+
+
+@dataclass
 class IRUnsupportedAction:
     source: str
     reason: str
@@ -341,11 +396,16 @@ class IRUnsupportedAction:
 IRAction = (
     IRSetStateAction
     | IRLetAction
+    | IRSetLocalAction
     | IRReturnAction
     | IRSetFieldAction
     | IRCollectionMutateAction
     | IREmitCallbackAction
     | IRIfAction
+    | IRTryCatchAction
+    | IRStorageAction
+    | IRTimerScheduleAction
+    | IRTimerCancelAction
     | IRUnsupportedAction
 )
 
@@ -548,6 +608,18 @@ class IRReducerDecl:
 
 
 @dataclass
+class IRHostedEffectDecl:
+    """A root useEffect executed post-commit by the Rust Driver."""
+
+    name: str
+    dependencies: list[tuple[IRExpr, IRType]] = field(default_factory=list)
+    setup: list[IRAction] = field(default_factory=list)
+    cleanup: list[IRAction] = field(default_factory=list)
+    timer_slots: int = 0
+    span: SourceSpan | None = None
+
+
+@dataclass
 class IRDocument:
     title: str
     root: IRNode
@@ -568,4 +640,5 @@ class IRDocument:
     deferred_init_actions: list[IRAction] = field(default_factory=list)
     collection_derivations: list[IRCollectionDerivation] = field(default_factory=list)
     reducers: list[IRReducerDecl] = field(default_factory=list)
+    hosted_effects: list[IRHostedEffectDecl] = field(default_factory=list)
     source_span: SourceSpan | None = None

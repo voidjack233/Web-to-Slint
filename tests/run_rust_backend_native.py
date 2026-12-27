@@ -37,10 +37,15 @@ def main():
         frontend_numeric = work / "frontend_numeric"
         float_collections = work / "float_collections"
         numeric_integration = work / "numeric_integration"
-        for sub in (collection_ops, reducer, semantics, frontend_numeric, float_collections, numeric_integration):
+        env_apis = work / "env_apis"
+        for sub in (collection_ops, reducer, semantics, frontend_numeric, float_collections, numeric_integration, env_apis):
             for file in ("main.tsx", "index.html"):
                 shutil.copyfile(work / file, sub / file)
-        for prefix, fixture in (("", work), ("ops_", collection_ops), ("reducer_", reducer), ("sem_", semantics), ("num_frontend_", frontend_numeric), ("float_collections_", float_collections), ("num_integration_", numeric_integration)):
+        for prefix, fixture in (
+            ("", work), ("ops_", collection_ops), ("reducer_", reducer), ("sem_", semantics),
+            ("num_frontend_", frontend_numeric), ("float_collections_", float_collections),
+            ("num_integration_", numeric_integration), ("env_apis_", env_apis),
+        ):
             subprocess.run(
                 [work / "node_modules/.bin/vite", "build", "--configLoader", "native",
                  "--config", work / "vite.config.mjs"],
@@ -50,7 +55,11 @@ def main():
                 compile_bundle(fixture / path, output_dir=host / (prefix + name)).write()
                 # Inline test modules resolve relative Rust paths from these directories.
                 (host / "tests" / (prefix + name)).mkdir()
-            oracle = subprocess.check_output(["node", fixture / "oracle.mjs"], text=True)
+            oracle_env = None
+            if prefix == "env_apis_":
+                import os
+                oracle_env = {**os.environ, "TZ": "America/New_York"}
+            oracle = subprocess.check_output(["node", fixture / "oracle.mjs"], text=True, env=oracle_env)
             (host / "tests" / (prefix + "oracle.txt")).write_text(oracle, encoding="utf-8")
         compile_ir_bundle(make_capability_ir(), output_dir=host / "cap_env").write()
         (host / "tests" / "cap_env").mkdir()

@@ -567,8 +567,10 @@ class _TypePass:
             result.states[key] = initializer
         return result
 
-    def _probe_lazy_init(self, call: JSCallExpr, state_name: str, env: JSLoweringEnv) -> IRType:
+    def _probe_lazy_init(self, call: JSCallExpr, state_name: str, env: JSLoweringEnv, _depth: int = 0) -> IRType:
         """Probe a lazy useReducer initializer return shape when fields start null/undefined."""
+        if _depth > 4:
+            return IRType.unknown()
         silent = replace(env, diagnostics=[], seen_diagnostics=set())
         target = silent.pure_functions.lookup(call.callee, silent) if silent.pure_functions else None
         if target is None:
@@ -580,13 +582,21 @@ class _TypePass:
             at = self.typeof(arg, env, p_name)
             if at.kind != "unknown":
                 i_env.local_exprs[p_name] = (IRVarRefExpr("event", p_name), at)
+        def _probe_ret(v: JSExpr) -> IRType:
+            vt = self.typeof(v, i_env, state_name)
+            if vt.kind == "unknown" and isinstance(v, JSCallExpr):
+                vt = self._probe_lazy_init(v, state_name, i_env, _depth + 1)
+            return vt
         if isinstance(fn.body, list):
             rets = [st.value for st in fn.body if isinstance(st, JSReturnStmt) and st.value is not None]
             if not rets:
                 return IRType.unknown()
-            merged, ok = _merge_evidence([self.typeof(v, i_env, state_name) for v in rets], self.reg)
+            ev = [t for t in (_probe_ret(v) for v in rets) if t.kind != "unknown"]
+            if not ev:
+                return IRType.unknown()
+            merged, ok = _merge_evidence(ev, self.reg)
             return merged if ok else IRType.unknown()
-        return self.typeof(fn.body, i_env, state_name)
+        return _probe_ret(fn.body)
 
     def _probe_reducer_updates(self, state_key, state_name, name, fn, owner_file, action_expr, comp, env):
         """Extract return evidence before imposing the current state schema."""

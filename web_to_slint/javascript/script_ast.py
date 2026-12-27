@@ -92,6 +92,14 @@ class JSCallExpr:
     span: SourceSpan
     optional: bool = False
     chain_boundary: bool = False
+    type_hint: IRType | None = None
+
+
+@dataclass(frozen=True)
+class JSNewExpr:
+    callee: JSExpr
+    args: list[JSExpr]
+    span: SourceSpan
 
 
 @dataclass(frozen=True)
@@ -176,6 +184,7 @@ JSExpr = (
     | JSObjectLiteral
     | JSArrayLiteral
     | JSCallExpr
+    | JSNewExpr
     | JSUnaryExpr
     | JSUpdateExpr
     | JSBinaryExpr
@@ -238,6 +247,7 @@ class JSVarDecl:
     name: str
     init: JSExpr | None
     span: SourceSpan
+    type_hint: IRType | None = None
 
 
 @dataclass(frozen=True)
@@ -318,6 +328,15 @@ class JSExportDecl:
 
 
 @dataclass(frozen=True)
+class JSTryStmt:
+    try_body: list[JSStmt]
+    catch_param: str | None
+    catch_body: list[JSStmt] | None
+    finally_body: list[JSStmt] | None
+    span: SourceSpan
+
+
+@dataclass(frozen=True)
 class JSUnsupportedStmt:
     source: str
     reason: str
@@ -334,6 +353,7 @@ JSStmt = (
     | JSBreakStmt
     | JSReturnStmt
     | JSForOfStmt
+    | JSTryStmt
     | JSImportDecl
     | JSExportDecl
     | JSUnsupportedStmt
@@ -862,7 +882,20 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
     if t == "await_expression":
         return JSUnsupportedExpr(_node_text(node)[:80], "await/async is not supported in standalone Slint", span)
     if t == "new_expression":
-        return JSUnsupportedExpr(_node_text(node)[:80], "new expression is not supported", span)
+        ctor = node.child_by_field_name("constructor")
+        args_node = node.child_by_field_name("arguments")
+        if ctor is None:
+            return JSUnsupportedExpr(_node_text(node)[:80], "malformed new expression", span)
+        args: list[JSExpr] = []
+        if args_node is not None:
+            for arg in args_node.named_children:
+                if arg.type == "comment":
+                    continue
+                if arg.type == "spread_element":
+                    args.append(JSUnsupportedExpr(_node_text(arg), "spread argument unsupported", _span_of(arg, filename)))
+                else:
+                    args.append(_convert_expr(arg, filename, diagnostics))
+        return JSNewExpr(_convert_expr(ctor, filename, diagnostics), args, span)
     if t == "regex":
         return JSUnsupportedExpr(_node_text(node)[:80], "regular expression literals are not supported", span)
 
@@ -1026,6 +1059,30 @@ def _convert_stmt(node, filename: str, diagnostics: list[Diagnostic]) -> list[JS
 
     if t == "statement_block":
         return _convert_stmt_block(node, filename, diagnostics)
+
+    if t == "try_statement":
+        body_node = node.child_by_field_name("body")
+        handler_node = node.child_by_field_name("handler")
+        finalizer_node = node.child_by_field_name("finalizer")
+        if body_node is None:
+            return [JSUnsupportedStmt(_node_text(node)[:80], "malformed try statement", span)]
+        try_body = _convert_stmt_block(body_node, filename, diagnostics)
+        catch_param: str | None = None
+        catch_body: list[JSStmt] | None = None
+        if handler_node is not None:
+            param_node = handler_node.child_by_field_name("parameter")
+            if param_node is not None:
+                if param_node.type == "identifier":
+                    catch_param = _node_text(param_node)
+                else:
+                    return [JSUnsupportedStmt(_node_text(handler_node)[:80], "destructured catch parameter is not supported", _span_of(handler_node, filename))]
+            cb_node = handler_node.child_by_field_name("body")
+            catch_body = _convert_stmt_block(cb_node, filename, diagnostics) if cb_node is not None else []
+        finally_body: list[JSStmt] | None = None
+        if finalizer_node is not None:
+            fb_node = finalizer_node.child_by_field_name("body")
+            finally_body = _convert_stmt_block(fb_node, filename, diagnostics) if fb_node is not None else []
+        return [JSTryStmt(try_body, catch_param, catch_body, finally_body, span)]
 
     if t == "for_in_statement":
         # tree-sitter uses `for_in_statement` for both `for..in` and `for..of`; check operator token.

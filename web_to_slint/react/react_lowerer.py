@@ -24,6 +24,7 @@ from ..ir import (
     IRDocument,
     IRExpr,
     IRFunctionDecl,
+    IRHostedEffectDecl,
     IRLiteralExpr,
     IRNode,
     IRPropDecl,
@@ -893,6 +894,7 @@ class _ComponentLowerer:
         self.materialize_collections = materialize_collections
         self.collection_derivations = []
         self.reducer_decls: list[IRReducerDecl] = []
+        self.hosted_effects: list[IRHostedEffectDecl] = []
         self.seen_diags: set[tuple[str, str | None, int | None, int | None, str]] = set()
         self.comp_multi_cb_paths: dict[str, list[tuple[list[str], SourceSpan | None]]] = {}
 
@@ -2275,6 +2277,7 @@ class _ComponentLowerer:
         changes = lower_effects(
             comp, js_env, state_env, state_decls, derived_decls, init_actions, deferred_init,
             lambda message, span: self.diag("warning", message, span),
+            hosted_out=self.hosted_effects if (is_root and self.materialize_collections) else None,
         )
         self.component_changes[comp.name] = changes
         self.component_deferred_inits[comp.name] = deferred_init
@@ -2303,7 +2306,10 @@ class _ComponentLowerer:
             )
 
         self.component_functions[comp.name] = reachable_functions(
-            compiler.declarations, (prop_decls, all_state, derived_decls, used_consts, init_actions, deferred_init, changes, root_node, collections),
+            compiler.declarations, (
+                prop_decls, all_state, derived_decls, used_consts, init_actions, deferred_init,
+                changes, root_node, collections, self.hosted_effects if is_root else (),
+            ),
         )
         return prop_decls, all_state, derived_decls, callback_decls, used_consts, root_node
 
@@ -2442,12 +2448,13 @@ def lower_react_app_to_ir(
         base_url=base_url,
         collection_derivations=lowerer.collection_derivations,
         reducers=lowerer.reducer_decls,
+        hosted_effects=lowerer.hosted_effects,
         source_span=model.components[model.root_component].span if model.root_component in model.components else None,
     )
 
     for value in (ir_doc.root, ir_doc.components, ir_doc.props, ir_doc.state, ir_doc.derived,
                   ir_doc.callbacks, ir_doc.constants, ir_doc.init_actions, ir_doc.functions, ir_doc.property_changes, ir_doc.deferred_init_actions,
-                  ir_doc.collection_derivations):
+                  ir_doc.collection_derivations, ir_doc.hosted_effects):
         _find_used_structs(value, used_structs, struct_registry)
     ir_doc.structs = [st for st in struct_registry.all_structs() if st.name in used_structs]
     shapes: dict[tuple, str] = {}

@@ -10,8 +10,13 @@ from .ir import (
     IRCallExpr,
     IRCollectionDerivation,
     IRDocument,
+    IRHostedEffectDecl,
+    IRJsonParseExpr,
     IRReducerDecl,
     IRStateDecl,
+    IRStorageAction,
+    IRTimerCancelAction,
+    IRTimerScheduleAction,
     IRVarRefExpr,
     SourceSpan,
 )
@@ -28,10 +33,12 @@ class Capability(str, Enum):
     """Capabilities recognized by the dual-target Slint + Rust compiler."""
 
     CLOCK = "clock"
+    DATE_LOCAL = "date.local"
     RANDOM = "random"
     JSON = "json"
     STORAGE_READ = "storage.read"
     STORAGE_WRITE = "storage.write"
+    TIMER = "timer"
 
 
 @dataclass(frozen=True)
@@ -53,6 +60,15 @@ CAPABILITY_SPECS: dict[Capability, CapabilitySpec] = {
         allowed_in_transaction=True,
         allowed_in_derived=False,
         post_commit_only=False,
+    ),
+    Capability.DATE_LOCAL: CapabilitySpec(
+        origin=CapabilityOrigin.ECMASCRIPT,
+        ambient=True,
+        allowed_in_init=True,
+        allowed_in_transaction=True,
+        allowed_in_derived=False,
+        post_commit_only=False,
+        rust_dependencies=("jiff",),
     ),
     Capability.RANDOM: CapabilitySpec(
         origin=CapabilityOrigin.ECMASCRIPT,
@@ -87,19 +103,51 @@ CAPABILITY_SPECS: dict[Capability, CapabilitySpec] = {
         allowed_in_derived=False,
         post_commit_only=True,
     ),
+    Capability.TIMER: CapabilitySpec(
+        origin=CapabilityOrigin.BROWSER,
+        ambient=False,
+        allowed_in_init=False,
+        allowed_in_transaction=False,
+        allowed_in_derived=False,
+        post_commit_only=True,
+    ),
 }
 
 
 BUILTIN_CAPABILITIES: dict[str, frozenset[Capability]] = {
     "env.clock.now_ms_text": frozenset({Capability.CLOCK}),
+    "env.clock.now_ms": frozenset({Capability.CLOCK}),
     "env.random.next_token": frozenset({Capability.RANDOM}),
     "env.random.next_bounded": frozenset({Capability.RANDOM}),
+    "env.random.next_f64": frozenset({Capability.RANDOM}),
     "env.storage.get": frozenset({Capability.STORAGE_READ}),
     "env.storage.set": frozenset({Capability.STORAGE_WRITE}),
     "env.storage.remove": frozenset({Capability.STORAGE_WRITE}),
     "env.storage.clear": frozenset({Capability.STORAGE_WRITE}),
     "env.json.stringify": frozenset({Capability.JSON}),
     "env.json.parse": frozenset({Capability.JSON}),
+    "date.now": frozenset({Capability.CLOCK}),
+    "date.from_now": frozenset({Capability.CLOCK}),
+    "date.from_local_parts": frozenset({Capability.DATE_LOCAL}),
+    "date.from_string_local": frozenset({Capability.DATE_LOCAL}),
+    "date.parse_local": frozenset({Capability.DATE_LOCAL}),
+    "date.get_local_full_year": frozenset({Capability.DATE_LOCAL}),
+    "date.get_local_month": frozenset({Capability.DATE_LOCAL}),
+    "date.get_local_date": frozenset({Capability.DATE_LOCAL}),
+    "date.get_local_day": frozenset({Capability.DATE_LOCAL}),
+    "date.get_local_hours": frozenset({Capability.DATE_LOCAL}),
+    "date.get_local_minutes": frozenset({Capability.DATE_LOCAL}),
+    "date.get_local_seconds": frozenset({Capability.DATE_LOCAL}),
+    "date.get_local_milliseconds": frozenset({Capability.DATE_LOCAL}),
+    "date.get_timezone_offset": frozenset({Capability.DATE_LOCAL}),
+    "date.to_date_string": frozenset({Capability.DATE_LOCAL}),
+    "date.set_local_full_year": frozenset({Capability.DATE_LOCAL}),
+    "date.set_local_month": frozenset({Capability.DATE_LOCAL}),
+    "date.set_local_date": frozenset({Capability.DATE_LOCAL}),
+    "date.set_local_hours": frozenset({Capability.DATE_LOCAL}),
+    "date.set_local_minutes": frozenset({Capability.DATE_LOCAL}),
+    "date.set_local_seconds": frozenset({Capability.DATE_LOCAL}),
+    "date.set_local_milliseconds": frozenset({Capability.DATE_LOCAL}),
 }
 
 
@@ -112,6 +160,7 @@ class CapabilityAnalysis:
     initializers: dict[str, frozenset[Capability]] = None  # type: ignore[assignment]
     reducers: dict[str, frozenset[Capability]] = None  # type: ignore[assignment]
     events: tuple[frozenset[Capability], ...] = ()
+    effects: tuple[frozenset[Capability], ...] = ()
     collections: dict[str, frozenset[Capability]] = None  # type: ignore[assignment]
     hosted_derived: dict[str, frozenset[Capability]] = None  # type: ignore[assignment]
     slint_derived: dict[str, frozenset[Capability]] = None  # type: ignore[assignment]
@@ -139,6 +188,18 @@ class CapabilityAnalysis:
         return any(CAPABILITY_SPECS[c].ambient for c in self.required)
 
     @property
+    def uses_jiff(self) -> bool:
+        return "jiff" in self.rust_dependencies
+
+    @property
+    def uses_json(self) -> bool:
+        return "serde_json" in self.rust_dependencies
+
+    @property
+    def uses_timers(self) -> bool:
+        return Capability.TIMER in self.required
+
+    @property
     def init_uses_env(self) -> bool:
         return any(
             CAPABILITY_SPECS[c].ambient
@@ -154,6 +215,11 @@ class CapabilityAnalysis:
             return False
         return any(CAPABILITY_SPECS[c].ambient for c in self.events[index])
 
+    def effect_uses_env(self, index: int) -> bool:
+        if index < 0 or index >= len(self.effects):
+            return False
+        return any(CAPABILITY_SPECS[c].ambient for c in self.effects[index])
+
     def manifest_entries(self) -> list[dict[str, str]]:
         return [
             {"name": cap.value, "origin": CAPABILITY_SPECS[cap].origin.value}
@@ -163,6 +229,18 @@ class CapabilityAnalysis:
 
 def _format_cap(cap: Capability) -> str:
     return f"'{cap.value}' ({CAPABILITY_SPECS[cap].origin.value})"
+
+
+def _node_direct_caps(node) -> frozenset[Capability]:
+    if isinstance(node, IRCallExpr):
+        return BUILTIN_CAPABILITIES.get(node.callee, frozenset())
+    if isinstance(node, IRJsonParseExpr):
+        return frozenset({Capability.JSON})
+    if isinstance(node, IRStorageAction):
+        return frozenset({Capability.STORAGE_WRITE})
+    if isinstance(node, (IRTimerScheduleAction, IRTimerCancelAction)):
+        return frozenset({Capability.TIMER})
+    return frozenset()
 
 
 def analyze_capabilities(
@@ -176,6 +254,7 @@ def analyze_capabilities(
     walk_fn: Callable,
     state_writes_fn: Callable,
     fail_fn: Callable[[str, SourceSpan | None], None],
+    hosted_effects: list[IRHostedEffectDecl] | tuple[IRHostedEffectDecl, ...] = (),
 ) -> CapabilityAnalysis:
     """Compute transitive capability sets and enforce purity boundaries."""
     fn_map = {fn.name: fn for fn in semantic.functions}
@@ -186,12 +265,11 @@ def analyze_capabilities(
     fn_refs_const: dict[str, set[str]] = {name: set() for name in fn_map}
     for name, fn in fn_map.items():
         for node in walk_fn(fn.body):
-            if isinstance(node, IRCallExpr):
-                direct = BUILTIN_CAPABILITIES.get(node.callee)
-                if direct:
-                    fn_caps[name].update(direct)
-                if node.callee in fn_map:
-                    fn_callees[name].add(node.callee)
+            direct = _node_direct_caps(node)
+            if direct:
+                fn_caps[name].update(direct)
+            if isinstance(node, IRCallExpr) and node.callee in fn_map:
+                fn_callees[name].add(node.callee)
             elif isinstance(node, IRVarRefExpr) and node.scope == "const" and node.name in const_map:
                 fn_refs_const[name].add(node.name)
 
@@ -200,12 +278,11 @@ def analyze_capabilities(
     const_refs_const: dict[str, set[str]] = {name: set() for name in const_map}
     for name, value in const_map.items():
         for node in walk_fn(value):
-            if isinstance(node, IRCallExpr):
-                direct = BUILTIN_CAPABILITIES.get(node.callee)
-                if direct:
-                    const_caps[name].update(direct)
-                if node.callee in fn_map:
-                    const_refs_fn[name].add(node.callee)
+            direct = _node_direct_caps(node)
+            if direct:
+                const_caps[name].update(direct)
+            if isinstance(node, IRCallExpr) and node.callee in fn_map:
+                const_refs_fn[name].add(node.callee)
             elif isinstance(node, IRVarRefExpr) and node.scope == "const" and node.name in const_map:
                 const_refs_const[name].add(node.name)
 
@@ -236,12 +313,11 @@ def analyze_capabilities(
     def expr_caps(value) -> frozenset[Capability]:
         found: set[Capability] = set()
         for node in walk_fn(value):
-            if isinstance(node, IRCallExpr):
-                direct = BUILTIN_CAPABILITIES.get(node.callee)
-                if direct:
-                    found.update(direct)
-                if node.callee in frozen_fns:
-                    found.update(frozen_fns[node.callee])
+            direct = _node_direct_caps(node)
+            if direct:
+                found.update(direct)
+            if isinstance(node, IRCallExpr) and node.callee in frozen_fns:
+                found.update(frozen_fns[node.callee])
             elif isinstance(node, IRVarRefExpr) and node.scope == "const" and node.name in frozen_consts:
                 found.update(frozen_consts[node.name])
         return frozenset(found)
@@ -360,10 +436,35 @@ def analyze_capabilities(
                 agg.update(e_caps)
         reducer_caps[r_decl.state_name] = frozenset(agg)
 
+    # Hosted post-commit effects (persistence, timers, cleanup).
+    effect_caps_list: list[frozenset[Capability]] = []
+    for eff in hosted_effects:
+        dep_caps = expr_caps([dep_expr for dep_expr, _ in eff.dependencies])
+        for cap in sorted(dep_caps, key=lambda c: c.value):
+            if not CAPABILITY_SPECS[cap].allowed_in_derived:
+                fail_fn(
+                    f"useEffect '{eff.name}' dependency expression cannot use capability {_format_cap(cap)}",
+                    eff.span,
+                )
+        eff_caps = expr_caps((eff.dependencies, eff.setup, eff.cleanup))
+        # Timer callbacks execute as transactions: reject post-commit-only capabilities inside timer bodies.
+        for node in walk_fn((eff.setup, eff.cleanup)):
+            if isinstance(node, IRTimerScheduleAction):
+                cb_caps = expr_caps(node.actions)
+                for cap in sorted(cb_caps, key=lambda c: c.value):
+                    spec = CAPABILITY_SPECS[cap]
+                    if not spec.allowed_in_transaction:
+                        fail_fn(
+                            f"timer callback in useEffect '{eff.name}' cannot use post-commit capability {_format_cap(cap)}",
+                            eff.span,
+                        )
+        effect_caps_list.append(eff_caps)
+
     required: set[Capability] = set()
     for group in (
         *init_caps.values(),
         *event_caps_list,
+        *effect_caps_list,
         *collection_caps.values(),
         *hosted_derived_caps.values(),
     ):
@@ -379,6 +480,7 @@ def analyze_capabilities(
         initializers=init_caps,
         reducers=reducer_caps,
         events=tuple(event_caps_list),
+        effects=tuple(effect_caps_list),
         collections=collection_caps,
         hosted_derived=hosted_derived_caps,
         slint_derived=slint_derived_caps,

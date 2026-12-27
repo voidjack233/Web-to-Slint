@@ -2378,9 +2378,10 @@ def lower_js_stmts(stmts: list[JSStmt], env: JSLoweringEnv) -> list[IRAction]:
                 )
                 continue
 
+            stmt_label = "try_statement" if type(stmt).__name__ == "JSTryStmt" else type(stmt).__name__
             env.diag(
                 "warning",
-                f"unsupported JavaScript statement '{type(stmt).__name__}'",
+                f"unsupported JavaScript statement '{stmt_label}'",
                 stmt.span,
             )
             actions.append(

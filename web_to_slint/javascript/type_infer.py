@@ -38,6 +38,8 @@ def unify_types(
         return left
     if {left.kind, right.kind} == {"int", "float"}:
         return IRType.float()
+    if {left.kind, right.kind} == {"null", "undefined"}:
+        return IRType.nullable(IRType.unknown(), "null", "undefined")
     absences = set()
     payloads = []
     for t in (left, right):

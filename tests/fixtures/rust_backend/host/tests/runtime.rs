@@ -1927,3 +1927,444 @@ mod num_cap {
         }
     }
 }
+
+macro_rules! check_env_apis_app {
+    ($label:literal) => {{
+        use self::env::{AppEnvironment, FileStorage, FixedClock, SeededRandom, Storage};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+        i_slint_backend_testing::init_no_event_loop();
+
+        let oracle_lines: Vec<&str> = include_str!("env_apis_oracle.txt").lines().collect();
+        let exp_date = oracle_lines[0];
+        let exp_radix = oracle_lines[1];
+        let exp_json = oracle_lines[2];
+        let exp_id = oracle_lines[3];
+
+        let base_dir = std::env::temp_dir().join(format!(
+            "w2s_env_apis_{}_{}_{}",
+            $label,
+            std::process::id(),
+            DIR_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let storage = FileStorage::new(&base_dir, "workspace_a").unwrap();
+        let ny_tz = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        let app_env = AppEnvironment::new(
+            FixedClock::with_time_zone(1_700_000_000_000, ny_tz.clone()),
+            SeededRandom::new(42),
+            storage.clone(),
+        );
+
+        let app = ui::App::new().unwrap();
+        app.window().set_size(PhysicalSize::new(800, 660));
+        app.show().unwrap();
+        attach_with_env(&app, app_env).unwrap();
+
+        let element = |label: &str| {
+            ElementHandle::find_by_accessible_label(&app, label)
+                .next()
+                .unwrap_or_else(|| panic!("no native element labelled {label:?}"))
+        };
+        let click = |label: &str| {
+            element(label).mock_single_click(PointerEventButton::Left);
+            mock_elapsed_time(Duration::ZERO);
+        };
+
+        // 1. Date (UTC TimeClip, DST gap/ambiguous, mutations), fractional radix, and JSON probes match Node.js v22 exactly.
+        click("Probes");
+        let snap = app.get_w2s_snapshot();
+        assert_eq!(snap.value_0.date_report.as_str(), exp_date);
+        assert_eq!(snap.value_0.radix_report.as_str(), exp_radix);
+        assert_eq!(snap.value_0.json_report.as_str(), exp_json);
+
+        // 2. ID generation (Date.now().toString(36) + Math.random().toString(36).slice(2, 8)) matches Node.js SplitMix64 trace.
+        click("Add");
+        let snap_after_add = app.get_w2s_snapshot();
+        assert_eq!(snap_after_add.value_0.last_id.as_str(), exp_id);
+        assert_eq!(snap_after_add.value_0.banner.0, 2);
+        assert_eq!(snap_after_add.value_0.banner.1.as_str(), "Added TaskA");
+        // Persistence effect wrote state to FileStorage.
+        let persisted = storage.get_item("w2s_env_apis_workspace").unwrap().expect("state persisted");
+        assert!(persisted.contains(exp_id), "persisted JSON missing id: {persisted}");
+
+        // 3. Unrelated state update (`Counter`) does NOT re-run persistence effect `[state.items, state.banner]` or reset timer `[state.banner]`.
+        let mut sentinel_storage = storage.clone();
+        sentinel_storage.set_item("w2s_env_apis_workspace", "SENTINEL_UNTOUCHED").unwrap();
+        click("Counter");
+        assert_eq!(app.get_w2s_snapshot().value_0.counter as i32, 1);
+        assert_eq!(
+            storage.get_item("w2s_env_apis_workspace").unwrap().as_deref(),
+            Some("SENTINEL_UNTOUCHED"),
+            "unrelated counter update must not re-run [state.items, state.banner] persistence effect"
+        );
+
+        // 4. Advance 300ms (timer from Add is at 500ms), then change banner -> cleanup cancels old timer!
+        mock_elapsed_time(Duration::from_millis(300));
+        assert_eq!(app.get_w2s_snapshot().value_0.banner.1.as_str(), "Added TaskA");
+        click("Banner");
+        assert_eq!(app.get_w2s_snapshot().value_0.banner.1.as_str(), "Updated");
+        // Changing banner DID re-run persistence effect and replaced the sentinel.
+        let persisted2 = storage.get_item("w2s_env_apis_workspace").unwrap().unwrap();
+        assert!(persisted2.contains("\"banner\":\"Updated\""), "{persisted2}");
+
+        // Advance another 300ms (600ms+ since Add, only ~300ms since Banner): stale Add timer MUST NOT have cleared banner!
+        mock_elapsed_time(Duration::from_millis(300));
+        assert_eq!(app.get_w2s_snapshot().value_0.banner.0, 2);
+        assert_eq!(app.get_w2s_snapshot().value_0.banner.1.as_str(), "Updated");
+
+        // Advance another 250ms (550ms since Banner): new timer fires and clears banner!
+        mock_elapsed_time(Duration::from_millis(250));
+        assert_eq!(app.get_w2s_snapshot().value_0.banner.0, 1, "banner timer should have cleared banner to null");
+
+        // 5. Reload a brand-new App instance from the same FileStorage and verify persisted state hydrates cleanly!
+        let app2 = ui::App::new().unwrap();
+        let env2 = AppEnvironment::new(
+            FixedClock::with_time_zone(1_700_000_000_000, ny_tz.clone()),
+            SeededRandom::new(99),
+            storage.clone(),
+        );
+        attach_with_env(&app2, env2).unwrap();
+        let hydrated = app2.get_w2s_snapshot();
+        assert_eq!(hydrated.value_0.last_id.as_str(), exp_id);
+        assert_eq!(hydrated.value_0.items.row_count(), 1);
+        assert_eq!(hydrated.value_0.items.row_data(0).unwrap().title.as_str(), "TaskA");
+        assert_eq!(hydrated.value_0.banner.0, 1);
+
+        // 6. Drop safety: schedule a timer, drop app, advance mock time well past timer delay -> no panic, no callback!
+        click("Banner");
+        assert_eq!(app.get_w2s_snapshot().value_0.banner.0, 2);
+        drop(app);
+        drop(app2);
+        mock_elapsed_time(Duration::from_millis(750));
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }};
+}
+
+mod env_apis_source {
+    use super::*;
+    pub mod ui {
+        include!(concat!(env!("OUT_DIR"), "/env_apis_source.rs"));
+    }
+    #[path = "../../env_apis_source/rust/mod.rs"]
+    mod rust;
+
+    use self::rust::attach_with_env;
+    use self::rust::env;
+
+    #[test]
+    fn env_apis_source_matches_node_oracle_timers_and_persistence() {
+        check_env_apis_app!("src");
+    }
+
+    #[test]
+    fn env_apis_file_storage_security_isolation_and_persistence_failure_isolation() {
+        use self::env::{AppEnvironment, FileStorage, FixedClock, SeededRandom, Storage};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEC_SEQ: AtomicU64 = AtomicU64::new(1);
+        let base_dir = std::env::temp_dir().join(format!(
+            "w2s_filestorage_sec_{}_{}",
+            std::process::id(),
+            SEC_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+
+        // 1. Reject invalid / path-traversal namespaces.
+        for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "bad name", &"x".repeat(65)] {
+            assert!(FileStorage::new(&base_dir, bad).is_err(), "namespace {bad:?} must be rejected");
+        }
+
+        // 2. Namespace isolation + arbitrary traversal-looking keys stay safely inside storage.w2s.
+        let mut s_a = FileStorage::new(&base_dir, "app_alpha").unwrap();
+        let mut s_b = FileStorage::new(&base_dir, "app_beta").unwrap();
+        let sibling_file = base_dir.join("app_alpha").join("keep_me.txt");
+        std::fs::write(&sibling_file, "untouched").unwrap();
+
+        s_a.set_item("../../etc/passwd", "line1\nline2\0end").unwrap();
+        s_b.set_item("../../etc/passwd", "other").unwrap();
+        assert_eq!(s_a.get_item("../../etc/passwd").unwrap().as_deref(), Some("line1\nline2\0end"));
+        assert_eq!(s_b.get_item("../../etc/passwd").unwrap().as_deref(), Some("other"));
+
+        // 3. clear() removes ONLY storage.w2s and preserves sibling files and other namespaces.
+        s_a.clear().unwrap();
+        assert_eq!(s_a.get_item("../../etc/passwd").unwrap(), None);
+        assert_eq!(std::fs::read_to_string(&sibling_file).unwrap(), "untouched");
+        assert_eq!(s_b.get_item("../../etc/passwd").unwrap().as_deref(), Some("other"));
+
+        // 4. Reject symlinks on namespace dir and storage.w2s.
+        #[cfg(unix)]
+        {
+            let outside = base_dir.join("outside_secret.txt");
+            std::fs::write(&outside, "secret").unwrap();
+            let sym_ns = base_dir.join("sym_ns");
+            std::os::unix::fs::symlink(&base_dir, &sym_ns).unwrap();
+            assert!(FileStorage::new(&base_dir, "sym_ns").is_err(), "symlinked namespace dir must be rejected");
+
+            let mut s_c = FileStorage::new(&base_dir, "app_gamma").unwrap();
+            std::os::unix::fs::symlink(&outside, s_c.data_file_path()).unwrap();
+            assert!(s_c.get_item("k").is_err(), "symlinked storage.w2s read must be rejected");
+            assert!(s_c.set_item("k", "v").is_err(), "symlinked storage.w2s write must be rejected");
+            assert!(s_c.clear().is_err(), "symlinked storage.w2s clear must be rejected");
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret");
+        }
+
+        // 4b. Malformed, empty, truncated, invalid UTF-8, and directory storage.w2s files fail cleanly and recover via clear().
+        let mut s_mal = FileStorage::new(&base_dir, "app_malformed").unwrap();
+        for bad_bytes in [
+            b"".as_slice(),
+            b"BAD!\n".as_slice(),
+            b"W2S1\n5:5".as_slice(),
+            b"W2S1\n5:5\nabcde123".as_slice(),
+            b"W2S1\n2:2\n\xff\xfeab\n".as_slice(),
+        ] {
+            std::fs::write(s_mal.data_file_path(), bad_bytes).unwrap();
+            assert!(s_mal.get_item("k").is_err(), "malformed storage must error on read");
+            assert!(s_mal.set_item("k", "v").is_err(), "malformed storage must error on write without clobbering");
+        }
+        s_mal.clear().unwrap();
+        assert_eq!(s_mal.get_item("k").unwrap(), None);
+        s_mal.set_item("k", "recovered").unwrap();
+        assert_eq!(s_mal.get_item("k").unwrap().as_deref(), Some("recovered"));
+        // Verify no stray .storage.*.tmp files remain in the namespace directory.
+        let tmp_leftovers: Vec<_> = std::fs::read_dir(s_mal.data_file_path().parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmp_leftovers.is_empty(), "no temp files should remain: {tmp_leftovers:?}");
+
+        // 4c. Two independent attached app instances keep storage and timers completely isolated.
+        i_slint_backend_testing::init_no_event_loop();
+        let iso_a = ui::App::new().unwrap();
+        let iso_b = ui::App::new().unwrap();
+        iso_a.window().set_size(PhysicalSize::new(800, 660));
+        iso_b.window().set_size(PhysicalSize::new(800, 660));
+        iso_a.show().unwrap();
+        iso_b.show().unwrap();
+        let ny_tz_iso = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        let store_iso_a = FileStorage::new(&base_dir, "iso_app_a").unwrap();
+        let store_iso_b = FileStorage::new(&base_dir, "iso_app_b").unwrap();
+        attach_with_env(&iso_a, AppEnvironment::new(
+            FixedClock::with_time_zone(1_700_000_000_000, ny_tz_iso.clone()),
+            SeededRandom::new(101),
+            store_iso_a.clone(),
+        )).unwrap();
+        attach_with_env(&iso_b, AppEnvironment::new(
+            FixedClock::with_time_zone(1_700_000_000_000, ny_tz_iso),
+            SeededRandom::new(202),
+            store_iso_b.clone(),
+        )).unwrap();
+        ElementHandle::find_by_accessible_label(&iso_a, "Banner").next().unwrap().mock_single_click(PointerEventButton::Left);
+        mock_elapsed_time(Duration::ZERO);
+        assert_eq!(iso_a.get_w2s_snapshot().value_0.banner.0, 2);
+        assert_eq!(iso_b.get_w2s_snapshot().value_0.banner.0, 1);
+        assert!(store_iso_a.get_item("w2s_env_apis_workspace").unwrap().unwrap().contains("Updated"));
+        assert!(!store_iso_b.get_item("w2s_env_apis_workspace").unwrap().unwrap().contains("Updated"));
+        drop(iso_a);
+        mock_elapsed_time(Duration::from_millis(600));
+        assert_eq!(iso_b.get_w2s_snapshot().value_0.banner.0, 1);
+        drop(iso_b);
+
+        // 5. Persistence write failure never rolls back already-committed application state.
+        struct FailingWriteStorage;
+        impl Storage for FailingWriteStorage {
+            fn get_item(&self, _key: &str) -> Result<Option<String>, &'static str> {
+                Ok(None)
+            }
+            fn set_item(&mut self, _key: &str, _value: &str) -> Result<(), &'static str> {
+                Err("simulated disk full")
+            }
+            fn remove_item(&mut self, _key: &str) -> Result<(), &'static str> {
+                Err("simulated disk full")
+            }
+            fn clear(&mut self) -> Result<(), &'static str> {
+                Err("simulated disk full")
+            }
+        }
+        let app = ui::App::new().unwrap();
+        app.window().set_size(PhysicalSize::new(800, 660));
+        app.show().unwrap();
+        let ny_tz = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        let env_fail = AppEnvironment::new(
+            FixedClock::with_time_zone(1_700_000_000_000, ny_tz),
+            SeededRandom::new(42),
+            FailingWriteStorage,
+        );
+        attach_with_env(&app, env_fail).unwrap();
+        ElementHandle::find_by_accessible_label(&app, "Add")
+            .next()
+            .unwrap()
+            .mock_single_click(PointerEventButton::Left);
+        mock_elapsed_time(Duration::ZERO);
+        let snap = app.get_w2s_snapshot();
+        assert_eq!(snap.value_0.items.row_count(), 1, "committed state must NOT roll back on persistence failure");
+        assert_eq!(snap.value_0.banner.1.as_str(), "Added TaskA");
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[allow(dead_code)]
+    mod logic_check {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/env_apis_source/rust/logic.rs"));
+
+        #[test]
+        fn env_apis_jiff_local_range_error_and_rng_rollback() {
+            use super::env::{AppEnvironment, FixedClock, MemoryStorage, Random, SeededRandom};
+
+            let ny_tz = jiff::tz::TimeZone::get("America/New_York").unwrap();
+            let mut e = AppEnvironment::new(
+                FixedClock::with_time_zone(1_700_000_000_000, ny_tz),
+                SeededRandom::new(77),
+                MemoryStorage::new(),
+            );
+            // Year +20000 is valid in ES262 UTC TimeClip but outside jiff's -9999..=9999 local range.
+            let far_future = js_date_from_ms(js_date_utc(20_000.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0));
+            assert_eq!(js_date_to_iso_string(far_future), Ok(String::from("+020000-01-01T00:00:00.000Z")));
+            assert_eq!(
+                js_date_get_local_field(&e, far_future, 0),
+                Err("local timezone operation outside jiff supported calendar range (-9999..=9999)")
+            );
+            // Negative year -20000 is also valid in ES262 UTC TimeClip but rejected for local TZ.
+            let far_past = js_date_from_ms(js_date_utc(-20_000.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0));
+            assert_eq!(js_date_to_iso_string(far_past), Ok(String::from("-020000-01-01T00:00:00.000Z")));
+            assert_eq!(
+                js_date_get_local_field(&e, far_past, 0),
+                Err("local timezone operation outside jiff supported calendar range (-9999..=9999)")
+            );
+            // PRNG checkpoint/restore preserves exact stream across rollback.
+            let cp = e.checkpoint();
+            let first = e.next_u64();
+            e.restore(cp);
+            let second = e.next_u64();
+            assert_eq!(first, second);
+            // Fractional radix RangeError on invalid radix & extreme f64 edge cases (no infinite loop / overflow).
+            assert!(js_number_to_radix(0.5, 1.0).is_err());
+            assert!(js_number_to_radix(0.5, 37.0).is_err());
+            assert!(js_number_to_radix(0.5, f64::NAN).is_err());
+            let max_hex = js_number_to_radix(f64::MAX, 16.0).unwrap();
+            assert_eq!(max_hex.len(), 256);
+            assert!(max_hex.starts_with("fffffffffffff800000"));
+            let max_b36 = js_number_to_radix(f64::MAX, 36.0).unwrap();
+            assert_eq!(max_b36.len(), 199);
+            assert!(max_b36.starts_with("1a1e4vngaiqo0000"));
+            let min_sub_hex = js_number_to_radix(f64::from_bits(1), 16.0).unwrap();
+            assert_eq!(min_sub_hex.len(), 271);
+            assert!(min_sub_hex.ends_with("0004"));
+
+            // ES262 TimeClip boundary with timezone offsets applied BEFORE clipping.
+            assert_eq!(
+                js_date_parse_utc("+275760-09-13T02:00:00.000+02:00").0,
+                Some(8_640_000_000_000_000)
+            );
+            assert_eq!(
+                js_date_parse_utc("+275760-09-13T02:00:00.001+02:00").0,
+                None
+            );
+            assert_eq!(
+                js_date_parse_utc("-271821-04-19T22:00:00.000-02:00").0,
+                Some(-8_640_000_000_000_000)
+            );
+            assert_eq!(
+                js_date_parse_utc("-271821-04-19T21:59:59.999-02:00").0,
+                None
+            );
+
+            // try/catch must catch only JS errors and never swallow transactional / compiler-limit failures.
+            assert!(js_is_catchable_error("SyntaxError: invalid JSON", false));
+            assert!(js_is_catchable_error("RangeError: Invalid time value", false));
+            assert!(js_is_catchable_error("JSON missing required field", false));
+            assert!(!js_is_catchable_error("StorageError: persistence operation failed", false));
+            assert!(js_is_catchable_error("StorageError: persistence operation failed", true));
+            assert!(!js_is_catchable_error("collection arithmetic exceeds the supported i32 range", false));
+            assert!(!js_is_catchable_error("collection arithmetic exceeds the supported i32 range", true));
+            assert!(!js_is_catchable_error("local timezone operation outside jiff supported calendar range (-9999..=9999)", false));
+            assert!(!js_is_catchable_error("cannot sort collection with NaN or non-orderable float key", false));
+        }
+    }
+
+    #[allow(dead_code)]
+    mod driver_check {
+        use super::env;
+        use super::ui;
+        mod logic {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/env_apis_source/rust/logic.rs"));
+        }
+        mod bridge {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/env_apis_source/rust/bridge.rs"));
+
+            #[test]
+            fn timer_generation_overflow_and_reentrant_fifo_dispatch() {
+                use super::env::{AppEnvironment, FixedClock, MemoryStorage, PostCommitError, SeededRandom};
+                use i_slint_backend_testing::mock_elapsed_time;
+                use std::time::Duration;
+
+                i_slint_backend_testing::init_no_event_loop();
+                let app = super::ui::App::new().unwrap();
+                let ny_tz = jiff::tz::TimeZone::get("America/New_York").unwrap();
+                let mut e = AppEnvironment::new(
+                    FixedClock::with_time_zone(1_700_000_000_000, ny_tz),
+                    SeededRandom::new(55),
+                    MemoryStorage::new(),
+                );
+                let initial = super::logic::State::new(&mut e).unwrap();
+                let driver = Rc::new(Driver::new(initial, e));
+
+                // 1. Reentrant FIFO submission inside post_commit executes in strict FIFO order.
+                let order: Rc<RefCell<Vec<i32>>> = Rc::new(RefCell::new(Vec::new()));
+                let errors: Rc<RefCell<Vec<PostCommitError>>> = Rc::new(RefCell::new(Vec::new()));
+                let d_hook = Rc::clone(&driver);
+                let app_weak = app.as_weak();
+                let order_hook = Rc::clone(&order);
+                let errors_cb = Rc::clone(&errors);
+                driver.set_post_commit(
+                    Box::new(move |state, _env| {
+                        let c = state.clone().view().unwrap().value_0.unwrap().field_2 as i32;
+                        order_hook.borrow_mut().push(c);
+                        if c == 1 {
+                            if let Some(ui) = app_weak.upgrade() {
+                                d_hook.submit_with_ui(&ui, Box::new(|s, _e| s.dispatch_3()));
+                            }
+                        }
+                        Ok(())
+                    }),
+                    Box::new(move |err| errors_cb.borrow_mut().push(err)),
+                );
+                driver.submit_with_ui(&app, Box::new(|s, _e| s.dispatch_3()));
+                assert_eq!(*order.borrow(), vec![1, 2], "reentrant submit_with_ui must drain FIFO");
+
+                // 2. Timer generation overflow exhausts cleanly to None (never wraps to 0) and reports error.
+                driver.effects.borrow_mut().timers[0].0 = Some(u64::MAX);
+                driver.apply_effect_commands(&app, vec![super::logic::EffectCommand::ScheduleTimer(0, 100)]);
+                assert_eq!(driver.effects.borrow().timers[0].0, None);
+                assert!(driver.effects.borrow().timers[0].1.is_none());
+                assert!(
+                    errors.borrow().iter().any(|e| e.operation == "timer" && e.message.contains("exhausted")),
+                    "expected timer overflow error, got: {:?}",
+                    errors.borrow()
+                );
+                mock_elapsed_time(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+mod env_apis_bundle {
+    use super::*;
+    pub mod ui {
+        include!(concat!(env!("OUT_DIR"), "/env_apis_bundle.rs"));
+    }
+    #[path = "../../env_apis_bundle/rust/mod.rs"]
+    mod rust;
+
+    use self::rust::attach_with_env;
+    use self::rust::env;
+
+    #[test]
+    fn env_apis_bundle_matches_node_oracle_timers_and_persistence() {
+        check_env_apis_app!("bnd");
+    }
+}

@@ -28,6 +28,7 @@ from ..javascript.script_ast import (
     JSImportDecl,
     JSLiteral,
     JSMemberExpr,
+    JSNewExpr,
     JSObjectLiteral,
     JSObjectPattern,
     JSObjectPatternEntry,
@@ -38,6 +39,7 @@ from ..javascript.script_ast import (
     JSSwitchStmt,
     JSTemplateLiteral,
     JSTernaryExpr,
+    JSTryStmt,
     JSUnaryExpr,
     JSUnsupportedExpr,
     JSUnsupportedStmt,
@@ -197,6 +199,8 @@ def _parse_ts_type_node(
         }.get(kind, IRType.unknown()), None
     if t == "type_identifier":
         name = _node_text(node).strip()
+        if name == "Date":
+            return IRType.date(), None
         if type_value_aliases is not None and name in type_value_aliases:
             resolved = type_value_aliases[name]
             callback = cb_aliases.get(name, {}).get("#call") if resolved.kind == "void" else None
@@ -757,11 +761,32 @@ class _TSXConverter:
             )
             return JSUnsupportedExpr(txt[:80], "syntax error", span)
 
-        # Unwrap TypeScript-only expression wrappers cleanly.
+        # Unwrap TypeScript-only expression wrappers cleanly, retaining type hints on JSON.parse() calls.
         if t in ("as_expression", "satisfies_expression", "non_null_expression", "type_assertion"):
             inner = [c for c in node.named_children if c.type not in ("comment", "type_annotation")]
             if inner:
-                return self.convert_expr(inner[0] if t != "type_assertion" else inner[-1])
+                expr_node = inner[0] if t != "type_assertion" else inner[-1]
+                converted = self.convert_expr(expr_node)
+                if (
+                    t in ("as_expression", "satisfies_expression", "type_assertion")
+                    and len(inner) >= 2
+                    and isinstance(converted, JSCallExpr)
+                    and isinstance(converted.callee, JSMemberExpr)
+                    and isinstance(converted.callee.obj, JSIdent)
+                    and converted.callee.obj.name == "JSON"
+                    and converted.callee.prop == "parse"
+                ):
+                    type_node = inner[-1] if t != "type_assertion" else inner[0]
+                    hint_t, _ = _parse_ts_type_node(
+                        type_node,
+                        self.type_aliases,
+                        self.cb_aliases,
+                        inline_counter=self.inline_counter,
+                        type_value_aliases=self.type_value_aliases,
+                    )
+                    if hint_t.kind != "unknown":
+                        converted = replace(converted, type_hint=hint_t)
+                return converted
 
         if t in ("jsx_element", "jsx_self_closing_element", "jsx_fragment"):
             return self.convert_jsx_element(node)
@@ -981,7 +1006,19 @@ class _TSXConverter:
         if t == "await_expression":
             return JSUnsupportedExpr(_node_text(node)[:80], "await/async is not supported", span)
         if t == "new_expression":
-            return JSUnsupportedExpr(_node_text(node)[:80], "new expression is not supported", span)
+            ctor = node.child_by_field_name("constructor")
+            args_node = node.child_by_field_name("arguments")
+            if ctor is None:
+                return JSUnsupportedExpr(_node_text(node)[:80], "malformed new expression", span)
+            args: list[JSExpr] = []
+            if args_node is not None:
+                for a in args_node.named_children:
+                    if a.type == "comment":
+                        continue
+                    if a.type == "spread_element":
+                        return JSUnsupportedExpr(_node_text(node)[:80], "spread call argument is not supported", span)
+                    args.append(self.convert_expr(a))
+            return JSNewExpr(self.convert_expr(ctor), args, span)
         if t == "regex":
             return JSUnsupportedExpr(_node_text(node)[:80], "regular expression literals are not supported", span)
 
@@ -1078,7 +1115,26 @@ class _TSXConverter:
                     continue
                 if name_node.type == "identifier":
                     init_expr = self.convert_expr(val_node) if val_node is not None else None
-                    out.append(JSVarDecl(kind, _node_text(name_node), init_expr, ch_span))
+                    type_node = ch.child_by_field_name("type")
+                    var_hint: IRType | None = None
+                    if (
+                        type_node is not None
+                        and isinstance(init_expr, JSCallExpr)
+                        and isinstance(init_expr.callee, JSMemberExpr)
+                        and isinstance(init_expr.callee.obj, JSIdent)
+                        and init_expr.callee.obj.name == "JSON"
+                        and init_expr.callee.prop == "parse"
+                    ):
+                        ht, _ = _parse_ts_type_node(
+                            type_node,
+                            self.type_aliases,
+                            self.cb_aliases,
+                            inline_counter=self.inline_counter,
+                            type_value_aliases=self.type_value_aliases,
+                        )
+                        if ht.kind != "unknown":
+                            var_hint = ht
+                    out.append(JSVarDecl(kind, _node_text(name_node), init_expr, ch_span, type_hint=var_hint))
                 elif name_node.type in ("array_pattern", "object_pattern"):
                     pat = self._parse_destructuring_pattern(name_node)
                     if pat is not None and val_node is not None:
@@ -1179,6 +1235,30 @@ class _TSXConverter:
 
         if t == "statement_block":
             return self.convert_block(node)
+
+        if t == "try_statement":
+            body_node = node.child_by_field_name("body")
+            handler_node = node.child_by_field_name("handler")
+            finalizer_node = node.child_by_field_name("finalizer")
+            if body_node is None:
+                return [JSUnsupportedStmt(_node_text(node)[:80], "malformed try statement", span)]
+            try_body = self.convert_block(body_node)
+            catch_param: str | None = None
+            catch_body: list[JSStmt] | None = None
+            if handler_node is not None:
+                param_node = handler_node.child_by_field_name("parameter")
+                if param_node is not None:
+                    if param_node.type == "identifier":
+                        catch_param = _node_text(param_node)
+                    else:
+                        return [JSUnsupportedStmt(_node_text(handler_node)[:80], "destructured catch parameter is not supported", self._span(handler_node))]
+                cb_node = handler_node.child_by_field_name("body")
+                catch_body = self.convert_block(cb_node) if cb_node is not None else []
+            finally_body: list[JSStmt] | None = None
+            if finalizer_node is not None:
+                fb_node = finalizer_node.child_by_field_name("body")
+                finally_body = self.convert_block(fb_node) if fb_node is not None else []
+            return [JSTryStmt(try_body, catch_param, catch_body, finally_body, span)]
 
         if t == "for_in_statement":
             is_for_of = any(c.type == "of" for c in node.children)

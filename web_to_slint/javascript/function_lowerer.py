@@ -6,20 +6,21 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 
 from ..ir import (
     IRAction, IRBinaryExpr, IRCallExpr, IRExpr, IRFunctionDecl, IRIfAction,
-    IRLetAction, IRListLiteralExpr, IRLiteralExpr, IRReturnAction, IRStructLiteralExpr,
-    IRTernaryExpr, IRType, IRUnsupportedExpr, IRVarRefExpr,
+    IRLetAction, IRListLiteralExpr, IRLiteralExpr, IRReturnAction, IRSetLocalAction,
+    IRStructLiteralExpr, IRTernaryExpr, IRTryCatchAction, IRType, IRUnsupportedExpr, IRVarRefExpr,
 )
 from .expression_lowerer import (
-    JSLoweringEnv, _is_static_scalar, _static_strict_eq, _ternary_scopes, contains_unsupported,
-    is_static_truthy, lower_js_condition, lower_js_expr, try_eval_static,
+    DATE_MUTATOR_BUILTINS, JSLoweringEnv, _is_static_scalar, _static_strict_eq, _ternary_scopes,
+    contains_unsupported, is_static_truthy, lower_js_condition, lower_js_expr, try_eval_static,
 )
 from .module_scope import Function, ModuleScope, resolve_binding
-from .function_reads import scalar_reader
+from .function_reads import free_identifiers, scalar_reader
 from .script_ast import (
-    JS_UNDEFINED, JSArrayPattern, JSArrowFunc, JSBinaryExpr, JSCallExpr, JSDestructVarDecl, JSExpr,
-    JSExprStmt, JSFuncDecl, JSIdent, JSIfStmt, JSLiteral, JSMemberExpr, JSObjectLiteral, JSObjectPattern,
-    JSReturnStmt, JSSpreadElement, JSStmt, JSSwitchStmt, JSUnaryExpr, JSUnsupportedStmt, JSVarDecl,
-    SourceSpan, pattern_names, static_member_key,
+    JS_UNDEFINED, JSArrayLiteral, JSArrayPattern, JSArrowFunc, JSAssignExpr, JSBinaryExpr, JSCallExpr,
+    JSDestructVarDecl, JSExpr, JSExprStmt, JSFuncDecl, JSIdent, JSIfStmt, JSLiteral, JSMemberExpr,
+    JSNewExpr, JSObjectLiteral, JSObjectPattern, JSReturnStmt, JSSpreadElement, JSStmt, JSSwitchStmt,
+    JSTernaryExpr, JSTryStmt, JSUnaryExpr, JSUnsupportedStmt, JSVarDecl, SourceSpan, pattern_names,
+    static_member_key,
 )
 from .struct_types import StructRegistry, coerce_value, field_expr, narrow_ts_number_hint, nullable_value
 from .type_infer import unify_types
@@ -66,6 +67,9 @@ class FunctionFrame:
 class _FunctionBody:
     bindings: dict[tuple[str, str], IRType] = field(default_factory=dict)
     returns: list[tuple[IRReturnAction, IRType]] = field(default_factory=list)
+    mutable_locals: dict[str, tuple[str, IRType]] = field(default_factory=dict)
+    date_locals: dict[str, str] = field(default_factory=dict)
+    aliased_dates: set[str] = field(default_factory=set)
 
 
 def _static_ir(value: IRExpr) -> object:
@@ -847,6 +851,70 @@ class FunctionCompiler:
             return expected
         return actual
 
+    def _mark_date_aliases(self, expr: JSExpr, body: _FunctionBody, *, direct_read: bool = False) -> None:
+        """Conservatively mark local Date variables as aliased when passed, stored, or copied."""
+        if not body.date_locals:
+            return
+        if isinstance(expr, JSIdent):
+            if not direct_read and expr.name in body.date_locals:
+                body.aliased_dates.add(expr.name)
+            return
+        if isinstance(expr, JSMemberExpr):
+            # Calling a getter on d (e.g. d.getDate()) does not alias d.
+            self._mark_date_aliases(expr.obj, body, direct_read=True)
+            if expr.index_expr is not None:
+                self._mark_date_aliases(expr.index_expr, body)
+            return
+        if isinstance(expr, JSCallExpr):
+            if isinstance(expr.callee, JSMemberExpr):
+                self._mark_date_aliases(expr.callee.obj, body, direct_read=True)
+            else:
+                self._mark_date_aliases(expr.callee, body)
+            for a in expr.args:
+                self._mark_date_aliases(a, body)
+            return
+        if isinstance(expr, JSObjectLiteral):
+            for _, v in expr.entries:
+                self._mark_date_aliases(v, body)
+        elif isinstance(expr, JSArrayLiteral):
+            for el in expr.elements:
+                self._mark_date_aliases(el, body)
+        elif isinstance(expr, JSBinaryExpr):
+            self._mark_date_aliases(expr.left, body)
+            self._mark_date_aliases(expr.right, body)
+        elif isinstance(expr, JSTernaryExpr):
+            self._mark_date_aliases(expr.test, body)
+            self._mark_date_aliases(expr.consequent, body)
+            self._mark_date_aliases(expr.alternate, body)
+        elif isinstance(expr, JSUnaryExpr):
+            self._mark_date_aliases(expr.arg, body)
+        elif isinstance(expr, JSNewExpr):
+            for a in expr.args:
+                self._mark_date_aliases(a, body)
+        elif isinstance(expr, JSSpreadElement):
+            self._mark_date_aliases(expr.arg, body)
+
+    def _infer_sibling_return_hint(self, stmts: list[JSStmt], env: JSLoweringEnv) -> IRType | None:
+        """Infer a concrete return type from sibling return statements (enables JSON.parse in minified bundles)."""
+        if not env.collection_target:
+            return None
+        for st in stmts:
+            if isinstance(st, JSReturnStmt) and st.value is not None:
+                # Skip JSON.parse itself to avoid circularity.
+                if (
+                    isinstance(st.value, JSCallExpr)
+                    and isinstance(st.value.callee, JSMemberExpr)
+                    and isinstance(st.value.callee.obj, JSIdent)
+                    and st.value.callee.obj.name == "JSON"
+                    and static_member_key(st.value.callee) == "parse"
+                ):
+                    continue
+                probe = replace(env, diagnostics=[], seen_diagnostics=set())
+                val, t = lower_js_expr(st.value, probe)
+                if not contains_unsupported(val) and self.registry.is_resolved(t):
+                    return t
+        return None
+
     def _block(self, statements: list[JSStmt], frame: FunctionFrame, body: _FunctionBody,
                expected: IRType | None, *, nested: bool) -> tuple[list[IRAction], bool]:
         env = frame.env
@@ -870,8 +938,54 @@ class FunctionCompiler:
             if isinstance(stmt, JSFuncDecl):
                 continue
             if isinstance(stmt, JSReturnStmt):
+                # Vite minifies `d.setUTCDate(...); return d.toISOString();` into `return d.setUTCDate(...), d.toISOString();`.
+                if (
+                    env.collection_target
+                    and isinstance(stmt.value, JSBinaryExpr)
+                    and stmt.value.op == ","
+                    and isinstance(stmt.value.left, JSCallExpr)
+                    and isinstance(stmt.value.left.callee, JSMemberExpr)
+                    and isinstance(stmt.value.left.callee.obj, JSIdent)
+                    and static_member_key(stmt.value.left.callee) in DATE_MUTATOR_BUILTINS
+                ):
+                    expanded = [
+                        JSExprStmt(stmt.value.left, stmt.value.left.span),
+                        JSReturnStmt(stmt.value.right, stmt.value.right.span),
+                    ]
+                    sub_acts, sub_ret = self._block(expanded, frame, body, expected, nested=nested)
+                    actions.extend(sub_acts)
+                    return actions, sub_ret
+                if stmt.value is not None:
+                    self._mark_date_aliases(stmt.value, body)
                 self._return(stmt.value, env, actions, body, expected)
                 return actions, True
+            if isinstance(stmt, JSTryStmt):
+                if not env.collection_target:
+                    self._fail(env, stmt.span, "try/catch is unsupported in standalone Slint")
+                if stmt.finally_body is not None:
+                    self._fail(env, stmt.span, "try/finally is unsupported")
+                if stmt.catch_body is None:
+                    self._fail(env, stmt.span, "try without catch is unsupported")
+                if stmt.catch_param is not None:
+                    used_in_catch = free_identifiers(JSArrowFunc([], stmt.catch_body, stmt.span))
+                    if stmt.catch_param in used_in_catch:
+                        self._fail(
+                            env,
+                            stmt.span,
+                            f"inspecting caught exception '{stmt.catch_param}' is unsupported; omit or ignore the catch binding",
+                        )
+                eff_expected = expected
+                if eff_expected is None:
+                    eff_expected = (
+                        self._infer_sibling_return_hint(stmt.catch_body, env)
+                        or self._infer_sibling_return_hint(rest, env)
+                    )
+                try_actions, try_ret = self._branch(stmt.try_body, frame, env, body, eff_expected)
+                catch_actions, catch_ret = self._branch(stmt.catch_body, frame, env, body, eff_expected)
+                actions.append(IRTryCatchAction(try_actions, catch_actions))
+                if try_ret and catch_ret:
+                    return actions, True
+                continue
             if isinstance(stmt, JSSwitchStmt):
                 from ..react.reducer_model import _ReducerError, gather_switch_case_stmts
 
@@ -987,17 +1101,80 @@ class FunctionCompiler:
                     }
                     self._bind_virtual_object_pattern(stmt.pattern, obj_b, obj_s, env, actions, body)
                     continue
-                value, t = self._value(stmt.init, env)
+                var_hint = None
+                if isinstance(stmt, JSVarDecl) and stmt.type_hint is not None and self.registry.is_resolved(stmt.type_hint):
+                    var_hint = stmt.type_hint
+                self._mark_date_aliases(stmt.init, body)
+                value, t = self._value(stmt.init, env, expected=var_hint)
                 known, static = try_eval_static(stmt.init, env)
                 static_value = static if known else _static_ir(value)
                 if isinstance(stmt, JSVarDecl):
-                    self._bind(stmt.name, value, t, static_value, env, actions, body)
+                    self._bind(stmt.name, value, t, static_value, env, actions, body, store=True)
+                    bound_ref = env.local_exprs[stmt.name][0]
+                    if isinstance(bound_ref, IRVarRefExpr) and bound_ref.scope == "local":
+                        if env.collection_target and stmt.kind == "let":
+                            body.mutable_locals[stmt.name] = (bound_ref.name, t)
+                        if t.kind == "date" and isinstance(stmt.init, JSNewExpr):
+                            body.date_locals[stmt.name] = bound_ref.name
                 else:
                     temp = self._name("destructured")
                     self._bind(temp, value, t, static_value, env, actions, body)
                     self._bind_pattern(stmt.pattern, env.local_exprs.pop(temp)[0], t, static_value, env, actions, body)
                 continue
             if isinstance(stmt, JSExprStmt):
+                # Support local `let` reassignment (e.g. `let parsed = fallback; try { parsed = JSON.parse(raw); } catch {}`).
+                if (
+                    env.collection_target
+                    and isinstance(stmt.expr, JSAssignExpr)
+                    and stmt.expr.op == "="
+                    and isinstance(stmt.expr.left, JSIdent)
+                    and stmt.expr.left.name in body.mutable_locals
+                ):
+                    target_local, target_t = body.mutable_locals[stmt.expr.left.name]
+                    self._mark_date_aliases(stmt.expr.right, body)
+                    if target_t.kind == "date" and not isinstance(stmt.expr.right, JSNewExpr):
+                        body.aliased_dates.add(stmt.expr.left.name)
+                    rhs_val, rhs_t = self._value(stmt.expr.right, env, expected=target_t)
+                    converted = coerce_value(rhs_val, rhs_t, target_t, self.registry)
+                    if converted is None:
+                        self._fail(env, stmt.span, f"cannot assign '{rhs_t}' to local '{stmt.expr.left.name}' of type '{target_t}'")
+                    actions.append(IRSetLocalAction(target_local, converted))
+                    env.static_values.pop(stmt.expr.left.name, None)
+                    continue
+                # Support unaliased local Date mutation statements (e.g. `d.setDate(d.getDate() + 1);`).
+                if (
+                    env.collection_target
+                    and isinstance(stmt.expr, JSCallExpr)
+                    and not stmt.expr.optional
+                    and isinstance(stmt.expr.callee, JSMemberExpr)
+                    and not stmt.expr.callee.optional
+                    and isinstance(stmt.expr.callee.obj, JSIdent)
+                ):
+                    mname = static_member_key(stmt.expr.callee)
+                    target_name = stmt.expr.callee.obj.name
+                    if mname in DATE_MUTATOR_BUILTINS and target_name in env.local_exprs and env.local_exprs[target_name][1].kind == "date":
+                        if target_name not in body.date_locals or target_name in body.aliased_dates:
+                            self._fail(
+                                env,
+                                stmt.span,
+                                "mutating an aliased or shared Date reference is unsupported; construct a fresh Date copy with new Date(d.getTime())",
+                            )
+                        ir_builtin, min_a, max_a = DATE_MUTATOR_BUILTINS[mname]
+                        if not (min_a <= len(stmt.expr.args) <= max_a):
+                            self._fail(env, stmt.span, f"Date.{mname}() expects {min_a} to {max_a} numeric argument(s)")
+                        arg_irs = []
+                        for arg_e in stmt.expr.args:
+                            a_ir, a_t = self._value(arg_e, env)
+                            if a_t.kind not in ("int", "float"):
+                                self._fail(env, arg_e.span, f"Date.{mname}() requires numeric arguments")
+                            arg_irs.append(a_ir)
+                        local_id = body.date_locals[target_name]
+                        actions.append(IRSetLocalAction(
+                            local_id,
+                            IRCallExpr(ir_builtin, [IRVarRefExpr("local", local_id), *arg_irs]),
+                        ))
+                        continue
+                self._mark_date_aliases(stmt.expr, body)
                 value, t = self._value(stmt.expr, env)
                 if self.registry.is_resolved(t):
                     actions.append(IRLetAction(self._name("discarded"), t, value, explicit_type=True))
