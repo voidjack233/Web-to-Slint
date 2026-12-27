@@ -107,7 +107,6 @@ D.createRoot(document.getElementById("root")).render(J.jsx(c,{}));
             ("shown.length}</button>", "rows.length}</button>", "escapes its owning transaction"),
             (".filter(row =>", ".filter((row, index, input) =>", "original array argument"),
             ("const shown", "const sorted = rows.sort(); const shown", "shared in-place"),
-            ("text:label(row.details.title)", "text:label(row.details.title), extra:1.5", "floating-point collection operations"),
         ]:
             with self.subTest(error=error):
                 output = self.path / "generated"
@@ -245,7 +244,7 @@ export default function App() {
         for expr, diagnostic in [
             ("alias.sort((a,b) => a.rank - b.rank)", "shared in-place .sort()"),
             ("rows.toSorted()", "default ordering is only supported for primitive rows"),
-            ("rows.toSorted((a,b) => a.rank - b.rank + 1)", "provable integer or string key"),
+            ("rows.toSorted((a,b) => a.rank - b.rank + 1)", "provable numeric or string key"),
             ("rows.some(row => { row.rank = 1; return true; })", "mutation"),
             ("rows.find((row, index, source) => true)", "original array argument"),
             ("rows.reduce((acc,row) => acc + row.rank)", "explicit initializer"),

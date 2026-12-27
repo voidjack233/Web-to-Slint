@@ -39,6 +39,7 @@ class RustLowerer:
         self.plan = plan
         self.collection = plan.collections[0] if plan.collections else None
         self.sources = plan.sources
+        self.collection_indices = {c.name: i for i, c in enumerate(plan.collections)}
         self.schemas = {schema.name: schema for schema in plan.semantic.structs}
         self.fields = {
             name: {field.name: (f"field_{i}", field.field_type) for i, field in enumerate(schema.fields)}
@@ -745,6 +746,9 @@ class RustLowerer:
             for state in self.plan.hosted_state
         })
 
+    def model_revision(self, name):
+        return f"model_revision_{self.collection_indices[name]}"
+
     def event(self, index: int, port: EventPort):
         scope = self.state_scope()
         args = tuple((f"input_{i}", self.ty(t)) for i, (_, t) in enumerate(port.arguments))
@@ -752,11 +756,34 @@ class RustLowerer:
             ("event", ref.name): (r.Name(name), t)
             for (ref, t), (name, _) in zip(port.arguments, args)
         })
+        for i, collection in enumerate(self.plan.collections):
+            if collection.value_type.kind != "list":
+                cache = _field("self", f"collection_{i}")
+                cached = r.Method(r.Method(cache, "as_deref"), "expect",
+                                  (r.Literal("collection cache was initialized"),))
+                scope.values["derived", collection.name] = (r.Unary("*", cached), collection.value_type)
         for j, derived in enumerate(self.plan.hosted_derived):
             cache = _field("self", f"derived_{j}")
             cached = r.Method(r.Method(cache, "as_deref"), "expect",
                               (r.Literal("derived cache was initialized"),))
             scope.values["derived", derived.name] = (r.Unary("*", cached), derived.value_type)
+        captures = []
+        for capture in port.rows:
+            i = self.collection_indices[capture.collection]
+            elem = self.plan.collections[i].value_type.element_type
+            revision = scope.values["event", capture.revision][0]
+            row_index = scope.values["event", capture.index][0]
+            stale = r.Binary(revision, "!=", _field("self", self.model_revision(capture.collection)))
+            error = r.Call("Err", (r.Literal("stale collection row callback"),))
+            captures.append(r.If(r.Binary(stale, "||", r.Binary(row_index, "<", r.Literal(0))), (
+                r.Return(error),
+            )))
+            slot = _field("self", f"collection_{i}")
+            rows = r.Try(r.Method(r.Method(slot, "as_deref"), "ok_or", (r.Literal("model was not published"),)))
+            find = r.Method(rows, "get", (r.Cast(row_index, r.Type("usize")),))
+            value = r.Try(r.Method(r.Method(find, "cloned"), "ok_or", (r.Literal("stale collection row index"),)))
+            captures.append(r.Let(capture.name, value, self.ty(elem)))
+            scope.values["local", capture.name] = (r.Name(capture.name), elem)
         parameters = (("&mut self", None), *args)
         generics = ()
         if self.caps.event_uses_env(index):
@@ -778,8 +805,18 @@ class RustLowerer:
         for name in touched:
             state_field = self.states[name]
             flag = _field("changes", state_field)
-            if name in self.plan.scalar_fields or self._type_contains_int64(state_by_name[name].value_type):
-                st_t = state_by_name[name].value_type
+            st_t = state_by_name[name].value_type
+            if name in self.sources and self._type_contains_float(st_t):
+                old = "old_" + state_field
+                current = _field("self", state_field)
+                before.append(r.Let(old, r.Method(current, "clone")))
+                old_rows = r.Method(r.Name(old), "as_ref")
+                new_rows = r.Method(current, "as_ref")
+                same_vector = r.Call("Rc::ptr_eq", (r.Unary("&", r.Name(old)), r.Unary("&", current)))
+                comparisons.append(r.Assign(flag, r.Binary(
+                    r.Unary("!", same_vector), "&&", self._cache_unequal(old_rows, new_rows, st_t)
+                )))
+            elif name in self.plan.scalar_fields or self._type_contains_int64(st_t):
                 old = "old_" + state_field
                 before.append(r.Let(old, self.value(IRVarRefExpr("state", name), scope)))
                 comparisons.append(r.Assign(flag, self._cache_unequal(r.Name(old), _field("self", state_field), st_t)))
@@ -792,7 +829,7 @@ class RustLowerer:
         return r.Function(
             f"dispatch_{index}", parameters,
             (r.Let("changes", r.Call("Changes::default"), mutable=True),
-             *before, *statements, *comparisons,
+             *captures, *before, *statements, *comparisons,
              r.Return(r.Call("Ok", (r.Choose(dirty, r.Call("Some", (view,)), r.Name("None")),)))),
             result, "pub(super) ", generics=generics,
         )
@@ -803,20 +840,26 @@ class RustLowerer:
             (self.states[s.name], _generic("Rc", self.ty(s.value_type)) if s.name in self.sources else self.ty(s.value_type))
             for s in self.plan.hosted_state
         )
-        scalar_types = tuple((self.plan.scalar_fields[s.name].replace("-", "_"), self.ty(s.value_type))
-                             for s in self.plan.hosted_state if s.name in self.plan.scalar_fields)
+        patch_states = self.plan.model_state_projections
+        scalar_types = tuple(
+            (self.plan.scalar_fields[s.name].replace("-", "_"),
+             _generic("Option", self.ty(s.value_type)) if s.name in patch_states else self.ty(s.value_type))
+            for s in self.plan.hosted_state if s.name in self.plan.scalar_fields
+        )
         cache_types = tuple(_generic("Option", _generic("Rc", self.ty(c.value_type))) for c in self.plan.collections)
         caches = tuple((f"collection_{i}", t) for i, t in enumerate(cache_types))
         derived_cache_types = tuple(_generic("Option", _generic("Rc", self.ty(d.value_type))) for d in self.plan.hosted_derived)
         derived_caches = tuple((f"derived_{j}", t) for j, t in enumerate(derived_cache_types))
+        revisions = tuple((self.model_revision(c.name), r.Type("i32"))
+                          for c in self.plan.collections if c.name in self.plan.model_rows)
         fields = (
             *((self.plan.collection_fields[c.name].value.replace("-", "_"), t)
               for c, t in zip(self.plan.collections, cache_types)),
             *((self.plan.derived_fields[d.name].replace("-", "_"), t)
               for d, t in zip(self.plan.hosted_derived, derived_cache_types)),
-            *scalar_types,
+            *scalar_types, *revisions,
         )
-        change_fields_list = []
+        change_fields_list = [("initial", r.Type("bool"))] if patch_states else []
         for s in self.plan.hosted_state:
             if s.name in self.sources or s.name in self.plan.scalar_fields or self._type_contains_int64(s.value_type):
                 change_fields_list.append((self.states[s.name], r.Type("bool")))
@@ -830,6 +873,7 @@ class RustLowerer:
                 value = r.Call("Rc::new", (value,))
             initializers.append((self.states[state.name], value))
         initializers.extend((field, r.Name("None")) for field, _ in (*caches, *derived_caches))
+        initializers.extend((field, r.Literal(0)) for field, _ in revisions)
         if self.uses_env:
             env_param = ("env" if self.caps.init_uses_env else "_env", r.Type("E", reference="&mut "))
             constructor = r.Function(
@@ -841,15 +885,26 @@ class RustLowerer:
                                      _result(r.Type("Self")), "pub(super) ")
         stage_scope = self.state_scope()
         steps, results = lower_collections(self, stage_scope)
-        scalar_values = tuple(
-            (self.plan.scalar_fields[s.name].replace("-", "_"), self.value(IRVarRefExpr("state", s.name), stage_scope))
-            for s in self.plan.hosted_state if s.name in self.plan.scalar_fields
-        )
+        scalar_values = []
+        for s in self.plan.hosted_state:
+            if field := self.plan.scalar_fields.get(s.name):
+                value = self.value(IRVarRefExpr("state", s.name), stage_scope)
+                if s.name in patch_states:
+                    dirty = r.Binary(_field("changes", "initial"), "||", _field("changes", self.states[s.name]))
+                    value = r.Choose(dirty, r.Call("Some", (value,)), r.Name("None"))
+                scalar_values.append((field.replace("-", "_"), value))
+        revision_values = tuple((field, _field("self", field)) for field, _ in revisions)
         refresh = r.Function("refresh", (("&mut self", None), ("changes", r.Type("Changes"))), (
-            *steps, r.Return(r.Call("Ok", (r.StructValue("View", (*results, *scalar_values)),))),
+            *steps, r.Return(r.Call("Ok", (r.StructValue("View", (*results, *scalar_values, *revision_values)),))),
         ), _result(r.Type("View")))
+        initial_changes = r.Call("Changes::default")
+        if patch_states:
+            initial_changes = r.Block((
+                r.Let("changes", initial_changes, mutable=True),
+                r.Assign(_field("changes", "initial"), r.Literal(True)),
+            ), r.Name("changes"))
         view = r.Function("view", (("&mut self", None),), (
-            r.Return(r.Method(r.Name("self"), "refresh", (r.Call("Changes::default"),))),
+            r.Return(r.Method(r.Name("self"), "refresh", (initial_changes,))),
         ), _result(r.Type("View")), "pub(super) ")
         transactions = [self.event(i, port) for i, port in enumerate(self.plan.events)]
 
@@ -1152,7 +1207,7 @@ class RustLowerer:
             *((dispatch_result,) if transactions else ()),
             *((r.Constant("MAX_ROWS", r.Type("usize"), r.Name("i32::MAX as usize")),) if needs_bound else ()),
             *extra_helpers,
-            *records, r.Struct("State", (*state_types, *caches, *derived_caches), ("Clone",), "pub(super) "),
+            *records, r.Struct("State", (*state_types, *caches, *derived_caches, *revisions), ("Clone",), "pub(super) "),
             r.Struct("Changes", change_fields, ("Default",)),
             r.Struct("View", tuple((f"pub(super) {n}", t) for n, t in fields), visibility="pub(super) "),
             count, *((index,) if any(

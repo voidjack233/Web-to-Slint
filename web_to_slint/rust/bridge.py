@@ -168,7 +168,7 @@ class BridgeLowerer:
             r.Let("snapshot", r.Method(r.Name("ui"), "get_" + property_name), mutable=True),
             r.Assign(r.Field(snapshot, "ready"), r.Literal(True)),
         ]
-        for collection in self.plan.collections:
+        for index, collection in enumerate(self.plan.collections):
             fields = self.plan.collection_fields[collection.name]
             name = fields.value.replace("-", "_")
             projected = r.Field(r.Name("view"), name)
@@ -181,7 +181,14 @@ class BridgeLowerer:
                 continue
             count = fields.count.replace("-", "_")
             empty = fields.empty.replace("-", "_")
-            transform = r.Closure(("row",), (r.Return(self._boundary(t.element_type, r.Name("row"), borrowed=True)),))
+            row = self._boundary(t.element_type, r.Name("row"), borrowed=True)
+            if schema := self.plan.model_rows.get(collection.name):
+                members = self.symbols.struct_fields[schema.name]
+                row = r.StructValue("ui::" + _rust_member(self.symbols.struct_names[schema.name]), (
+                    (_rust_member(members["payload"]), row),
+                    (_rust_member(members["revision"]), r.Field(r.Name("view"), f"model_revision_{index}")),
+                ))
+            transform = r.Closure(("row",), (r.Return(row),))
             rows = r.Method(r.Method(r.Method(value, "iter"), "map", (transform,)), "collect")
             prepare.append(r.IfLet("Some(value)", projected, (
                 r.Let("count", r.Call("logic::count_as_int", (r.Method(value, "len"),))),
@@ -200,7 +207,14 @@ class BridgeLowerer:
         for state in self.plan.hosted_state:
             if field := self.plan.scalar_fields.get(state.name):
                 name = field.replace("-", "_")
-                prepare.append(r.Assign(r.Field(snapshot, name), self._boundary(state.value_type, r.Field(r.Name("view"), name))))
+                target = r.Field(snapshot, name)
+                value = r.Field(r.Name("view"), name)
+                if state.name in self.plan.model_state_projections:
+                    prepare.append(r.IfLet("Some(value)", value, (
+                        r.Assign(target, self._boundary(state.value_type, r.Name("value"))),
+                    )))
+                else:
+                    prepare.append(r.Assign(target, self._boundary(state.value_type, value)))
         publish = r.Function("publish", (("ui", r.Type(ui_app, reference="&")), ("view", r.Type("logic::View"))), (
             *prepare, r.Evaluate(r.Method(r.Name("ui"), "set_" + property_name, (snapshot,))),
         ))

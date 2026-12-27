@@ -156,6 +156,7 @@ def compile_ir_bundle(
                     "count": plan.collection_fields[c.name].count,
                     "empty": plan.collection_fields[c.name].empty,
                     "type": str(c.value_type),
+                    **({"row_payload": "payload", "row_revision": "revision"} if c.name in plan.model_rows else {}),
                     "dependencies": {
                         "state": plan.collection_dependencies[c.name].state,
                         "derived": plan.collection_dependencies[c.name].derived,

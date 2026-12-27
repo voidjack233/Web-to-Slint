@@ -6,8 +6,9 @@ from dataclasses import dataclass, field, fields, is_dataclass, replace
 from typing import Any, Literal
 
 from .ir import (
+    COLLECTION_ACCUMULATOR, COLLECTION_INDEX, COLLECTION_ITEM,
     Diagnostic, IRAction, IRBinaryExpr, IRCallExpr, IRCollectionDerivation, IRCollectionExpr,
-    IRCollectionMutateAction, IRComponentInstance, IRConditionalNode, IRDerivedDecl, IRDocument,
+    IRCollectionMutateAction, IRCollectionStage, IRComponentInstance, IRConditionalNode, IRDerivedDecl, IRDocument,
     IREmitCallbackAction, IRExpr, IRCallbackDecl, IRCallbackHandler, IRFieldAccessExpr, IRIfAction,
     IRIndexExpr, IRListConcatExpr, IRLiteralExpr, IRNode, IRPropDecl, IRReducerDecl, IRRepeatNode,
     IRSetFieldAction, IRSetStateAction, IRStateDecl, IRStruct, IRStructField, IRStructLiteralExpr,
@@ -29,6 +30,14 @@ class TargetError(ValueError):
         ))
 
 
+@dataclass(frozen=True)
+class RowCapture:
+    name: str
+    collection: str
+    index: str
+    revision: str
+
+
 @dataclass
 class EventPort:
     name: str
@@ -36,6 +45,7 @@ class EventPort:
     actions: list[IRAction]
     span: SourceSpan | None = None
     call_args: list[IRExpr] | None = None
+    rows: tuple[RowCapture, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -81,6 +91,10 @@ class TargetPlan:
     derived_fields: dict[str, str] = field(default_factory=dict)
     tracked_state_fields: dict[str, tuple[tuple[str, ...], ...]] = field(default_factory=dict)
     capabilities: CapabilityAnalysis = field(default_factory=CapabilityAnalysis)
+    model_rows: dict[str, IRStruct] = field(default_factory=dict)
+    evaluation_order: tuple[str, ...] = ()
+    float_collections: frozenset[str] = frozenset()
+    model_state_projections: frozenset[str] = frozenset()
 
     @property
     def collection(self) -> IRCollectionDerivation:
@@ -201,7 +215,7 @@ def allocate_targets(
     problems = [d for d in ir.diagnostics if d.level == "warning"]
     if problems:
         raise TargetError(problems)
-    collections = ir.collection_derivations
+    collections = list(ir.collection_derivations)
     reducers = ir.reducers
     span = (
         collections[0].span if collections
@@ -238,14 +252,23 @@ def allocate_targets(
     def contains_float(t):
         return contains_kind(t, "float")
 
+    if frontend_numeric:
+        sources |= {
+            s.name for s in ir.state
+            if s.name not in reducer_states and s.collection_owned
+            and s.value_type.kind == "list" and contains_float(s.value_type)
+        }
+
     fn_map = {fn.name: fn for fn in ir.functions}
     const_by_name = {c.name: c for c in ir.constants}
     derived_by_name = {d.name: d for d in ir.derived}
     typed_refs = {
         **{("state", name): decl.value_type for name, decl in states.items()},
         **{("derived", name): decl.value_type for name, decl in derived_by_name.items()},
+        **{("derived", c.name): c.value_type for c in collections},
         **{("const", name): decl.value_type for name, decl in const_by_name.items()},
     }
+    float_collections: set[str] = set()
 
     def numeric(item, seen=frozenset()):
         if isinstance(item, IRLiteralExpr):
@@ -270,6 +293,8 @@ def allocate_targets(
                 t = _resolve_field_path_type(t, (*item.field_path, *path), schemas) if t is not None else None
                 if t is not None and contains_float(t):
                     return True
+                if item.scope == "derived" and item.name in float_collections:
+                    return True
                 key = (item.scope, item.name)
                 if key not in seen and item.scope == "const" and item.name in const_by_name:
                     return any(numeric(sub, seen | {key}) for sub in walk(const_by_name[item.name].value))
@@ -279,6 +304,22 @@ def allocate_targets(
 
     def has_numeric(value):
         return frontend_numeric and any(numeric(item) for item in walk(value))
+
+    if frontend_numeric:
+        # Output schemas can lose their floats (for example, map to IDs).
+        # Preserve the model boundary throughout the dependent collection chain.
+        remaining = list(collections)
+        while remaining:
+            affected = [
+                c for c in remaining
+                if contains_float(c.source_type)
+                or any(contains_float(stage.input_type) or contains_float(stage.output_type) for stage in c.stages)
+                or has_numeric((c.source, c.stages, c.dependencies))
+            ]
+            if not affected:
+                break
+            float_collections.update(c.name for c in affected)
+            remaining = [c for c in remaining if c.name not in float_collections]
 
     numeric_states = {
         name for name, decl in states.items()
@@ -291,32 +332,34 @@ def allocate_targets(
                 for handler in handlers.values():
                     if has_numeric(handler):
                         numeric_states.update(state_writes(handler))
-    domain_states = reducer_states | numeric_states
-
-    if frontend_numeric:
-        def float_model(t, seen=frozenset()):
-            if t.kind == "list":
-                return contains_float(t)
-            if t.kind == "nullable" and t.element_type is not None:
-                return float_model(t.element_type, seen)
-            if t.kind == "struct" and t.struct_name in schemas and t.struct_name not in seen:
-                return any(float_model(f.field_type, seen | {t.struct_name}) for f in schemas[t.struct_name].fields)
-            return False
-
-        if any(float_model(t) for t in (*typed_refs.values(), *(p.value_type for p in ir.props))):
-            fail("floating-point collection elements are outside the frontend Rust subset")
-        for pipeline in walk(ir):
-            if isinstance(pipeline, (IRCollectionExpr, IRCollectionDerivation)):
-                if has_numeric(pipeline.source) or any(
-                    contains_float(stage.input_type) or contains_float(stage.output_type) or has_numeric(stage)
-                    for stage in pipeline.stages
-                ):
-                    fail(
-                        "floating-point collection operations are outside the frontend Rust subset",
-                        pipeline.span if isinstance(pipeline, IRCollectionDerivation) else None,
-                    )
-
     ui_fields: dict[str, IRDerivedDecl] = {}
+    model_aliases: dict[tuple[str, tuple[str, ...]], str] = {}
+    wrapped_models: set[str] = set()
+    repeat_number = 0
+
+    def repeat_model(iterable):
+        if not isinstance(iterable, IRVarRefExpr):
+            return iterable
+        base = typed_refs.get((iterable.scope, iterable.name))
+        t = _resolve_field_path_type(base, iterable.field_path, schemas) if base is not None else None
+        if t is None or t.kind != "list" or not contains_float(t):
+            return iterable
+        if iterable.scope == "state":
+            key = (iterable.name, iterable.field_path)
+            if key not in model_aliases:
+                name = f"w2s-model-{len(model_aliases) + 1}"
+                while ("derived", name) in typed_refs or name in states:
+                    name += "-generated"
+                model_aliases[key] = name
+                typed_refs["derived", name] = t
+                collections.append(IRCollectionDerivation(
+                    name, iterable, t, False, (IRCollectionStage("slice", t.element_type, t),),
+                    None, span,
+                ))
+                float_collections.add(name)
+            return IRVarRefExpr("derived", model_aliases[key])
+        return iterable
+
 
     def inactive_value(t):
         if t.kind == "struct" and t.struct_name in schemas:
@@ -336,6 +379,7 @@ def allocate_targets(
         # A binding with loop or component-local inputs needs a distinct runtime
         # invocation for each instance, so it cannot be a root snapshot field.
         if any(isinstance(ref, IRVarRefExpr) and ref.scope not in {"state", "derived", "const"}
+               and not (ref.scope == "local" and ref.name in {COLLECTION_ITEM, COLLECTION_INDEX, COLLECTION_ACCUMULATOR})
                for ref in walk((expr, active))):
             fail("floating-point UI computations require root state or closed inputs")
         if text:
@@ -378,10 +422,44 @@ def allocate_targets(
     def when_active(active, condition):
         return condition if active is None else IRBinaryExpr("&&", active, condition)
 
-    def lower_ui(node, active=None):
+    def reads_float_row(value, row_bindings):
+        if isinstance(value, (IRVarRefExpr, IRFieldAccessExpr)):
+            path = ()
+            while isinstance(value, IRFieldAccessExpr):
+                path = (value.field, *path)
+                value = value.target
+            if isinstance(value, IRVarRefExpr) and value.scope == "loop_item" and value.name in row_bindings:
+                field = _resolve_field_path_type(row_bindings[value.name], (*value.field_path, *path), schemas)
+                return field is not None and contains_float(field)
+        if isinstance(value, dict):
+            return any(reads_float_row(item, row_bindings) for item in value.values())
+        if isinstance(value, (list, tuple)):
+            return any(reads_float_row(item, row_bindings) for item in value)
+        if is_dataclass(value) and not isinstance(value, (IRType, Diagnostic, SourceSpan)):
+            return any(reads_float_row(getattr(value, f.name), row_bindings) for f in fields(value))
+        return False
+
+    def lower_ui(node, active=None, row_bindings=None):
+        nonlocal repeat_number
+        row_bindings = row_bindings or {}
+        if isinstance(node, IRNode) and row_bindings:
+            conditions = (node.dynamic_classes, node.conditional_styles)
+            values = (node.dynamic_text, node.dynamic_styles, node.dynamic_attributes)
+            if reads_float_row(conditions, row_bindings) or any(
+                reads_float_row(item, row_bindings) for item in walk(values)
+                if isinstance(item, (IRBinaryExpr, IRUnaryExpr, IRTernaryExpr, IRIndexExpr))
+                or isinstance(item, IRCallExpr) and item.callee not in ("str", "len")
+            ):
+                fail("floating-point row calculations require a Rust collection projection", node.source_span)
+        if isinstance(node, (IRNode, IRComponentInstance)) and row_bindings:
+            handlers = node.events if isinstance(node, IRNode) else node.event_handlers
+            for handler in handlers.values():
+                if any(isinstance(ref, IRVarRefExpr) and ref.scope in ("loop_item", "loop_index")
+                       and ref.name in row_bindings for ref in walk(handler)):
+                    numeric_states.update(state_writes(handler))
         if isinstance(node, IRNode):
             return replace(
-                node, children=[lower_ui(child, active) for child in node.children],
+                node, children=[lower_ui(child, active, row_bindings) for child in node.children],
                 dynamic_text=project_ui(node.dynamic_text, IRType.string(), active, text=True),
                 dynamic_classes=[(project_ui(test, IRType.bool(), active), names) for test, names in node.dynamic_classes],
                 conditional_styles=[(project_ui(test, IRType.bool(), active), rules) for test, rules in node.conditional_styles],
@@ -395,30 +473,79 @@ def allocate_targets(
                 },
             )
         if isinstance(node, IRConditionalNode):
+            if reads_float_row(node.condition, row_bindings):
+                fail("floating-point row conditions require a Rust collection projection")
             condition = project_ui(node.condition, IRType.bool(), active)
             then = when_active(active, condition)
             otherwise = when_active(active, IRUnaryExpr("!", condition))
             return replace(node, condition=condition,
-                           then_children=[lower_ui(child, then) for child in node.then_children],
-                           else_children=[lower_ui(child, otherwise) for child in node.else_children])
+                           then_children=[lower_ui(child, then, row_bindings) for child in node.then_children],
+                           else_children=[lower_ui(child, otherwise, row_bindings) for child in node.else_children])
         if isinstance(node, IRRepeatNode):
-            if has_numeric((node.iterable, node.filter_condition, node.key_expr)):
-                fail("floating-point collection operations are outside the frontend Rust subset")
-            rows_present = IRBinaryExpr(">", IRCallExpr("len", [node.iterable]), IRLiteralExpr(0, IRType.int()))
+            if has_numeric((node.filter_condition, node.key_expr)):
+                fail("floating-point repeater predicates and keys require a Rust collection projection")
+            iterable = repeat_model(node.iterable)
+            wrapped = (
+                isinstance(iterable, IRVarRefExpr) and iterable.scope == "derived"
+                and not iterable.field_path and iterable.name in float_collections
+                and typed_refs["derived", iterable.name].kind == "list"
+            )
+            index_name = node.index_name
+            inner = {k: v for k, v in row_bindings.items() if k not in (node.item_name, index_name)}
+            if wrapped:
+                wrapped_models.add(iterable.name)
+                repeat_number += 1
+                index_name = index_name or f"#w2s-index-{repeat_number}"
+                inner[node.item_name] = typed_refs["derived", iterable.name].element_type
+                inner[index_name] = IRType.int()
+            if reads_float_row((node.filter_condition, node.key_expr), inner):
+                fail("floating-point repeater predicates and keys require a Rust collection projection")
+            rows_present = IRBinaryExpr(">", IRCallExpr("len", [iterable]), IRLiteralExpr(0, IRType.int()))
             nonempty = when_active(active, rows_present)
             condition = project_ui(node.filter_condition, IRType.bool(), nonempty)
             row_active = when_active(nonempty, condition) if condition is not None else nonempty
-            return replace(node, template=lower_ui(node.template, row_active), filter_condition=condition)
+            return replace(node, iterable=iterable, template=lower_ui(node.template, row_active, inner),
+                           filter_condition=condition, index_name=index_name)
         if isinstance(node, IRComponentInstance):
             props = {p.name: p.value_type for comp in ir.components if comp.name == node.component_name for p in comp.props}
-            return replace(node, children=[lower_ui(child, active) for child in node.children],
+            return replace(node, children=[lower_ui(child, active, row_bindings) for child in node.children],
                            prop_bindings={key: project_ui(value, props[key], active) if key in props else value
                                           for key, value in node.prop_bindings.items()})
         return node
 
+    def resolve_repeat_indices(value, indices):
+        nonlocal repeat_number
+        if isinstance(value, IRVarRefExpr) and value.scope == "loop_index":
+            return replace(value, name=indices[value.name]) if value.name in indices else value
+        if isinstance(value, IRRepeatNode):
+            iterable = resolve_repeat_indices(value.iterable, indices)
+            index = value.index_name
+            scoped = {k: v for k, v in indices.items() if k not in (value.item_name, index)}
+            if (index is not None and isinstance(iterable, IRVarRefExpr)
+                    and iterable.scope == "derived" and iterable.name in wrapped_models):
+                repeat_number += 1
+                scoped[index] = f"#w2s-index-{repeat_number}"
+                index = scoped[index]
+            return replace(value, iterable=iterable, index_name=index,
+                           template=resolve_repeat_indices(value.template, scoped),
+                           key_expr=resolve_repeat_indices(value.key_expr, scoped),
+                           filter_condition=resolve_repeat_indices(value.filter_condition, scoped))
+        if isinstance(value, dict):
+            return {k: resolve_repeat_indices(v, indices) for k, v in value.items()}
+        if isinstance(value, list):
+            return [resolve_repeat_indices(v, indices) for v in value]
+        if isinstance(value, tuple):
+            return tuple(resolve_repeat_indices(v, indices) for v in value)
+        if is_dataclass(value) and not isinstance(value, (Diagnostic, IRType, SourceSpan)):
+            return replace(value, **{f.name: resolve_repeat_indices(getattr(value, f.name), indices) for f in fields(value)})
+        return value
+
     if frontend_numeric:
         root = lower_ui(ir.root)
-        ir = replace(ir, root=root, derived=[*ir.derived, *ui_fields.values()])
+        if wrapped_models:
+            root = resolve_repeat_indices(root, {})
+        ir = replace(ir, root=root, derived=[*ir.derived, *ui_fields.values()], collection_derivations=collections)
+    domain_states = reducer_states | numeric_states
     if not collections and not reducers and not numeric_states and not has_numeric(ir.derived):
         fail("slint-rust requires a materialized collection operation, useReducer, or hosted numeric computation in the exported root")
 
@@ -620,12 +747,43 @@ def allocate_targets(
         visit_value(items)
         return reads, read_paths
 
+    # Identify derived declarations that require Rust evaluation (e.g. inline
+    # collection pipelines, exact JS trim, UTF-16 length, or reading derived lists).
+    hosted_derived: list[HostedDerived] = []
+    hosted_derived_names: set[str] = set()
+    derived_by_name.update((d.name, d) for d in ir.derived)
+    hosting = set()
+    pending = set()
+
+    def host_derived(d):
+        if d.name in hosted_derived_names:
+            return
+        if d.name in hosting:
+            fail(f"circular Rust derived dependency involving '{d.name}'")
+        hosting.add(d.name)
+        if frontend_numeric:
+            for ref in walk(d.expression):
+                if isinstance(ref, IRVarRefExpr) and ref.scope == "derived" and ref.name in derived_by_name:
+                    host_derived(derived_by_name[ref.name])
+        if not supported(d.value_type):
+            fail(f"Rust derived value '{d.name}' uses unsupported type '{d.value_type}'")
+        reads, read_paths = collect_reads_in(d.expression, span)
+        deps_obj = CollectionDependencies(
+            tuple(name for name in states if ("state", name) in reads),
+            tuple(name for name in known if ("derived", name) in reads),
+            tuple(sorted(read_paths)),
+        )
+        hosted_derived.append(HostedDerived(d.name, d.value_type, d.expression, deps_obj, span))
+        hosted_derived_names.add(d.name)
+        known[d.name] = d.value_type
+        hosting.remove(d.name)
+
     for collection in collections:
         location = collection.span
         source = collection.source
         if isinstance(source, IRVarRefExpr):
             if source.scope == "state":
-                if source.name in reducer_states:
+                if source.name in reducer_states or collection.name in model_aliases.values():
                     resolved_t = _resolve_field_path_type(states[source.name].value_type, source.field_path, schemas)
                     if resolved_t is None or resolved_t != collection.source_type:
                         fail(f"collection source '{source.name}' has an incompatible state type", location)
@@ -644,6 +802,10 @@ def allocate_targets(
             reject_int64_boundary(payload, f"collection '{collection.name}' output", location)
             if not supported(stage.input_type) or not supported(payload):
                 fail("Rust collections require dense bool, int, float, string, or supported structured values", location)
+        if frontend_numeric:
+            for ref in walk((collection.stages, collection.dependencies)):
+                if isinstance(ref, IRVarRefExpr) and ref.scope == "derived" and ref.name in derived_by_name:
+                    host_derived(derived_by_name[ref.name])
         reads, read_paths = collect_reads_in((source, collection.stages), location, allow_source=source)
         if collection.dependencies is not None:
             deps: set[tuple[str, str]] = set()
@@ -705,37 +867,6 @@ def allocate_targets(
             tuple(sorted(read_paths)),
         )
 
-    # Identify derived declarations that require Rust evaluation (e.g. inline
-    # collection pipelines, exact JS trim, UTF-16 length, or reading derived lists).
-    hosted_derived: list[HostedDerived] = []
-    hosted_derived_names: set[str] = set()
-    derived_by_name.update((d.name, d) for d in ir.derived)
-    hosting = set()
-    pending = set()
-
-    def host_derived(d):
-        if d.name in hosted_derived_names:
-            return
-        if d.name in hosting:
-            fail(f"circular Rust derived dependency involving '{d.name}'")
-        hosting.add(d.name)
-        if frontend_numeric:
-            for ref in walk(d.expression):
-                if isinstance(ref, IRVarRefExpr) and ref.scope == "derived" and ref.name in derived_by_name:
-                    host_derived(derived_by_name[ref.name])
-        if not supported(d.value_type):
-            fail(f"Rust derived value '{d.name}' uses unsupported type '{d.value_type}'")
-        reads, read_paths = collect_reads_in(d.expression, span)
-        deps_obj = CollectionDependencies(
-            tuple(name for name in states if ("state", name) in reads),
-            tuple(name for name in known if ("derived", name) in reads),
-            tuple(sorted(read_paths)),
-        )
-        hosted_derived.append(HostedDerived(d.name, d.value_type, d.expression, deps_obj, span))
-        hosted_derived_names.add(d.name)
-        known[d.name] = d.value_type
-        hosting.remove(d.name)
-
     if frontend_numeric:
         for ref in walk(ir.root):
             if isinstance(ref, (IRSetStateAction, IRSetFieldAction)) and (
@@ -750,27 +881,28 @@ def allocate_targets(
                                                  numeric if frontend_numeric else None):
             host_derived(d)
 
-    # Validate collection DAG order.
     by_name = {c.name: c for c in collections}
-    ordered = []
+    scheduled = {**dependencies, **{d.name: d.dependencies for d in hosted_derived}}
+    evaluation_order = []
     visiting = []
     visited = set()
 
     def visit(name):
-        if name in visited or name not in by_name:
+        if name in visited:
             return
         if name in visiting:
             trail = visiting[visiting.index(name):] + [name]
-            fail("circular collection dependency: " + " -> ".join(trail), by_name[name].span)
+            fail("circular collection dependency: " + " -> ".join(trail), by_name[name].span if name in by_name else span)
         visiting.append(name)
-        for upstream in dependencies[name].derived:
+        for upstream in scheduled[name].derived:
             visit(upstream)
         visiting.pop()
         visited.add(name)
-        ordered.append(by_name[name])
+        evaluation_order.append(name)
 
-    for collection in collections:
-        visit(collection.name)
+    for name in scheduled:
+        visit(name)
+    ordered = [by_name[name] for name in evaluation_order if name in by_name]
 
     owned = sources | criteria | domain_states
     for name in states:
@@ -931,7 +1063,7 @@ def allocate_targets(
         _scan_slint_writes(ir.root, {})
     tainted_slint_frozen = frozenset(tainted_slint_states)
 
-    def _collect_event_sites(node: Any, loop_env: dict[str, tuple[IRType, bool]]):
+    def _collect_event_sites(node: Any, loop_env: dict[str, tuple[IRType, bool]], row_env):
         if isinstance(node, IRRepeatNode):
             info = _infer_iterable_elem_type(node.iterable, loop_env)
             inner_env = dict(loop_env)
@@ -939,7 +1071,13 @@ def allocate_targets(
                 inner_env[node.item_name] = info
             if node.index_name:
                 inner_env[node.index_name] = (IRType.int(), False)
-            _collect_event_sites(node.template, inner_env)
+            inner_rows = {k: v for k, v in row_env.items() if k not in (node.item_name, node.index_name)}
+            if (isinstance(node.iterable, IRVarRefExpr) and node.iterable.scope == "derived"
+                    and node.iterable.name in wrapped_models):
+                row = (node.iterable.name, node.item_name, node.index_name)
+                inner_rows[node.item_name] = row
+                inner_rows[node.index_name] = row
+            _collect_event_sites(node.template, inner_env, inner_rows)
             return
         if isinstance(node, (IRNode, IRComponentInstance)):
             handlers = node.events if isinstance(node, IRNode) else node.event_handlers
@@ -949,7 +1087,10 @@ def allocate_targets(
                 actions = raw_handler.actions if is_cb_handler else raw_handler
                 writes = state_writes(actions)
                 if not writes & owned:
-                    if has_numeric(actions):
+                    if has_numeric(actions) or any(
+                        isinstance(ref, IRVarRefExpr) and ref.scope in ("loop_item", "loop_index")
+                        and ref.name in row_env for ref in walk(actions)
+                    ):
                         fail("floating-point action requires Rust-owned state", location)
                     continue
                 scratch = {name for name in writes - owned if name in states and states[name].visibility == "private"}
@@ -960,6 +1101,22 @@ def allocate_targets(
                     fail(f"Rust transaction from '{event}' needs a supported native event signature", location)
                 arguments: dict[tuple[str, str, tuple[str, ...]], tuple[IRVarRefExpr, IRType, IRExpr]] = {}
                 ref_rewrites: dict[tuple[str, str, tuple[str, ...]], IRExpr] = {}
+                captures: dict[tuple[str, str, str], RowCapture] = {}
+
+                def capture_row(row):
+                    if row not in captures:
+                        collection, item_name, index_name = row
+                        index_key = ("loop_index", index_name, ())
+                        index = IRVarRefExpr("event", f"cap_index_{len(arguments)}")
+                        revision = IRVarRefExpr("event", f"cap_revision_{len(arguments)}")
+                        arguments[index_key] = (index, IRType.int(), IRVarRefExpr("loop_index", index_name))
+                        arguments["row_revision", item_name, ()] = (
+                            revision, IRType.int(), IRVarRefExpr("loop_item", item_name, ("#w2s-revision",)),
+                        )
+                        ref_rewrites[index_key] = index
+                        local = IRVarRefExpr("local", f"captured_row_{len(captures)}")
+                        ref_rewrites["loop_item", item_name, ()] = local
+                        captures[row] = RowCapture(local.name, collection, index.name, revision.name)
                 cb_param_types = (
                     component_callbacks.get((node.component_name, event), [])
                     if isinstance(node, IRComponentInstance) else []
@@ -990,6 +1147,9 @@ def allocate_targets(
                             arguments[key] = (cap_ref, states[item.name].value_type, IRVarRefExpr("state", item.name))
                             ref_rewrites[key] = cap_ref
                         continue
+                    if item.scope in ("loop_item", "loop_index") and item.name in row_env:
+                        capture_row(row_env[item.name])
+                        continue
                     if item.scope == "loop_item":
                         entry = loop_env.get(item.name)
                         if entry is None:
@@ -1018,7 +1178,9 @@ def allocate_targets(
                             arguments[key] = (cap_ref, IRType.int(), item)
                             ref_rewrites[key] = cap_ref
                         continue
-                    if frontend_numeric and item.scope == "derived" and item.name in hosted_derived_names:
+                    if frontend_numeric and item.scope == "derived" and (
+                        item.name in hosted_derived_names or item.name in known and known[item.name].kind != "list"
+                    ):
                         continue
                     if item.scope in {"derived", "prop"}:
                         fail(f"Rust transaction cannot capture {item.scope} value '{item.name}'", location)
@@ -1064,20 +1226,21 @@ def allocate_targets(
                     rewritten_actions,
                     location,
                     call_args=[orig for _, _, orig in arguments.values()],
+                    rows=tuple(captures.values()),
                 )
                 events.append(port)
                 event_nodes.append((handlers, event, port, is_cb_handler))
         if isinstance(node, dict):
             for child in node.values():
-                _collect_event_sites(child, loop_env)
+                _collect_event_sites(child, loop_env, row_env)
         elif isinstance(node, (list, tuple)):
             for child in node:
-                _collect_event_sites(child, loop_env)
+                _collect_event_sites(child, loop_env, row_env)
         elif is_dataclass(node) and not isinstance(node, (IRType, Diagnostic, SourceSpan)):
             for f in fields(node):
-                _collect_event_sites(getattr(node, f.name), loop_env)
+                _collect_event_sites(getattr(node, f.name), loop_env, row_env)
 
-    _collect_event_sites(ir.root, {})
+    _collect_event_sites(ir.root, {}, {})
 
     # Use the existing Slint symbol allocator for final spelling. Generated source
     # names are kept distinct from source declarations even before normalization.
@@ -1096,19 +1259,28 @@ def allocate_targets(
     attachment_callback = fresh("w2s-bridge-attached")
     published_states = [
         s for s in ir.state
-        if (s.name in criteria or s.name in domain_states) and not contains_int64(s.value_type)
+        if (s.name in criteria or s.name in domain_states) and s.name not in sources and not contains_int64(s.value_type)
     ]
     scalar_fields = {s.name: f"value-{i}" for i, s in enumerate(published_states)}
     collection_fields = {}
     model_index = scan_index = 0
     output_fields = []
+    model_rows = {}
     for collection in collections:
         if collection.value_type.kind == "list":
             model_index += 1
             suffix = "" if model_index == 1 else f"-{model_index}"
             fields_for_result = CollectionFields("rows" + suffix, "count" + suffix, "empty" + suffix)
+            projected = collection.value_type
+            if collection.name in wrapped_models:
+                row = IRStruct(fresh("W2sProjectedRow"), [
+                    IRStructField("payload", projected.element_type),
+                    IRStructField("revision", IRType.int()),
+                ])
+                model_rows[collection.name] = row
+                projected = IRType.list_of(IRType.struct_ref(row.name))
             output_fields.extend((
-                IRStructField(fields_for_result.value, collection.value_type),
+                IRStructField(fields_for_result.value, projected),
                 IRStructField(fields_for_result.count, IRType.int()),
                 IRStructField(fields_for_result.empty, IRType.bool()),
             ))
@@ -1152,18 +1324,21 @@ def allocate_targets(
                     return output
         return None
 
-    def rewrite(value: Any):
+    def rewrite(value: Any, wrapped=frozenset()):
         if isinstance(value, IRCallbackHandler) and id(value) in replacements:
-            return replacements[id(value)]
+            return rewrite(replacements[id(value)], wrapped)
         if isinstance(value, IRRepeatNode):
             iterable = value.iterable
             if not (isinstance(iterable, IRVarRefExpr) and iterable.scope == "derived"
                     and not iterable.field_path and iterable.name in collection_fields
                     and known[iterable.name].kind == "list"):
-                iterable = rewrite(iterable)
+                iterable = rewrite(iterable, wrapped)
+            row_scope = wrapped - {value.item_name}
+            if isinstance(iterable, IRVarRefExpr) and iterable.scope == "derived" and iterable.name in model_rows:
+                row_scope |= {value.item_name}
             return replace(
-                value, iterable=iterable, template=rewrite(value.template),
-                key_expr=rewrite(value.key_expr), filter_condition=rewrite(value.filter_condition),
+                value, iterable=iterable, template=rewrite(value.template, row_scope),
+                key_expr=rewrite(value.key_expr, row_scope), filter_condition=rewrite(value.filter_condition, row_scope),
             )
         if isinstance(value, IRBinaryExpr) and value.op in {"==", "!="}:
             zero = IRLiteralExpr(0, IRType.int())
@@ -1176,6 +1351,9 @@ def allocate_targets(
         if output := counted_model(value):
             return IRFieldAccessExpr(snapshot_ref, output.count)
         if isinstance(value, IRVarRefExpr):
+            if value.scope == "loop_item" and value.name in wrapped:
+                path = ("revision",) if value.field_path == ("#w2s-revision",) else ("payload", *value.field_path)
+                return IRVarRefExpr(value.scope, value.name, path)
             if value.scope == "state" and value.name in scalar_fields:
                 return IRVarRefExpr("prop", snapshot_property, (scalar_fields[value.name], *value.field_path))
             if value.scope == "state" and value.name in int64_states:
@@ -1189,15 +1367,15 @@ def allocate_targets(
             return value
         if isinstance(value, list):
             if id(value) in replacements:
-                return replacements[id(value)]
-            return [rewrite(item) for item in value]
+                return rewrite(replacements[id(value)], wrapped)
+            return [rewrite(item, wrapped) for item in value]
         if isinstance(value, (IRSetStateAction, IRSetFieldAction, IRCollectionMutateAction)):
             if state_writes(value) & (owned | hosted_scratch):
                 fail("Rust-owned state is written outside its owning transaction")
         if isinstance(value, dict):
-            return {key: rewrite(item) for key, item in value.items()}
+            return {key: rewrite(item, wrapped) for key, item in value.items()}
         if is_dataclass(value) and not isinstance(value, IRType):
-            return replace(value, **{f.name: rewrite(getattr(value, f.name)) for f in fields(value)})
+            return replace(value, **{f.name: rewrite(getattr(value, f.name), wrapped) for f in fields(value)})
         return value
 
     hosted = owned | hosted_scratch
@@ -1230,7 +1408,7 @@ def allocate_targets(
             fail("floating-point logic cannot execute on a Slint f32 projection")
     slint = replace(
         ir, root=root, state=state, functions=functions, collection_derivations=[], reducers=[],
-        structs=[*slint_structs, snapshot],
+        structs=[*slint_structs, *model_rows.values(), snapshot],
         constants=slint_constants,
         props=[*props, IRPropDecl(snapshot_property, IRType.struct_ref(snapshot_name),
                                  IRStructLiteralExpr(snapshot_name, {
@@ -1240,7 +1418,8 @@ def allocate_targets(
                                  }))],
         derived=[
             *derived,
-            *(IRDerivedDecl(name, known[name], IRFieldAccessExpr(snapshot_ref, f.value))
+            *(IRDerivedDecl(name, IRType.list_of(IRType.struct_ref(model_rows[name].name)) if name in model_rows else known[name],
+                            IRFieldAccessExpr(snapshot_ref, f.value))
               for name, f in collection_fields.items()),
             *(IRDerivedDecl(d.name, d.value_type, IRFieldAccessExpr(snapshot_ref, derived_fields[d.name]))
               for d in hosted_derived),
@@ -1269,5 +1448,10 @@ def allocate_targets(
         scalar_fields, events, reducers=reducers, hosted_derived=hosted_derived,
         derived_fields=derived_fields,
         tracked_state_fields={k: tuple(sorted(v)) for k, v in tracked_fields.items() if v},
-        capabilities=capabilities,
+        capabilities=capabilities, model_rows=model_rows, evaluation_order=tuple(evaluation_order),
+        float_collections=frozenset(float_collections),
+        model_state_projections=frozenset(
+            state.name for state in published_states
+            if frontend_numeric and contains_float(state.value_type) and contains_kind(state.value_type, "list")
+        ),
     )

@@ -33,7 +33,7 @@ def lower_collections(lowerer, scope):
     statements = []
     results = []
     change_flags = {}
-    for i, collection in enumerate(lowerer.plan.collections):
+    def emit_collection(i, collection):
         lowerer.collection_span = collection.span
         slot = r.Field(r.Name("self"), f"collection_{i}")
         changed = r.Name(f"changed_{i}")
@@ -50,12 +50,25 @@ def lower_collections(lowerer, scope):
                 (r.Literal(True), r.Closure(("prev",), (r.Return(r.Unary("!", r.Call("js_same_value_f64", (r.Unary("*", r.Name("prev")), result)))),))),
             )
             steps.extend((r.Assign(changed, unequal), r.If(changed, (store,))))
-        elif collection.value_type.kind in ("bool", "int", "string"):
-            # Scalar consumers observe value equality, even after a list revision.
+        elif lowerer._type_contains_float(collection.value_type):
+            unequal = r.Method(r.Method(slot, "as_deref"), "map_or", (
+                r.Literal(True), r.Closure(("prev",), (
+                    r.Return(lowerer._cache_unequal(r.Name("prev"), result, collection.value_type)),
+                )),
+            ))
+            steps.extend((r.Assign(changed, unequal), r.If(changed, (store,))))
+        elif collection.value_type.kind in ("bool", "int", "string") or collection.name in lowerer.plan.float_collections:
+            # Scalar consumers and projections of float collections observe value equality.
             unequal = r.Binary(r.Method(slot, "as_deref"), "!=", r.Call("Some", (r.Unary("&", result),)))
             steps.extend((r.Assign(changed, unequal), r.If(changed, (store,))))
         else:
             steps.extend((store, r.Assign(changed, r.Literal(True))))
+        if collection.name in lowerer.plan.model_rows:
+            revision = r.Field(r.Name("self"), lowerer.model_revision(collection.name))
+            increment = r.Method(revision, "checked_add", (r.Literal(1),))
+            steps.append(r.If(changed, (
+                r.Assign(revision, r.Try(r.Method(increment, "ok_or", (r.Literal("model revision limit reached"),)))),
+            )))
         statements.extend((r.Let(changed.path, r.Literal(False), mutable=True), r.If(dirty, tuple(steps))))
 
         cached = r.Method(r.Method(slot, "as_deref"), "expect", (r.Literal("collection cache was initialized"),))
@@ -63,7 +76,7 @@ def lower_collections(lowerer, scope):
         field = lowerer.plan.collection_fields[collection.name].value.replace("-", "_")
         results.append((field, r.Choose(changed, r.Method(slot, "clone"), r.Name("None"))))
 
-    for j, item in enumerate(lowerer.plan.hosted_derived):
+    def emit_derived(j, item):
         lowerer.collection_span = item.span
         slot = r.Field(r.Name("self"), f"derived_{j}")
         changed = r.Name(f"d_changed_{j}")
@@ -80,6 +93,13 @@ def lower_collections(lowerer, scope):
                 (r.Literal(True), r.Closure(("prev",), (r.Return(r.Unary("!", r.Call("js_same_value_f64", (r.Unary("*", r.Name("prev")), r.Name(local))))),))),
             )
             steps.extend((r.Assign(changed, unequal), r.If(changed, (store,))))
+        elif lowerer._type_contains_float(item.value_type):
+            unequal = r.Method(r.Method(slot, "as_deref"), "map_or", (
+                r.Literal(True), r.Closure(("prev",), (
+                    r.Return(lowerer._cache_unequal(r.Name("prev"), r.Name(local), item.value_type)),
+                )),
+            ))
+            steps.extend((r.Assign(changed, unequal), r.If(changed, (store,))))
         elif item.value_type.kind in ("bool", "int", "string"):
             unequal = r.Binary(r.Method(slot, "as_deref"), "!=", r.Call("Some", (r.Unary("&", r.Name(local)),)))
             steps.extend((r.Assign(changed, unequal), r.If(changed, (store,))))
@@ -91,6 +111,14 @@ def lower_collections(lowerer, scope):
         scope.values["derived", item.name] = (r.Unary("*", cached), item.value_type)
         field = lowerer.plan.derived_fields[item.name].replace("-", "_")
         results.append((field, r.Choose(changed, r.Method(slot, "clone"), r.Name("None"))))
+
+    calculations = {
+        **{c.name: (emit_collection, i, c) for i, c in enumerate(lowerer.plan.collections)},
+        **{d.name: (emit_derived, i, d) for i, d in enumerate(lowerer.plan.hosted_derived)},
+    }
+    for name in lowerer.plan.evaluation_order:
+        emit, index, item = calculations[name]
+        emit(index, item)
 
     lowerer.collection_span = None
     return tuple(statements), tuple(results)
@@ -122,7 +150,7 @@ def _lower_chain(lowerer, scope, collection):
             value = r.Method(receiver, "clone") if shared else receiver
             steps.append(r.Let(output.path, value, mutable=stage.order is not None))
             if stage.order is not None:
-                steps.append(_sort(lowerer, scope, stage.order, stage.input_type, output))
+                steps.extend(_sort(lowerer, scope, stage.order, stage.input_type, output))
             borrowed_rows = False
         else:
             next_op = stages[index + 1].operation if index + 1 < len(stages) else None
@@ -138,13 +166,16 @@ def _lower_chain(lowerer, scope, collection):
 def _sort(lowerer, scope, order, element, rows):
     if order.path is None:
         key = r.Name("row")
-        if order.key_type.kind != "string":
+        if order.key_type.kind == "float":
+            lowerer.uses_js_float_to_string = True
+            key = r.Call("js_float_to_string", (r.Unary("*", key),))
+        elif order.key_type.kind != "string":
             key = r.Method(key, "to_string")
-        return r.Evaluate(r.Method(rows, "sort_by_cached_key", (
+        return (r.Evaluate(r.Method(rows, "sort_by_cached_key", (
             r.Closure(("row",), (
                 r.Return(r.Method(r.Method(key, "encode_utf16"), "collect::<Vec<u16>>")),
             )),
-        )))
+        ))),)
 
     def key(name):
         value, t = r.Unary("*", r.Name(name)), element
@@ -155,6 +186,9 @@ def _sort(lowerer, scope, order, element, rows):
     left, right = key("left"), key("right")
     if order.key_type.kind == "string":
         compare = r.Method(r.Method(left, "encode_utf16"), "cmp", (r.Method(right, "encode_utf16"),))
+    elif order.key_type.kind == "float":
+        compare = r.Method(r.Method(left, "partial_cmp", (r.Unary("&", right),)), "expect",
+                           (r.Literal("numeric sort keys were validated"),))
     else:
         compare = r.Method(left, "cmp", (r.Unary("&", right),))
     descending = lowerer.value(order.descending, scope, IRType.bool())
@@ -164,10 +198,16 @@ def _sort(lowerer, scope, order, element, rows):
         r.Return(r.Choose(r.Name("descending"), r.Method(order_value, "reverse"), order_value)),
     ))
     # Empty and singleton arrays never call a comparator.
-    return r.If(r.Binary(r.Method(rows, "len"), ">", r.Literal(1)), (
-        r.Let("descending", descending),
+    validation = ()
+    if order.key_type.kind == "float":
+        is_nan = r.Closure(("row",), (r.Return(r.Method(key("row"), "is_nan")),))
+        validation = (r.If(r.Method(r.Method(rows, "iter"), "any", (is_nan,)), (
+            r.Return(r.Call("Err", (r.Literal("numeric collection sort cannot order NaN keys"),))),
+        )),)
+    return (r.If(r.Binary(r.Method(rows, "len"), ">", r.Literal(1)), (
+        r.Let("descending", descending), *validation,
         r.Evaluate(r.Method(rows, "sort_by", (sorter,))),
-    ))
+    )),)
 
 
 def _scan(lowerer, scope, stage, receiver, output, borrowed_rows, borrow_output):
@@ -199,7 +239,15 @@ def _scan(lowerer, scope, stage, receiver, output, borrowed_rows, borrow_output)
 
     predicate = lowerer.value(stage.expression, stage_scope, IRType.bool())
     if op == "find":
-        initial, matched = r.Name("None"), r.Call("Some", (r.Method(row, "clone"),))
+        matched = r.Method(row, "clone")
+        if stage.output_type.absence == {"null", "undefined"}:
+            initial = r.Name("Nullable::Undefined")
+            if stage.input_type.absence == {"null"}:
+                matched = r.Method(matched, "map_or", (r.Name("Nullable::Null"), r.Name("Nullable::Value")))
+        else:
+            initial = r.Name("None")
+            if stage.input_type.kind != "nullable":
+                matched = r.Call("Some", (matched,))
     elif op == "findIndex":
         initial, matched = r.Literal(-1), index
     elif op == "some":

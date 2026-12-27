@@ -114,22 +114,104 @@ export default function App() {
         self.assertIn("3.141592653589793_f64", logic)
         self.assertNotIn("f64::", result.files["ui.slint"])
 
-    def test_diagnoses_float_collections_and_component_calculations(self):
+    def test_float_collection_promotion_and_dependency_order(self):
+        result = self.compile("""
+import { useMemo, useState } from 'react';
+export default function App() {
+    const [threshold, setThreshold] = useState(1);
+    const [rows, setRows] = useState([1, 2]);
+    const minimum = threshold / 2;
+    const scaled = rows.map(x => x * 1.25);
+    const shown = useMemo(() => scaled.filter(x => x >= minimum), [scaled, minimum]);
+    const sum = shown.reduce((acc, value) => acc + value, 0);
+    return <main><button onClick={() => setRows(old => [...old, 0.125])}>Append</button>
+        <button onClick={() => setThreshold(2)}>{sum}</button></main>;
+}
+""")
+        self.assertEqual(result.plan.collections[0].source_type.element_type.kind, "float")
+        index = result.plan.evaluation_order.index
+        self.assertLess(index("minimum"), index("shown"))
+        self.assertLess(index("scaled"), index("shown"))
+        self.assertLess(index("shown"), index("sum"))
+        self.assertEqual(result.plan.collections[-1].value_type.kind, "float")
+
+    def test_direct_float_repeater_reads_authoritative_rows(self):
+        result = self.compile("""
+import { useState } from 'react';
+export default function App() {
+    const [values, setValues] = useState([1, .25]);
+    const [selected, setSelected] = useState(false);
+    return <main>
+      <button onClick={() => setValues(previous => [...previous, .125])}>Add</button>
+      {values.map(value => <button onClick={() => setSelected(value > 0)}>{value}</button>)}
+      <p>{selected ? "yes" : "no"}</p>
+    </main>;
+}
+""")
+        plan = result.plan
+        self.assertEqual(plan.state_owners, {"values": "rust", "selected": "rust"})
+        self.assertTrue(plan.events[-1].rows)
+        self.assertEqual([t.kind for _, t in plan.events[-1].arguments], ["int", "int"])
+        self.assertIn("stale collection row", result.files["rust/logic.rs"])
+        self.assertIn("revision: int", result.files["ui.slint"])
+        self.assertNotIn("f64::from(arg", result.files["rust/bridge.rs"])
+
+    def test_concat_infers_an_initially_empty_float_collection(self):
+        for hint in ("", "<number[]>"):
+            with self.subTest(hint=hint):
+                result = self.compile(f"""
+import {{ useState }} from 'react';
+export default function App() {{
+    const [values, setValues] = useState{hint}([]);
+    const sorted = values.toSorted((a, b) => a - b);
+    return <button onClick={{() => setValues(previous => previous.concat(0.125))}}>{{sorted.length}}</button>;
+}}
+""")
+                self.assertEqual(result.plan.collections[0].source_type.element_type.kind, "float")
+                self.assertIn("numeric collection sort cannot order NaN keys", result.files["rust/logic.rs"])
+
+    def test_float_derived_integer_model_keeps_revision_checked_callbacks(self):
+        result = self.compile("""
+import { useState } from 'react';
+export default function App() {
+    const [values, setValues] = useState([1.25, 2.5]);
+    const [picked, setPicked] = useState(0);
+    const ids = values.filter(value => value > 0).map((value, i) => i);
+    return <main><button onClick={() => setValues([-.125, 2.5])}>Filter</button>
+        {ids.map((id, i) => <button key={id} onClick={() => setPicked(i)}>{id}</button>)}
+        <p>{picked}</p></main>;
+}
+""")
+        self.assertEqual(result.plan.model_rows["ids"].fields[0].field_type.kind, "int")
+        self.assertEqual(result.plan.events[-1].rows[0].collection, "ids")
+        self.assertIn("stale collection row callback", result.files["rust/logic.rs"])
+
+    def test_float_scan_result_is_read_from_the_rust_cache_in_a_callback(self):
+        result = self.compile("""
+import { useState } from 'react';
+export default function App() {
+    const [values] = useState([16777217.125]);
+    const [picked, setPicked] = useState(0);
+    const found = values.find(value => value > 0);
+    return <button onClick={() => setPicked(found ?? 0)}>{picked}</button>;
+}
+""")
+        self.assertFalse(result.plan.events[0].arguments)
+        self.assertIn("self.collection_0", result.files["rust/logic.rs"].split("fn dispatch_0")[1])
+
+    def test_diagnoses_unsupported_float_sort_and_component_calculations(self):
         for code, diagnostic in [
             ("""import { useState } from 'react';
 export default function App() {
-    const [rows, setRows] = useState([1, 2]);
-    const doubled = rows.map(x => x * 1.25);
-    return <p>{doubled.length}</p>;
-}""", "floating-point collection"),
+    const [rows] = useState([{ score: .25 }, { score: null }]);
+    const sorted = rows.toSorted((a, b) => a.score - b.score);
+    return <p>{sorted.length}</p>;
+}""", "nullable operands"),
             ("""import { useState } from 'react';
 export default function App() {
-    const [threshold, setThreshold] = useState(0.5);
-    const [rows] = useState([{ id: 1 }, { id: 2 }]);
-    const sorted = rows.toSorted((a, b) => threshold > 0 ? a.id - b.id : b.id - a.id);
-    return <main><button onClick={() => setThreshold(-0.25)}>Reverse</button>
-        {sorted.map(row => <p key={row.id}>{row.id}</p>)}</main>;
-}""", "floating-point collection operations"),
+    const [rows] = useState([.25]);
+    return <main>{rows.map(x => x > 0 ? <p>hit</p> : null)}</main>;
+}""", "repeater predicates"),
             ("""import { useState } from 'react';
 function Child({ n }: { n: number }) { return <p>{n + 1}</p>; }
 export default function App() {
@@ -139,3 +221,4 @@ export default function App() {
         ]:
             with self.subTest(diagnostic=diagnostic), self.assertRaisesRegex(TargetError, diagnostic):
                 self.compile(code)
+            self.assertFalse((self.work / "generated").exists())

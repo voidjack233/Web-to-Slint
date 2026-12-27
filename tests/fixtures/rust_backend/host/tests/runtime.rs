@@ -1159,6 +1159,8 @@ mod num_backend {
                 field_3: vec![v],
             };
             assert!(mk(f64::NAN).w2s_cache_eq(&mk(f64::NAN)));
+            assert!(mk(f64::INFINITY).w2s_cache_eq(&mk(f64::INFINITY)));
+            assert!(!mk(f64::INFINITY).w2s_cache_eq(&mk(f64::NEG_INFINITY)));
             assert!(!mk(0.0).w2s_cache_eq(&mk(-0.0)));
             assert!(mk(-0.0).w2s_cache_eq(&mk(-0.0)));
             assert!(!mk(0.0).w2s_cache_eq(&Record3 {
@@ -1322,5 +1324,233 @@ mod num_frontend_bundle {
     #[test]
     fn vite_bundle_matches_node() {
         check_frontend_numeric!();
+    }
+}
+
+macro_rules! check_float_collections {
+    ($model:ident, $count:ident, $empty:ident, $labels:ident) => {{
+        i_slint_backend_testing::init_no_event_loop();
+        let app = ui::App::new().unwrap();
+        generated::attach(&app).unwrap();
+        let second = ui::App::new().unwrap();
+        generated::attach(&second).unwrap();
+        let second_initial = second.get_w2s_snapshot();
+        app.window().set_size(PhysicalSize::new(1000, 750));
+        app.show().unwrap();
+        let click = |label: &str| {
+            ElementHandle::find_by_accessible_label(&app, label)
+                .next().unwrap_or_else(|| panic!("missing button {label}"))
+                .mock_single_click(PointerEventButton::Left);
+            mock_elapsed_time(Duration::ZERO);
+        };
+        let mut oracle = include_str!("float_collections_oracle.txt").lines();
+        let mut check = || {
+            let snapshot = app.get_w2s_snapshot();
+            assert_eq!(snapshot.derived_1, oracle.next().unwrap());
+            let model = &snapshot.$model;
+            let ids = model.iter().map(|row| row.payload.id.to_string()).collect::<Vec<_>>();
+            assert_eq!(ids.join(","), oracle.next().unwrap());
+            let labels = snapshot.$labels.iter().map(|row| row.payload.to_string()).collect::<Vec<_>>();
+            assert_eq!(labels, ids);
+            assert_eq!(snapshot.$count, model.row_count() as i32);
+            assert_eq!(snapshot.$empty, ids.is_empty());
+            let samples = snapshot.rows.iter().map(|value| {
+                if value == 0.0 && value.is_sign_negative() { "-0".to_owned() }
+                else if value.is_infinite() { "Infinity".to_owned() }
+                else { value.to_string() }
+            }).collect::<Vec<_>>();
+            assert_eq!(samples.join(","), oracle.next().unwrap());
+        };
+
+        check();
+        click("Seed samples");
+        check();
+        let source_rows = app.get_w2s_snapshot().value_0.rows;
+        click("Pick A");
+        check();
+        assert_eq!(app.get_w2s_snapshot().value_0.rows, source_rows);
+        click("Pick B");
+        check();
+        let before = app.get_w2s_snapshot();
+        let revision = before.$model.row_data(0).unwrap().revision;
+        click("Filter");
+        check();
+        let filtered = app.get_w2s_snapshot();
+        assert_eq!(filtered.rows, before.rows);
+        assert_eq!(filtered.rows_2, before.rows_2);
+        assert_ne!(filtered.$model, before.$model);
+        // An old model may still be held by a native caller. Even an index
+        // that still exists must not select a row from the new revision.
+        app.invoke_w2s_dispatch_7(0, revision);
+        app.invoke_w2s_dispatch_7(100, filtered.$model.row_data(0).unwrap().revision);
+        assert_eq!(app.get_w2s_snapshot().derived_1, filtered.derived_1);
+
+        click("Add");
+        check();
+        let added = app.get_w2s_snapshot();
+        assert_eq!(added.rows, filtered.rows);
+        assert_eq!(added.$model, filtered.$model);
+        click("Update nested");
+        check();
+        let revised = app.get_w2s_snapshot();
+        assert_ne!(revised.rows_2, added.rows_2);
+        assert_ne!(revised.$model, added.$model);
+        assert_eq!(revised.$labels, added.$labels);
+        assert_eq!(revised.$labels.row_data(0).unwrap().revision, added.$labels.row_data(0).unwrap().revision);
+        click("Equal samples");
+        check();
+        assert_eq!(app.get_w2s_snapshot().rows, added.rows);
+        click("Positive zero");
+        check();
+        let positive = app.get_w2s_snapshot();
+        assert_ne!(positive.rows, added.rows);
+        assert_eq!(positive.$model, revised.$model);
+        click("Reject NaN sort");
+        let rejected = app.get_w2s_snapshot();
+        assert_eq!(rejected.derived_1, positive.derived_1);
+        assert_eq!(rejected.rows, positive.rows);
+        assert_eq!(rejected.rows_2, positive.rows_2);
+        assert_eq!(rejected.$model, positive.$model);
+
+        click("Delete A");
+        check();
+        let deleted = app.get_w2s_snapshot();
+        let old_row_revision = positive.$model.row_data(0).unwrap().revision;
+        let old_label_revision = positive.$labels.row_data(0).unwrap().revision;
+        let row_revision = deleted.$model.row_data(0).unwrap().revision;
+        let label_revision = deleted.$labels.row_data(0).unwrap().revision;
+        app.invoke_w2s_dispatch_11(0, old_row_revision, 1, label_revision);
+        app.invoke_w2s_dispatch_11(0, row_revision, 1, old_label_revision);
+        assert_eq!(app.get_w2s_snapshot().derived_1, deleted.derived_1);
+        // These are different positions despite both author indices being named i.
+        app.invoke_w2s_dispatch_11(0, row_revision, 1, label_revision);
+        check();
+        click("Clear");
+        check();
+        assert!(oracle.next().is_none());
+
+        let second_after = second.get_w2s_snapshot();
+        assert_eq!(second_after.derived_1, second_initial.derived_1);
+        assert_eq!(second_after.$model, second_initial.$model);
+        assert_eq!(second_after.$labels, second_initial.$labels);
+        let original = second_after.$model.row_data(0).unwrap();
+        second.invoke_w2s_dispatch_7(0, original.revision);
+        assert!(second.get_w2s_snapshot().derived_1.starts_with("0|-Infinity|"));
+        assert!(app.get_w2s_snapshot().$empty);
+    }};
+}
+
+mod float_collections_source {
+    use super::*;
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/float_collections_source.rs"));
+    }
+    #[path = "../../float_collections_source/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn tsx_matches_node() {
+        check_float_collections!(rows_4, count_4, empty_4, rows_5);
+    }
+    mod float_transaction_checks {
+        mod logic {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/float_collections_source/rust/logic.rs"));
+
+            pub(super) fn start_labels_at_revision_limit(state: &mut State) {
+                state.model_revision_10 = i32::MAX - 1;
+            }
+        }
+
+        mod bridge {
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/float_collections_source/rust/bridge.rs"));
+            use slint::Model;
+
+            #[test]
+            fn revision_overflow_rolls_back_earlier_model_changes() {
+                i_slint_backend_testing::init_no_event_loop();
+                let app = ui::App::new().unwrap();
+                let mut state = logic::State::new().unwrap();
+                logic::start_labels_at_revision_limit(&mut state);
+                publish(&app, state.view().unwrap());
+                let driver = Driver::new(state);
+                let initial = app.get_w2s_snapshot();
+                let row_revision = initial.rows_4.row_data(0).unwrap().revision;
+                let label_revision = initial.rows_5.row_data(0).unwrap().revision;
+                assert_eq!(label_revision, i32::MAX);
+
+                driver.submit(Box::new(|state| {
+                    let result = state.dispatch_0();
+                    assert!(matches!(result, Err("model revision limit reached")));
+                    result
+                }), |_| panic!("overflowed transaction published"));
+
+                // Filter's projected rows were calculated before its label model
+                // failed. Both old revisions and the old rows must still be valid.
+                driver.submit(
+                    Box::new(move |state| state.dispatch_10(0, row_revision, 4, label_revision)),
+                    |view| publish(&app, view),
+                );
+                let result = app.get_w2s_snapshot();
+                assert!(result.derived_1.starts_with("1|1|"), "{}", result.derived_1);
+                assert_eq!(result.count_4, initial.count_4);
+                assert_eq!(result.rows_4, initial.rows_4);
+                assert_eq!(result.rows_5, initial.rows_5);
+            }
+
+            #[test]
+            fn queued_row_callbacks_validate_at_execution_and_publish_in_fifo_order() {
+                i_slint_backend_testing::init_no_event_loop();
+                let app = ui::App::new().unwrap();
+                let mut state = logic::State::new().unwrap();
+                publish(&app, state.view().unwrap());
+                let driver = Driver::new(state);
+                let before = app.get_w2s_snapshot().rows_4.row_data(0).unwrap().revision;
+                let mut observed = Vec::new();
+                let nested_publish = |_| panic!("nested caller published while the queue was draining");
+
+                driver.submit(Box::new(|state| state.dispatch_7()), |view| {
+                    publish(&app, view);
+                    let snapshot = app.get_w2s_snapshot();
+                    assert_eq!(snapshot.rows_4.row_count() as i32, snapshot.count_4);
+                    assert_eq!(snapshot.rows_5.row_count(), snapshot.rows_4.row_count());
+                    let revision = snapshot.rows_4.row_data(0).unwrap().revision;
+                    let picked = snapshot.derived_1.split('|').next().unwrap().to_owned();
+                    observed.push((snapshot.count_4, revision, picked));
+                    if observed.len() == 1 {
+                        driver.submit(Box::new(|state| state.dispatch_0()), nested_publish);
+                        driver.submit(Box::new(move |state| {
+                            let result = state.dispatch_6(0, before);
+                            assert!(matches!(result, Err("stale collection row callback")));
+                            result
+                        }), nested_publish);
+                        driver.submit(Box::new(move |state| state.dispatch_6(0, before + 1)), nested_publish);
+                        driver.submit(Box::new(|state| state.dispatch_4()), nested_publish);
+                    }
+                });
+
+                assert_eq!(observed, [
+                    (5, before, "0".into()),
+                    (3, before + 1, "0".into()),
+                    (3, before + 1, "16777217.125".into()),
+                ]);
+                let final_view = app.get_w2s_snapshot();
+                assert_eq!(final_view.count, 5);
+                assert_eq!(final_view.rows_4.row_data(0).unwrap().revision, before + 1);
+            }
+        }
+    }
+}
+
+mod float_collections_bundle {
+    use super::*;
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/float_collections_bundle.rs"));
+    }
+    #[path = "../../float_collections_bundle/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn vite_bundle_matches_node() {
+        check_float_collections!(rows_3, count_3, empty_3, rows_4);
     }
 }

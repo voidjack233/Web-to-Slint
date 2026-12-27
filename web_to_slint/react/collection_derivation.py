@@ -12,11 +12,12 @@ from ..javascript.expression_lowerer import contains_unsupported, lower_js_expr,
 from ..javascript.script_ast import (
     JSArrayLiteral, JSArrowFunc, JSCallExpr, JSExpr, JSIdent, JSMemberExpr, JSReturnStmt, JSSpreadElement,
 )
-from ..javascript.struct_types import field_expr
+from ..javascript.struct_types import coerce_value, field_expr
+from ..javascript.type_infer import unify_types
 
 _LIST_OPERATIONS = {"filter", "map", "sort", "toSorted", "slice"}
 _SCANS = {"find", "findIndex", "some", "every", "reduce"}
-_DEFAULT_KEYS = {"string", "int", "bool"}
+_DEFAULT_KEYS = {"string", "int", "float", "bool"}
 _RIGHT = "#collection-right"
 _STAGE_COUNTER = 0
 
@@ -151,7 +152,7 @@ def _ordering(call, env, item_type):
         if isinstance(value, IRBinaryExpr) and value.op == "-":
             relation = match_fields(value.left, value.right)
             if relation is not None:
-                return *relation, "int"
+                return *relation, "numeric"
         if not isinstance(value, IRTernaryExpr):
             return None
         # A pair of opposite relational tests must agree on equality and the sign.
@@ -191,7 +192,7 @@ def _ordering(call, env, item_type):
         key = next((f.field_type for f in schema.fields if f.name == field), None) if schema else None
         if key is None:
             return None
-    if key.kind not in ({"int"} if kind == "int" else {"int", "string"}):
+    if key.kind not in ({"int", "float"} if kind == "numeric" else {"int", "float", "string"}):
         return None
     if isinstance(descending, bool):
         descending = IRLiteralExpr(descending, IRType.bool())
@@ -240,7 +241,7 @@ def lower_collection_stages(
             return fail("requires a typed root useState collection, earlier materialized list, or dense array literal")
 
     source_type = t
-    allowed_types = _DEFAULT_KEYS | ({"struct", "nullable", "list"} if allow_expr_source else {"struct"})
+    allowed_types = _DEFAULT_KEYS | {"struct", "nullable"} | ({"list"} if allow_expr_source else set())
     stages = []
     owned_temp = fresh
     for call in calls:
@@ -254,7 +255,7 @@ def lower_collection_stages(
                 return fail("shared in-place .sort() is unsupported; use .toSorted() or sort a fresh array", call.span)
             ordering = _ordering(call, env, element)
             if ordering is None:
-                return fail(f".{op}() needs a provable integer or string key order; default ordering is only supported for primitive rows", call.span)
+                return fail(f".{op}() needs a provable numeric or string key order; default ordering is only supported for primitive rows", call.span)
         elif op == "slice":
             if call.args:
                 return fail("only argument-free .slice() is supported as a fresh copy", call.span)
@@ -273,18 +274,28 @@ def lower_collection_stages(
                 return fail(f".{op}() needs a pure callback; the original array argument is unsupported", call.span)
             expression, result_type = result
             if op == "map":
-                if result_type.kind == "float":
-                    return fail("floating-point collection projections are outside the frontend Rust subset", call.span)
                 if result_type.kind not in allowed_types:
                     return fail(".map() requires a structured or primitive projection", call.span)
                 t = IRType.list_of(result_type)
             elif op == "reduce":
-                if env.struct_registry.shape(result_type) != env.struct_registry.shape(accumulator_type):
-                    return fail(".reduce() must preserve its initializer's accumulator type", call.span)
+                registry = env.struct_registry
+                if registry.shape(result_type) != registry.shape(accumulator_type):
+                    promoted = unify_types(accumulator_type, result_type, registry=registry)
+                    converted = coerce_value(initial, accumulator_type, promoted, registry)
+                    if converted is None:
+                        return fail(".reduce() must preserve its initializer's accumulator type", call.span)
+                    initial, accumulator_type = converted, promoted
+                    result = _callback(call, env, [(ACCUMULATOR, promoted), *bindings[1:]])
+                    if result is None:
+                        return fail(".reduce() cannot use its promoted accumulator type", call.span)
+                    expression, result_type = result
+                    expression = coerce_value(expression, result_type, promoted, registry)
+                    if expression is None:
+                        return fail(".reduce() must preserve its promoted accumulator type", call.span)
                 t = accumulator_type
             else:
-                if result_type.kind not in _DEFAULT_KEYS:
-                    return fail(f".{op}() requires a pure boolean, integer, or string predicate", call.span)
+                if result_type.kind not in _DEFAULT_KEYS | {"nullable", "null", "undefined"}:
+                    return fail(f".{op}() requires a pure scalar predicate", call.span)
                 expression, _ = to_bool_expr(expression, result_type, env, call.span)
                 t = {
                     "filter": t, "find": IRType.nullable(element, "undefined"),

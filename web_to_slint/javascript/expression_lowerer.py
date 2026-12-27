@@ -10,10 +10,12 @@ if TYPE_CHECKING:
     from .function_lowerer import FunctionCompiler, FunctionFrame
 
 from ..ir import (
+    COLLECTION_ITEM,
     Diagnostic,
     IRBinaryExpr,
     IRCallExpr,
     IRCollectionExpr,
+    IRCollectionStage,
     IRExpr,
     IRFieldAccessExpr,
     IRIndexExpr,
@@ -1652,6 +1654,27 @@ def _ternary_scopes(test: JSExpr, env: JSLoweringEnv) -> tuple[JSLoweringEnv, JS
     return env, env
 
 
+def _coerce_collection_parts(parts, element_type, env, expr, operation):
+    """Build a fresh list, widening spread items through the existing map stage."""
+    registry = env.struct_registry
+    output = []
+    for part, actual, spread in parts:
+        if spread:
+            if registry.shape(actual) != registry.shape(element_type):
+                item = coerce_value(IRVarRefExpr("local", COLLECTION_ITEM), actual, element_type, registry)
+                if item is None:
+                    return _type_error(expr, env, f"incompatible {operation} list element type '{actual}' for '{element_type}'")
+                part = IRCollectionExpr(part, IRType.list_of(actual), False, (
+                    IRCollectionStage("map", actual, IRType.list_of(element_type), item),
+                ))
+        else:
+            part = coerce_value(part, actual, element_type, registry)
+            if part is None:
+                return _type_error(expr, env, f"incompatible {operation} element type '{actual}' for '{element_type}'")
+        output.append((part, spread))
+    return IRListConcatExpr(output, element_type), IRType.list_of(element_type)
+
+
 def lower_js_expr(
     expr: JSExpr,
     env: JSLoweringEnv,
@@ -2027,18 +2050,7 @@ def _lower_js_expr(
                             return _type_error(expr, env, "incompatible element types in array spread")
                     if elem_t is None or not reg.is_resolved(elem_t):
                         return _type_error(expr, env, "array spread requires a resolved element type")
-                    parts_out: list[tuple[IRExpr, bool]] = []
-                    for part_ir, part_et, is_spread in raw_parts:
-                        if is_spread:
-                            if reg.shape(part_et) != reg.shape(elem_t):
-                                return _type_error(expr, env, f"incompatible spread list element type '{part_et}' for '{elem_t}'")
-                            parts_out.append((part_ir, True))
-                        else:
-                            converted = coerce_value(part_ir, part_et, elem_t, reg)
-                            if converted is None:
-                                return _type_error(expr, env, f"incompatible array element type '{part_et}' for '{elem_t}'")
-                            parts_out.append((converted, False))
-                    return IRListConcatExpr(parts_out, elem_t), IRType.list_of(elem_t)
+                    return _coerce_collection_parts(raw_parts, elem_t, env, expr, "spread")
                 env.diag(
                     "warning",
                     "runtime array spread is only supported in recognized collection update idioms (append/prepend/splice)",
@@ -2883,22 +2895,26 @@ def _lower_js_expr(
                 recv_ir, recv_t = lower_js_expr(callee.obj, env, expected_type=expected_type)
                 if not contains_unsupported(recv_ir) and recv_t.kind == "list" and recv_t.element_type is not None:
                     reg = env.struct_registry
-                    elem_t = recv_t.element_type
-                    parts_out: list[tuple[IRExpr, bool]] = [(recv_ir, True)]
+                    target = expected_type if expected_type is not None and expected_type.kind == "list" else None
+                    elem_t = target.element_type if target is not None else recv_t.element_type
+                    parts = [(recv_ir, recv_t.element_type, True)]
                     for arg in expr.args:
-                        arg_ir, arg_t = lower_js_expr(arg, env, expected_type=recv_t)
+                        context = target
+                        if context is None and isinstance(arg, JSArrayLiteral) and not arg.elements:
+                            context = recv_t
+                        if not isinstance(arg, JSArrayLiteral):
+                            context = target.element_type if target is not None else None
+                        arg_ir, arg_t = lower_js_expr(arg, env, expected_type=context)
                         if contains_unsupported(arg_ir):
                             return arg_ir, IRType.unknown()
-                        if arg_t.kind == "list" and arg_t.element_type is not None:
-                            if reg.shape(arg_t.element_type) != reg.shape(elem_t):
-                                return _type_error(arg, env, f"incompatible concat list element type '{arg_t.element_type}' for '{elem_t}'")
-                            parts_out.append((arg_ir, True))
-                        else:
-                            converted = coerce_value(arg_ir, arg_t, elem_t, reg)
-                            if converted is None:
-                                return _type_error(arg, env, f"incompatible concat element type '{arg_t}' for '{elem_t}'")
-                            parts_out.append((converted, False))
-                    return IRListConcatExpr(parts_out, elem_t), IRType.list_of(elem_t)
+                        spread = arg_t.kind == "list" and arg_t.element_type is not None
+                        part_type = arg_t.element_type if spread else arg_t
+                        parts.append((arg_ir, part_type, spread))
+                        if target is None:
+                            elem_t = unify_types(elem_t, part_type, registry=reg)
+                    if not reg.is_resolved(elem_t):
+                        return _type_error(expr, env, "concat requires compatible, resolved element types")
+                    return _coerce_collection_parts(parts, elem_t, env, expr, "concat")
                 del env.diagnostics[prev_len:]
                 env.seen_diagnostics = prev_seen
             _col_methods = {"filter", "map", "sort", "toSorted", "slice", "find", "findIndex", "some", "every", "reduce"}

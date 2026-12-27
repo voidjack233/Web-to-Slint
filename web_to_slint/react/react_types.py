@@ -120,6 +120,17 @@ class _TypePass:
         node, t = lower_js_expr(expr, silent_env, expected_type=expected, struct_hint=hint)
         if not contains_unsupported(node):
             return t
+        if self.collection_target and isinstance(expr, JSCallExpr) and isinstance(expr.callee, JSMemberExpr):
+            if static_member_key(expr.callee) == "concat":
+                receiver = self.typeof(expr.callee.obj, silent_env, hint)
+                if receiver.kind == "list" and receiver.element_type == IRType.unknown():
+                    arguments = [self.typeof(arg, silent_env, hint) for arg in expr.args]
+                    elem, compatible = _merge_evidence(
+                        [t.element_type or IRType.unknown() if t.kind == "list" else t for t in arguments],
+                        self.reg,
+                    )
+                    if compatible and all(t.kind != "unknown" for t in arguments) and self.reg.is_resolved(elem):
+                        return IRType.list_of(elem)
         if self.collection_target and isinstance(expr, JSObjectLiteral) and expected is None:
             field_types: dict[str, IRType] = {}
             for k, v in expr.entries:

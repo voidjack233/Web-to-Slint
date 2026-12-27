@@ -377,6 +377,7 @@ class IRStateDecl:
     value_type: IRType
     initial_value: IRExpr
     visibility: Literal["in-out", "private", "out"] = "in-out"
+    collection_owned: bool = False
 
 
 @dataclass

@@ -1279,7 +1279,10 @@ class _ComponentLowerer:
                     if collection is not None:
                         collections.append(collection)
                         t = collection.value_type
-                        js_env.local_exprs[st.name] = (IRVarRefExpr("derived", st.name), t)
+                        binding = (IRVarRefExpr("derived", st.name), t)
+                        js_env.local_exprs[st.name] = binding
+                        if t.kind != "list":
+                            derived_bindings[st.name] = binding
                         continue
                 else:
                     message = (
@@ -1388,6 +1391,10 @@ class _ComponentLowerer:
             struct_registry=self.struct_registry,
         )
         hosted_states = set(reducer_states)
+        if self.materialize_collections and is_root:
+            for state in state_decls:
+                if state.value_type.kind == "list":
+                    state.collection_owned = ownership_report.is_owned(state.name)
 
         def collect_state_reads(item):
             if isinstance(item, IRVarRefExpr) and item.scope == "state":
