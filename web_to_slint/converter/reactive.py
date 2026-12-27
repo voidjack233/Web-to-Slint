@@ -624,12 +624,13 @@ def build_scope_declarations(
     for cb in callbacks:
         mapped = scope.resolve_member("callback", cb.name)
         cb_name = mapped[0] if mapped else scope.register("callback", cb.name, IRType.void(), "cb")
-        if cb.param_types:
+        has_return = cb.return_type is not None and cb.return_type.kind != "void"
+        if cb.param_types or has_return:
             param_s = ", ".join(ir_type_to_slint(pt, ctx) for pt in cb.param_types)
             sig = f"callback {cb_name}({param_s})"
         else:
             sig = f"callback {cb_name}"
-        if cb.return_type is not None and cb.return_type.kind != "void":
+        if has_return:
             sig = f"{sig} -> {ir_type_to_slint(cb.return_type, ctx)}"
         cb_lines.append(f"{sig};")
 

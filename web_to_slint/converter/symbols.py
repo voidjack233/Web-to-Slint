@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from ..ir import IRComponent, IRExpr, IRStruct, IRType
+from ..ir import IRComponent, IRDocument, IRExpr, IRStruct, IRType
 
 _SLINT_KEYWORDS: frozenset[str] = frozenset(
     {
@@ -432,3 +432,26 @@ class _DocSymbols:
             scope.register("function", fn.name, fn.return_type, "fn")
         self.component_scopes[ir_comp.name] = scope
         return slint_name
+
+
+def register_document_symbols(ir_doc: IRDocument) -> tuple[_DocSymbols, _ComponentScope]:
+    symbols = _DocSymbols()
+    for ir_struct in ir_doc.structs:
+        symbols.register_struct(ir_struct)
+    for ir_comp in ir_doc.components:
+        symbols.register_component(ir_comp)
+
+    scope = _ComponentScope(is_window=True, component_name="App")
+    for prop in ir_doc.props:
+        scope.register("prop", prop.name, prop.value_type, "prop")
+    for state in ir_doc.state:
+        scope.register("state", state.name, state.value_type, "state")
+    for derived in ir_doc.derived:
+        scope.register("derived", derived.name, derived.value_type, "derived")
+    for const in ir_doc.constants:
+        scope.register("const", const.name, const.value_type, "const", const_value=const.value)
+    for callback in ir_doc.callbacks:
+        scope.register("callback", callback.name, IRType.void(), "cb")
+    for function in ir_doc.functions:
+        scope.register("function", function.name, function.return_type, "fn")
+    return symbols, scope

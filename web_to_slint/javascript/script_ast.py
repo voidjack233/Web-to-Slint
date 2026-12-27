@@ -3,19 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
-from ..ir import Diagnostic, IRType
-
-
-@dataclass(frozen=True)
-class SourceSpan:
-    """1-based source location for diagnostics."""
-
-    file: str
-    line: int
-    column: int
-
-    def format(self) -> str:
-        return f"{self.file}:{self.line}:{self.column}"
+from ..ir import Diagnostic, IRType, SourceSpan
 
 
 class _JSUndefinedType:

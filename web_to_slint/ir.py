@@ -5,6 +5,18 @@ from enum import Enum
 from typing import Literal
 
 
+@dataclass(frozen=True)
+class SourceSpan:
+    """1-based source location for diagnostics."""
+
+    file: str
+    line: int
+    column: int
+
+    def format(self) -> str:
+        return f"{self.file}:{self.line}:{self.column}"
+
+
 class ConversionStrategy(Enum):
     DIRECT = "direct"
     COMPOSITE = "composite"
@@ -355,6 +367,27 @@ class IRDerivedDecl:
 
 
 @dataclass
+class IRCollectionStage:
+    input_type: IRType
+    output_type: IRType
+    item: str
+    expression: IRExpr
+
+
+@dataclass
+class IRCollectionDerivation:
+    """Materialized filter followed by map, before target allocation."""
+
+    name: str
+    source: IRVarRefExpr
+    predicate: IRCollectionStage
+    projection: IRCollectionStage
+    dependencies: list[IRExpr] | None
+    span: SourceSpan
+    exclusively_owned: bool = False
+
+
+@dataclass
 class IRCallbackDecl:
     name: str
     param_types: list[IRType] = field(default_factory=list)
@@ -425,6 +458,7 @@ class IRNode:
     dynamic_styles: dict[str, IRExpr] = field(default_factory=dict)
     conditional_styles: list[tuple[IRExpr, dict[str, str]]] = field(default_factory=list)
     events: dict[str, list[IRAction]] = field(default_factory=dict)
+    source_span: SourceSpan | None = None
 
 
 IRChild = (
@@ -473,3 +507,5 @@ class IRDocument:
     functions: list[IRFunctionDecl] = field(default_factory=list)
     property_changes: list[IRPropertyChange] = field(default_factory=list)
     deferred_init_actions: list[IRAction] = field(default_factory=list)
+    collection_derivations: list[IRCollectionDerivation] = field(default_factory=list)
+    source_span: SourceSpan | None = None

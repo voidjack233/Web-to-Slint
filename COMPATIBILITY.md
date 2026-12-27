@@ -341,6 +341,57 @@ Cadence's TSX source and Vite production bundle both generate output that passes
 - Runtime keyed lookups and collection selectors for project counts and visible tasks remain unsupported. These selectors require model-valued memo results and runtime collection operations such as mapping, filtering, and sorting.
 - Browser persistence through `localStorage`, window keyboard listeners, delayed updates with timer cleanup, and JavaScript date and locale formatting remain unsupported. Translation diagnostics accompany the generated output, so native compilation verifies that Slint accepts the UI and bindings.
 
+## Slint and Rust target
+
+The `slint-rust` target compiles React UI to Slint and application transactions to Rust. It accepts a TSX/JSX entry, source HTML, or a supported React production bundle. The default `slint` target and the existing `compile_file` and `translate` APIs still produce standalone Slint. A materialized `filter().map()` declaration requires `slint-rust`.
+
+```sh
+python3 -m web_to_slint.cli src/App.tsx --target slint-rust --out-dir generated
+```
+
+Python callers use `compile_bundle(entry_path, output_dir=...)`. The result provides the typed allocation plan, artifact texts, and diagnostics. Call `result.write()` to publish the artifact directory. The destination must be new. Compilation errors raise `web_to_slint.target_allocation.TargetError` with diagnostics and leave the destination unwritten.
+
+| Artifact | Role |
+| --- | --- |
+| `ui.slint` | Exported `App`, native bindings and repeaters, typed snapshot and event callbacks |
+| `rust/mod.rs` | Public `attach(&ui::App)` entry point |
+| `rust/logic.rs` | Owned state, pure functions, collection derivation, and state transitions |
+| `rust/bridge.rs` | Native event connections, per-instance transaction ordering, boundary conversions, and snapshot publication |
+| `manifest.json` | Interface version, root, property and callback names, types, state owners, and referenced assets |
+| `assets/` | Local images referenced by the generated Slint UI, copied with stable content-based names |
+
+Use Slint 1.19.1 for the host's `slint` and `slint-build` crates. The usual `build.rs` can call `slint_build::compile("generated/ui.slint")`. Include the resulting Slint types in a Rust module named `ui` alongside the generated Rust module. For a crate that already compiles a different UI, call `slint_build::compile_with_output_path` for the generated entry, include that file from `OUT_DIR` in its own `ui` module, and register the returned paths with `cargo:rerun-if-changed`.
+
+```rust
+use slint::ComponentHandle;
+
+mod ui {
+    slint::include_modules!();
+}
+#[path = "../generated/rust/mod.rs"]
+mod generated;
+
+fn main() -> Result<(), slint::PlatformError> {
+    let app = ui::App::new()?;
+    generated::attach(&app).expect("attach the generated application once");
+    app.run()
+}
+```
+
+Attach once per `App` instance on the Slint UI thread before showing it. A second attachment returns an error even if the host has changed the view's readiness flag. The generated bridge reserves its attachment and dispatch callbacks and the snapshot setter. The host can read the snapshot through the generated getter. Slint exposes the snapshot as an input property so Rust can publish it, and its `rows` model rejects edits. The count and empty flag are computed from those same projected rows and published together in one property assignment. Updates replace the immutable model, so retained snapshots keep their previous rows. Same-valued criterion writes and unrelated Slint state changes preserve the current model.
+
+Each component's callbacks own its Rust application state and hold a weak component handle. The bridge drains accepted events in FIFO order, including a submission made during publication. It releases its state borrow before publication. Slint's own callback semantics still apply to direct recursive invocation of the same native callback slot. Each transaction mutates a draft and commits only after successful evaluation. The draft shares its source vector until the first collection write. This adds an O(n) copy for a source edit. A rejected transaction reports the error and leaves the committed state and published model intact.
+
+The first slice accepts one root-local chain over a fresh, exclusively owned, dense `useState` collection. It can use an inline `useMemo` dependency array, scalar state criteria, pure local or imported functions, and structured input and output rows containing strings, booleans, signed 32-bit integers, or nested structs. A selector can feed a native repeater, its length, and an empty-state test. Typed native events can update the criteria and use supported collection replacements, appends, guarded removals, and row edits. Self-contained UI state stays in Slint. A transaction that mixes both owners or requires effects spanning the boundary produces a diagnostic.
+
+Unsupported cases include row callback index or array parameters in the selector, shared collection identity and aliases, dynamic insertion, general scans, sorting, nullable or floating-point boundary fields, browser operations, and broader reducer migration. Published models are rebuilt when source data or criteria change. Incremental notifications and keyed row identity are future work. Cadence's reducer and collection selectors are outside this slice.
+
+The native fixture builds the same app from source and a real Vite production bundle, then exercises both in a Cargo host beside an independent Slint UI. It compares published revisions with a JavaScript reference trace. Run it with an existing Vite, React, and React DOM installation.
+
+```sh
+python3 tests/run_rust_backend_native.py --vite-node-modules /path/to/node_modules
+```
+
 ## Modern CSS, Tailwind CSS v4, Vite & SVG (Phase 4)
 
 Phase 4 upgrades the shared CSS engine, Vite asset pipeline, and vector icon support so compiled Tailwind CSS v4 applications translate cleanly without Node.js, npm, or a browser runtime.

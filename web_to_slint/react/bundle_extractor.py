@@ -993,7 +993,7 @@ class _BundleNormalizer:
         if isinstance(expr, JSArrowFunc):
             body: JSExpr | list[JSStmt]
             if isinstance(expr.body, list):
-                body = [self._rewrite_stmt(s) for s in expr.body]
+                body = [self._rewrite_stmt(s) for s in fold_inlined_temporaries(expr.body)]
             else:
                 body = self._rewrite_expr_with_jsx(expr.body)
             return replace(expr, body=body)
@@ -1065,7 +1065,7 @@ class _BundleNormalizer:
         if isinstance(expr, JSArrowFunc):
             body: ReactExpr | list[JSStmt]
             if isinstance(expr.body, list):
-                body = [self._rewrite_stmt(s) for s in expr.body]
+                body = [self._rewrite_stmt(s) for s in fold_inlined_temporaries(expr.body)]
             else:
                 body = self._rewrite_expr_with_jsx(expr.body)
             return replace(expr, body=body)  # type: ignore[arg-type]

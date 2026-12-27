@@ -100,7 +100,7 @@ from .styles import (
     strip_noop_surface_props,
     translate_responsive,
 )
-from .symbols import _ComponentScope, _DocSymbols
+from .symbols import _ComponentScope, _DocSymbols, register_document_symbols
 from .viewport import anchor_component_overlays, connect_viewport_inputs, take_fixed_overlays
 from .widgets import (
     convert_decorated,
@@ -999,26 +999,7 @@ class SlintConverter:
             or ir_doc.property_changes
             or ir_doc.functions
         )
-        symbols = _DocSymbols()
-        for ir_struct in ir_doc.structs:
-            symbols.register_struct(ir_struct)
-        for ir_comp in ir_doc.components:
-            symbols.register_component(ir_comp)
-
-        app_scope = _ComponentScope(is_window=True, component_name="App")
-        if has_reactive:
-            for p in ir_doc.props:
-                app_scope.register("prop", p.name, p.value_type, "prop")
-            for s in ir_doc.state:
-                app_scope.register("state", s.name, s.value_type, "state")
-            for d in ir_doc.derived:
-                app_scope.register("derived", d.name, d.value_type, "derived")
-            for c in ir_doc.constants:
-                app_scope.register("const", c.name, c.value_type, "const", const_value=c.value)
-            for cb in ir_doc.callbacks:
-                app_scope.register("callback", cb.name, IRType.void(), "cb")
-            for fn in ir_doc.functions:
-                app_scope.register("function", fn.name, fn.return_type, "fn")
+        symbols, app_scope = register_document_symbols(ir_doc)
 
         root_height = ir_doc.root.styles.get("height")
         ctx = _ConvertContext(

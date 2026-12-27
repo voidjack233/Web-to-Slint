@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..assets import format_slint_asset_path, is_remote_url, resolve_web_asset
 from ..ir import (
@@ -101,6 +101,7 @@ from .react_ast import (
     ReactTextNode,
 )
 from .effect_model import lower_effects
+from .collection_derivation import collection_candidate, lower_collection
 from .memo_model import lower_memo, memo_issues, statement_names
 from .react_types import ReactTypes, infer_react_types, prop_reference
 from .state_model import HandlerBatchSummary, HandlerStateEnv, lower_react_event_handler
@@ -866,16 +867,17 @@ class _ComponentLowerer:
         self,
         model: ReactAppModel,
         registry: Registry,
-        output_dir: Path | None,
+        asset_path: Callable[[Path], str],
         struct_registry: StructRegistry,
         const_decls: dict[str, tuple[IRConstDecl, IRExpr, IRType]],
         types: ReactTypes,
         params: dict[str, list[ReactPropParam]],
         diagnostics: list[Diagnostic],
+        materialize_collections: bool,
     ):
         self.model = model
         self.registry = registry
-        self.output_dir = output_dir
+        self.asset_path = asset_path
         self.struct_registry = struct_registry
         self.const_decls = const_decls
         self.types = types
@@ -885,6 +887,8 @@ class _ComponentLowerer:
         self.component_deferred_inits: dict[str, list[IRAction]] = {}
         self.component_functions: dict[str, list[IRFunctionDecl]] = {}
         self.diagnostics = diagnostics
+        self.materialize_collections = materialize_collections
+        self.collection_derivations = []
         self.seen_diags: set[tuple[str, str | None, int | None, int | None, str]] = set()
         self.comp_multi_cb_paths: dict[str, list[tuple[list[str], SourceSpan | None]]] = {}
 
@@ -986,7 +990,7 @@ class _ComponentLowerer:
             module_id=module_id,
         )
         for name, path in self.model.asset_bindings.items():
-            init_env.local_exprs[name] = (IRAssetExpr(format_slint_asset_path(path, self.output_dir)), IRType.image())
+            init_env.local_exprs[name] = (IRAssetExpr(self.asset_path(path)), IRType.image())
         root = self.model.root_tree
         root_props = root.props if is_root and isinstance(root, ReactElementNode) and root.tag == comp.name else {}
         entry_env = replace(
@@ -1072,6 +1076,11 @@ class _ComponentLowerer:
             while stmt is not None and hook.span is not None and stmt.span is not None and (
                 stmt.span.line, stmt.span.column
             ) < (hook.span.line, hook.span.column):
+                if self.materialize_collections and collection_candidate(stmt, comp.memo_calls):
+                    # A hosted result is published after construction. It cannot
+                    # initialize native state during the initial render.
+                    stmt = next(init_stmts, None)
+                    continue
                 if isinstance(stmt, JSVarDecl) and stmt.init is not None and not isinstance(stmt.init, (ReactElementNode, ReactFragmentNode)):
                     val, t = memo_value(stmt, init_memo_env, {}) or lower_js_expr(stmt.init, init_env, struct_hint=stmt.name)
                     if not contains_unsupported(val) and self.struct_registry.is_resolved(t):
@@ -1153,7 +1162,7 @@ class _ComponentLowerer:
         for k, (_, _, t) in self.const_decls.items():
             js_env.local_exprs[k] = (IRVarRefExpr("const", k), t)
         for a_nm, a_path in self.model.asset_bindings.items():
-            fmt_a = format_slint_asset_path(a_path, self.output_dir)
+            fmt_a = self.asset_path(a_path)
             js_env.local_exprs[a_nm] = (IRAssetExpr(fmt_a), IRType.image())
         for p_nm, (p_e, p_t) in prop_bindings.items():
             js_env.local_exprs[p_nm] = (p_e, p_t)
@@ -1167,6 +1176,7 @@ class _ComponentLowerer:
         memo_aliases: dict[str, IRExpr] = {}
         local_jsx_vars: dict[str, ReactChild] = {}
         filtered_list_vars: dict[str, tuple[IRExpr, IRType, str, dict[int, Any], JSExpr, SourceSpan | None]] = {}
+        collections = []
         def add_derived(name, t, expr, *, memo=False):
             ref = IRVarRefExpr("derived", name)
             derived_decls.append(IRDerivedDecl(name, t, expr, visibility="private"))
@@ -1182,6 +1192,24 @@ class _ComponentLowerer:
             js_env.local_exprs[name] = (ref, t)
 
         for st in comp.local_stmts:
+            candidate = collection_candidate(st, comp.memo_calls) if isinstance(st, JSVarDecl) else None
+            if candidate is not None:
+                if self.materialize_collections and is_root:
+                    collection = lower_collection(st.name, candidate, js_env, invalid_memos.get(st.init.span))
+                    if collection is not None:
+                        collections.append(collection)
+                        t = IRType.list_of(collection.projection.output_type)
+                        js_env.local_exprs[st.name] = (IRVarRefExpr("derived", st.name), t)
+                        continue
+                else:
+                    message = (
+                        "materialized filter().map() requires the slint-rust target"
+                        if not self.materialize_collections
+                        else "materialized filter().map() is supported only in the exported root"
+                    )
+                    self.diag("warning", message, st.span)
+                js_env.unsupported_locals.add(st.name)
+                continue
             memo = memo_value(st, js_env, memo_aliases)
             if memo is not None:
                 value, t = memo
@@ -1279,6 +1307,18 @@ class _ComponentLowerer:
             model=self.model,
             struct_registry=self.struct_registry,
         )
+        hosted_states = set()
+
+        def collect_state_reads(item):
+            if isinstance(item, IRVarRefExpr) and item.scope == "state":
+                hosted_states.add(item.name)
+            for child in _nested_values(item):
+                collect_state_reads(child)
+
+        for collection in collections:
+            collection.exclusively_owned = ownership_report.is_owned(collection.source.name)
+            self.collection_derivations.append(collection)
+            collect_state_reads((collection.source, collection.predicate, collection.projection, collection.dependencies))
 
         state_env = HandlerStateEnv(
             state_order=state_order,
@@ -1332,9 +1372,7 @@ class _ComponentLowerer:
                     )
                     return IRUnsupportedExpr(".filter().length", "filtered length unsupported", IRType.int(), reported=True), IRType.int()
                 if isinstance(expr, JSIdent) and expr.name in self.model.asset_bindings:
-                    fmt = format_slint_asset_path(
-                        self.model.asset_bindings[expr.name], self.output_dir
-                    )
+                    fmt = self.asset_path(self.model.asset_bindings[expr.name])
                     return IRAssetExpr(fmt), IRType.image()
                 prev = dict(js_env.local_exprs)
                 previous_render = js_env.render_bindings
@@ -1885,6 +1923,7 @@ class _ComponentLowerer:
                     isinstance(val_ir, IRVarRefExpr)
                     and val_ir.scope == "state"
                     and not val_ir.field_path
+                    and val_ir.name not in hosted_states
                 )
                 if not has_onchange:
                     if val_ir is not None:
@@ -1914,6 +1953,7 @@ class _ComponentLowerer:
                     isinstance(chk_ir, IRVarRefExpr)
                     and chk_ir.scope == "state"
                     and not chk_ir.field_path
+                    and chk_ir.name not in hosted_states
                 )
                 if not has_onchange:
                     if chk_ir is not None:
@@ -2002,9 +2042,7 @@ class _ComponentLowerer:
                 attr_name = _HTML_ATTR_MAP.get(pk, pk.lower())
                 if attr_name == "src" and tag == "img":
                     if isinstance(pv, JSIdent) and pv.name in self.model.asset_bindings:
-                        attrs["src"] = format_slint_asset_path(
-                            self.model.asset_bindings[pv.name], self.output_dir
-                        )
+                        attrs["src"] = self.asset_path(self.model.asset_bindings[pv.name])
                     elif isinstance(pv, JSLiteral) and pv.kind == "string":
                         raw_src = str(pv.value or "")
                         if is_remote_url(raw_src):
@@ -2016,7 +2054,7 @@ class _ComponentLowerer:
                                 public_dir=self.model.public_dir,
                             )
                             if resolved_img is not None:
-                                attrs["src"] = format_slint_asset_path(resolved_img, self.output_dir)
+                                attrs["src"] = self.asset_path(resolved_img)
                             elif err and err != "remote":
                                 self.diag("warning", err, node.span, tag=tag)
                         else:
@@ -2036,9 +2074,7 @@ class _ComponentLowerer:
                     elif pv.kind in ("int", "float"):
                         attrs[attr_name] = str(int(pv.value or 0)) if pv.kind == "int" else f"{float(pv.value or 0.0):g}"
                 elif isinstance(pv, JSIdent) and pv.name in self.model.asset_bindings:
-                    attrs[attr_name] = format_slint_asset_path(
-                        self.model.asset_bindings[pv.name], self.output_dir
-                    )
+                    attrs[attr_name] = self.asset_path(self.model.asset_bindings[pv.name])
                 else:
                     d_ir = lower_attribute(pv, attr_name)
                     if d_ir is not None:
@@ -2103,6 +2139,7 @@ class _ComponentLowerer:
                     dynamic_classes=dyn_classes,
                     dynamic_styles=dyn_styles,
                     events=events,
+                    source_span=node.span if self.materialize_collections else None,
                 )
             ]
 
@@ -2163,7 +2200,7 @@ class _ComponentLowerer:
             )
 
         self.component_functions[comp.name] = reachable_functions(
-            compiler.declarations, (prop_decls, all_state, derived_decls, used_consts, init_actions, deferred_init, changes, root_node),
+            compiler.declarations, (prop_decls, all_state, derived_decls, used_consts, init_actions, deferred_init, changes, root_node, collections),
         )
         return prop_decls, all_state, derived_decls, callback_decls, used_consts, root_node
 
@@ -2176,10 +2213,15 @@ def lower_react_app_to_ir(
     extra_css: list[str | Path] | None = None,
     assume_hover: bool = True,
     base_url: str = "/",
+    materialize_collections: bool = False,
+    asset_path: Callable[[Path], str] | None = None,
 ) -> IRDocument:
     """Lower a shared ReactAppModel into a framework-agnostic Reactive IRDocument."""
     reg = registry or Registry()
     diagnostics = list(model.diagnostics)
+    if asset_path is None:
+        def asset_path(path):
+            return format_slint_asset_path(path, output_dir)
 
     def _diag(message: str, span: SourceSpan | None) -> None:
         diagnostics.append(
@@ -2200,7 +2242,7 @@ def lower_react_app_to_ir(
 
     const_env = JSLoweringEnv(struct_registry=struct_registry)
     for k, path in model.asset_bindings.items():
-        const_env.local_exprs[k] = (IRAssetExpr(format_slint_asset_path(path, output_dir)), IRType.image())
+        const_env.local_exprs[k] = (IRAssetExpr(asset_path(path)), IRType.image())
     for c_name, (c_expr, _) in model.module_constants.items():
         if isinstance(c_expr, (ReactElementNode, ReactFragmentNode)):
             continue
@@ -2220,17 +2262,18 @@ def lower_react_app_to_ir(
                                       line=span.line if span else None, column=span.column if span else None))
 
     bindings = {k: (IRVarRefExpr("const", k), t) for k, (_, _, t) in const_decls.items()}
-    bindings.update({k: (IRAssetExpr(format_slint_asset_path(v, output_dir)), IRType.image()) for k, v in model.asset_bindings.items()})
+    bindings.update({k: (IRAssetExpr(asset_path(v)), IRType.image()) for k, v in model.asset_bindings.items()})
     types = infer_react_types(model, params, struct_registry, bindings, warn)
     lowerer = _ComponentLowerer(
         model=model,
         registry=reg,
-        output_dir=output_dir,
+        asset_path=asset_path,
         struct_registry=struct_registry,
         const_decls=const_decls,
         types=types,
         params=params,
         diagnostics=diagnostics,
+        materialize_collections=materialize_collections,
     )
 
     ir_components: list[IRComponent] = []
@@ -2293,10 +2336,13 @@ def lower_react_app_to_ir(
         web_root=model.web_root,
         public_dir=model.public_dir,
         base_url=base_url,
+        collection_derivations=lowerer.collection_derivations,
+        source_span=model.components[model.root_component].span if model.root_component in model.components else None,
     )
 
     for value in (ir_doc.root, ir_doc.components, ir_doc.props, ir_doc.state, ir_doc.derived,
-                  ir_doc.callbacks, ir_doc.constants, ir_doc.init_actions, ir_doc.functions, ir_doc.property_changes, ir_doc.deferred_init_actions):
+                  ir_doc.callbacks, ir_doc.constants, ir_doc.init_actions, ir_doc.functions, ir_doc.property_changes, ir_doc.deferred_init_actions,
+                  ir_doc.collection_derivations):
         _find_used_structs(value, used_structs, struct_registry)
     ir_doc.structs = [st for st in struct_registry.all_structs() if st.name in used_structs]
     shapes: dict[tuple, str] = {}

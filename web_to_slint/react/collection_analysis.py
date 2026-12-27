@@ -33,6 +33,7 @@ from ..javascript.script_ast import (
     JSVarDecl,
     SourceSpan,
     normalize_handler_statements,
+    pattern_names,
     static_member_key,
 )
 from ..javascript.struct_types import StructRegistry
@@ -625,61 +626,72 @@ def analyze_component_collection_ownership(
                 for s_nm in hits:
                     _revoke(s_nm, f"collection state '{s_nm}' may be aliased through destructuring in component body")
 
-    def _scan_handler_stmts(stmts: list[JSStmt], local_aliases: dict[str, set[str]]) -> dict[str, set[str]]:
-        cur_aliases = {k: set(v) for k, v in local_aliases.items()}
+    def _parameters(fn):
+        bound = set(fn.params)
+        for _, pattern in fn.param_patterns:
+            bound.update(pattern_names(pattern))
+        return bound
+
+    def _scan_handler_stmts(
+        stmts: list[JSStmt], local_aliases: dict[str, set[str]], shadowed: set[str],
+    ) -> dict[str, set[str]]:
+        tracked = candidates - shadowed
+        cur_aliases = {k: set(v) for k, v in local_aliases.items() if k not in shadowed}
         for st in normalize_handler_statements(stmts):
             if isinstance(st, JSVarDecl) and st.init is not None:
                 if isinstance(st.init, JSArrowFunc):
                     b = st.init.body if isinstance(st.init.body, list) else [JSExprStmt(st.init.body, st.init.span)]
-                    _scan_handler_stmts(b, cur_aliases)
+                    _scan_handler_stmts(b, cur_aliases, shadowed | _parameters(st.init))
                     continue
-                hits = _collect_handle_aliases(st.init, candidates, cur_aliases, report.nested_list_states)
+                hits = _collect_handle_aliases(st.init, tracked, cur_aliases, report.nested_list_states)
                 if hits:
                     cur_aliases[st.name] = hits
                 continue
             if isinstance(st, JSDestructVarDecl):
-                hits = _collect_handle_aliases(st.init, candidates, cur_aliases, report.nested_list_states)
+                hits = _collect_handle_aliases(st.init, tracked, cur_aliases, report.nested_list_states)
                 for s_nm in hits:
                     _revoke(s_nm, f"collection state '{s_nm}' may be aliased through destructuring")
                 continue
             if isinstance(st, JSIfStmt):
-                then_a = _scan_handler_stmts(st.consequent, cur_aliases)
-                else_a = _scan_handler_stmts(st.alternate, cur_aliases)
+                then_a = _scan_handler_stmts(st.consequent, cur_aliases, shadowed)
+                else_a = _scan_handler_stmts(st.alternate, cur_aliases, shadowed)
                 for k, v in then_a.items():
                     cur_aliases.setdefault(k, set()).update(v)
                 for k, v in else_a.items():
                     cur_aliases.setdefault(k, set()).update(v)
                 continue
             if isinstance(st, JSFuncDecl):
-                _scan_handler_stmts(st.body, cur_aliases)
+                _scan_handler_stmts(st.body, cur_aliases, shadowed | _parameters(st))
                 continue
             if isinstance(st, JSExprStmt):
                 e = st.expr
                 if isinstance(e, JSAssignExpr):
                     if isinstance(e.left, JSIdent):
-                        hits = _collect_handle_aliases(e.right, candidates, cur_aliases, report.nested_list_states)
+                        hits = _collect_handle_aliases(e.right, tracked, cur_aliases, report.nested_list_states)
                         if hits:
                             cur_aliases.setdefault(e.left.name, set()).update(hits)
                     else:
-                        esc = _collect_escaped_states(e.right, candidates, cur_aliases)
+                        esc = _collect_escaped_states(e.right, tracked, cur_aliases)
                         for s_nm in esc:
                             _revoke(s_nm, f"collection state '{s_nm}' may be aliased via assignment")
                     continue
                 if isinstance(e, JSCallExpr):
                     if isinstance(e.callee, JSIdent):
                         cname = e.callee.name
-                        if cname in setter_to_state:
+                        if cname in setter_to_state and cname not in shadowed:
                             target_s = setter_to_state[cname]
                             for a in e.args:
                                 if isinstance(a, JSArrowFunc):
                                     # Functional updater may reference its own `prev` param, NOT other states' handles.
+                                    bound = _parameters(a)
+                                    updater_aliases = {key: value for key, value in cur_aliases.items() if key not in bound}
                                     a_body = a.body if isinstance(a.body, list) else [JSReturnStmt(a.body, a.span)]
                                     for bst in a_body:
                                         if isinstance(bst, JSReturnStmt) and bst.value is not None:
                                             esc = _collect_escaped_states(
                                                 bst.value,
-                                                candidates,
-                                                cur_aliases,
+                                                tracked - bound,
+                                                updater_aliases,
                                                 allow_root_self=None,
                                             )
                                             for s_nm in esc:
@@ -690,7 +702,7 @@ def analyze_component_collection_ownership(
                                                     )
                                     continue
                                 esc = _collect_escaped_states(
-                                    a, candidates, cur_aliases, allow_root_self=target_s
+                                    a, tracked, cur_aliases, allow_root_self=target_s
                                 )
                                 for s_nm in esc:
                                     _revoke(
@@ -699,21 +711,21 @@ def analyze_component_collection_ownership(
                                     )
                         elif cname in callback_names:
                             for a in e.args:
-                                for s_nm in _collect_escaped_states(a, candidates, cur_aliases):
+                                for s_nm in _collect_escaped_states(a, tracked, cur_aliases):
                                     _revoke(
                                         s_nm,
                                         f"collection state '{s_nm}' escapes through callback '{cname}()'",
                                     )
                         elif cname in comp.helpers:
                             for a in e.args:
-                                for s_nm in _collect_escaped_states(a, candidates, cur_aliases):
+                                for s_nm in _collect_escaped_states(a, tracked, cur_aliases):
                                     _revoke(
                                         s_nm,
                                         f"collection state '{s_nm}' is passed into helper '{cname}()' (alias analysis refuses in-place lowering)",
                                     )
                         else:
                             for a in e.args:
-                                for s_nm in _collect_escaped_states(a, candidates, cur_aliases):
+                                for s_nm in _collect_escaped_states(a, tracked, cur_aliases):
                                     _revoke(
                                         s_nm,
                                         f"collection state '{s_nm}' escapes into call '{cname}()'",
@@ -727,14 +739,14 @@ def analyze_component_collection_ownership(
                             and static_member_key(e.callee) in callback_names
                         ):
                             for a in e.args:
-                                for s_nm in _collect_escaped_states(a, candidates, cur_aliases):
+                                for s_nm in _collect_escaped_states(a, tracked, cur_aliases):
                                     _revoke(
                                         s_nm,
                                         f"collection state '{s_nm}' escapes through callback '{e.callee.prop}()'",
                                     )
                         else:
                             for a in e.args:
-                                for s_nm in _collect_escaped_states(a, candidates, cur_aliases):
+                                for s_nm in _collect_escaped_states(a, tracked, cur_aliases):
                                     _revoke(
                                         s_nm,
                                         f"collection state '{s_nm}' escapes into method call '.{e.callee.prop}()'",
@@ -743,14 +755,14 @@ def analyze_component_collection_ownership(
 
     for fn in comp.helpers.values():
         b = fn.body if isinstance(fn.body, list) else [JSExprStmt(fn.body, fn.span)]
-        _scan_handler_stmts(b, body_aliases)
+        _scan_handler_stmts(b, body_aliases, _parameters(fn))
 
     def _scan_jsx_expr(e: ReactExpr, cur_aliases: dict[str, set[str]]) -> None:
         if isinstance(e, (ReactElementNode, ReactFragmentNode)):
             _scan_jsx_child(e, cur_aliases)
         elif isinstance(e, JSArrowFunc):
             b = e.body if isinstance(e.body, list) else [JSExprStmt(e.body, e.span)]
-            _scan_handler_stmts(b, cur_aliases)
+            _scan_handler_stmts(b, cur_aliases, _parameters(e))
         elif isinstance(e, JSCallExpr):
             if isinstance(e.callee, JSMemberExpr) and not e.callee.computed and e.callee.prop in ("map", "filter"):
                 if e.args and isinstance(e.args[0], JSArrowFunc):
