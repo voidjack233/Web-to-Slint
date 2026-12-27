@@ -2,6 +2,7 @@
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,7 +19,7 @@ from web_to_slint.ir import (
 from web_to_slint.rust import ast as rust
 from web_to_slint.rust.emitter import expr_code
 from web_to_slint.rust.lower import RustLowerer
-from web_to_slint.target_allocation import TargetError
+from web_to_slint.target_allocation import TargetError, allocate_targets
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "rust_backend"
@@ -43,9 +44,9 @@ class TestRustBackend(unittest.TestCase):
         plan = result.plan
         self.assertEqual(plan.state_owners, {"rows": "rust", "query": "rust", "popup": "slint"})
         self.assertEqual([s.name for s in plan.slint.state], ["popup"])
-        self.assertEqual(plan.collection.predicate.output_type, IRType.bool())
-        self.assertEqual(plan.collection.projection.output_type.kind, "struct")
-        self.assertIsInstance(plan.collection.projection.expression, IRCallExpr)
+        self.assertEqual(plan.collection.stages[0].operation, "filter")
+        self.assertEqual(plan.collection.value_type.element_type.kind, "struct")
+        self.assertIsInstance(plan.collection.stages[1].expression, IRCallExpr)
         self.assertEqual([d.name for d in plan.collection.dependencies], ["rows", "query"])
         self.assertEqual([t for _, t in plan.events[0].arguments], [IRType.string()])
         self.assertEqual(plan.semantic.collection_derivations, [plan.collection])
@@ -104,9 +105,9 @@ D.createRoot(document.getElementById("root")).render(J.jsx(c,{}));
             ("[rows, query]);", "[rows]);", "dependency array omits query"),
             ("setQuery('b')", "{ setQuery('b'); setPopup(true); }", "mix Rust state writes"),
             ("shown.length}</button>", "rows.length}</button>", "escapes its owning transaction"),
-            (".filter(row =>", ".filter((row, index) =>", "at most one row parameter"),
-            ("const shown", "const sorted = rows.toSorted(); const shown", "unsupported"),
-            ("text:label(row.details.title)", "text:label(row.details.title), extra:1.5", "nested struct fields"),
+            (".filter(row =>", ".filter((row, index, input) =>", "original array argument"),
+            ("const shown", "const sorted = rows.sort(); const shown", "shared in-place"),
+            ("text:label(row.details.title)", "text:label(row.details.title), extra:1.5", "supported structured values"),
         ]:
             with self.subTest(error=error):
                 output = self.path / "generated"
@@ -183,7 +184,7 @@ D.createRoot(document.getElementById("root")).render(J.jsx(c,{}));
         zero = IRLiteralExpr(0, IRType.int())
         guard = IRBinaryExpr("&&", IRBinaryExpr(">=", index, zero),
                              IRBinaryExpr("<", index, IRCallExpr("len", [source])))
-        element = plan.collection.predicate.input_type
+        element = plan.collection.source_type.element_type
         for resize in (
             IRCollectionMutateAction(source, "remove", index),
             IRSetStateAction(source.name, IRListLiteralExpr([], element)),
@@ -200,3 +201,96 @@ D.createRoot(document.getElementById("root")).render(J.jsx(c,{}));
         literal = 'A\x85B\u2028C\u2029D'
         self.assertEqual(expr_code(rust.Literal(literal)), '"A\\u{85}B\\u{2028}C\\u{2029}D"')
         self.assertEqual(expr_code(rust.Method(rust.Literal(-2), "to_string")), "(-2).to_string()")
+
+    def test_fresh_sort_chains_and_scan_only_contract(self):
+        entry = self.source("""
+import {useState} from 'react';
+export default function App() {
+  const [rows] = useState<{label:string}[]>([]);
+  const fresh = rows.slice().sort((a,b) => a.label < b.label ? -1 : a.label > b.label ? 1 : 0);
+  const found = fresh.find(row => row.label === 'x');
+  const all = fresh.every(row => row.label !== '');
+  return <div>{found?.label ?? 'missing'}{all ? 'all' : 'not all'}</div>;
+}
+""")
+        result = compile_bundle(entry, output_dir=self.path / "generated")
+        self.assertEqual(result.plan.state_owners, {"rows": "rust"})
+        self.assertEqual([stage.operation for stage in result.plan.collections[0].stages], ["slice", "sort"])
+        self.assertEqual(
+            result.plan.collections[1].value_type,
+            IRType.nullable(result.plan.collections[0].value_type.element_type, "undefined"),
+        )
+        self.assertIn(".sort_by(", result.files["rust/logic.rs"])
+
+        scan_only = self.source(entry.read_text().replace(
+            "  const fresh = rows.slice().sort((a,b) => a.label < b.label ? -1 : a.label > b.label ? 1 : 0);\n", "",
+        ).replace("fresh.", "rows."))
+        result = compile_bundle(scan_only, output_dir=self.path / "scan-only")
+        snapshot = json.loads(result.files["manifest.json"])["snapshot"]
+        self.assertIsNone(snapshot["model"])
+        self.assertIn("found", snapshot["results"])
+        self.assertNotIn("struct PublishedRows", result.files["rust/bridge.rs"])
+        self.assertIn("map_or_else", result.files["rust/bridge.rs"])
+
+    def test_comparator_and_scan_rejections(self):
+        template = """
+import {useState} from 'react';
+export default function App() {
+  const [rows] = useState([{rank:1,label:'one'}]);
+  const alias = rows;
+  const output = EXPRESSION;
+  return <p>Collection</p>;
+}
+"""
+        for expr, diagnostic in [
+            ("alias.sort((a,b) => a.rank - b.rank)", "shared in-place .sort()"),
+            ("rows.toSorted()", "default ordering is only supported for primitive rows"),
+            ("rows.toSorted((a,b) => a.rank - b.rank + 1)", "provable integer or string key"),
+            ("rows.some(row => { row.rank = 1; return true; })", "mutation"),
+            ("rows.find((row, index, source) => true)", "original array argument"),
+            ("rows.reduce((acc,row) => acc + row.rank)", "explicit initializer"),
+            ("rows.reduce((acc,row) => ({sum:acc.sum + row.rank, extra:true}), {sum:0})",
+             "preserve its initializer's accumulator type"),
+            ("[1,,3].find(value => value === 3)", "sparse arrays"),
+        ]:
+            with self.subTest(expr=expr):
+                with self.assertRaisesRegex(TargetError, diagnostic):
+                    compile_bundle(self.source(template.replace("EXPRESSION", expr)), output_dir=self.path / "invalid")
+                self.assertFalse((self.path / "invalid").exists())
+
+    def test_typed_dependency_order_and_shared_projection(self):
+        entry = self.source("""
+import {useMemo, useState} from 'react';
+export default function App() {
+  const [rows] = useState([{id:1, weight:2}]);
+  const [limit] = useState(1);
+  const subset = rows.filter(row => row.weight >= limit).map(row => ({id:row.id, weight:row.weight}));
+  const stats = subset.reduce((acc,row) => ({total:acc.total + row.weight}), {total:0});
+  const projected = useMemo(() => subset.map(row => ({id:row.id, total:stats.total})), [subset, stats]);
+  return <main>{projected.map(row => <p key={row.id}>{row.total}</p>)}</main>;
+}
+""")
+        result = compile_bundle(entry, output_dir=self.path / "generated")
+        self.assertEqual(result.plan.sources, {"rows"})
+        self.assertEqual(result.plan.collection_dependencies["subset"].state, ("rows", "limit"))
+        self.assertEqual(result.plan.collection_dependencies["stats"].derived, ("subset",))
+        self.assertEqual(result.plan.collection_dependencies["projected"].derived, ("subset", "stats"))
+        self.assertIn(".push(&*row)", result.files["rust/logic.rs"])
+        reordered = replace(result.plan.semantic, collection_derivations=list(reversed(result.plan.collections)))
+        self.assertEqual([c.name for c in allocate_targets(reordered).collections], ["subset", "stats", "projected"])
+        subset, stats, projected = result.plan.collections
+        cyclic = replace(subset, dependencies=[
+            IRVarRefExpr("state", "rows"), IRVarRefExpr("state", "limit"), IRVarRefExpr("derived", "projected"),
+        ])
+        with self.assertRaisesRegex(TargetError, "circular collection dependency: subset -> projected -> subset"):
+            allocate_targets(replace(result.plan.semantic, collection_derivations=[cyclic, stats, projected]))
+
+    def test_collection_cycles_and_forward_reads_are_diagnosed(self):
+        for declarations, expected in (
+            ("const a = b.filter(x => x > 0); const b = a.map(x => x);", "circular dependency"),
+            ("const a = b.filter(x => x > 0); const b = [1, 2].map(x => x);", "forward capture of 'b'"),
+        ):
+            with self.subTest(declarations=declarations):
+                entry = self.source(f"export default function App() {{ {declarations} return <p>{{a.length}}</p>; }}")
+                with self.assertRaisesRegex(TargetError, expected):
+                    compile_bundle(entry, output_dir=self.path / "invalid")

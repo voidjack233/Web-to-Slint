@@ -71,9 +71,10 @@ def statement_names(stmt):
     return set()
 
 
-def memo_issues(comp: ReactComponentDef):
-    """Detect cycles and forward captures before lowering the render-local declarations."""
-    if not comp.memo_calls:
+def memo_issues(comp: ReactComponentDef, collection_initializers=()):
+    """Validate memo calls and selected materialized collection declarations."""
+    checked_spans = set(comp.memo_calls) | set(collection_initializers)
+    if not checked_spans:
         return {}
     declarations = dict(comp.helpers)
     positions = {name: fn.span for name, fn in comp.helpers.items() if isinstance(fn, JSArrowFunc)}
@@ -113,7 +114,7 @@ def memo_issues(comp: ReactComponentDef):
     issues = {}
     for stmt in comp.local_stmts:
         call = getattr(stmt, "init", None)
-        if not isinstance(call, JSCallExpr) or call.span not in comp.memo_calls:
+        if call is None or call.span not in checked_spans:
             continue
         names = statement_names(stmt)
         refs = set().union(*(reachable(name) for name in names))
@@ -129,7 +130,10 @@ def memo_issues(comp: ReactComponentDef):
             continue
         mutable = sorted(writes & (names | refs))
         if mutable:
-            issues[call.span] = f"render-time mutation of '{mutable[0]}' makes memoization observable"
+            if call.span in comp.memo_calls:
+                issues[call.span] = f"render-time mutation of '{mutable[0]}' makes memoization observable"
+            else:
+                issues[call.span] = f"render-time mutation of '{mutable[0]}' prevents collection materialization"
     return issues
 
 

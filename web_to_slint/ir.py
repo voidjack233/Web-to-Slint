@@ -366,25 +366,46 @@ class IRDerivedDecl:
     visibility: Literal["private", "out"] = "private"
 
 
+COLLECTION_ITEM = "#collection-item"
+COLLECTION_INDEX = "#collection-index"
+COLLECTION_ACCUMULATOR = "#collection-accumulator"
+
+
+@dataclass
+class IRCollectionOrder:
+    """A proven total order. An absent path uses JavaScript's default string keys."""
+
+    path: tuple[str, ...] | None
+    key_type: IRType
+    descending: IRExpr
+
+
 @dataclass
 class IRCollectionStage:
+    operation: Literal["filter", "map", "sort", "toSorted", "slice", "find", "findIndex", "some", "every", "reduce"]
     input_type: IRType
     output_type: IRType
-    item: str
-    expression: IRExpr
+    expression: IRExpr | None = None
+    initial: IRExpr | None = None
+    order: IRCollectionOrder | None = None
 
 
 @dataclass
 class IRCollectionDerivation:
-    """Materialized filter followed by map, before target allocation."""
+    """A materialized list or scan result, before target allocation."""
 
     name: str
-    source: IRVarRefExpr
-    predicate: IRCollectionStage
-    projection: IRCollectionStage
+    source: IRExpr
+    source_type: IRType
+    fresh_source: bool
+    stages: tuple[IRCollectionStage, ...]
     dependencies: list[IRExpr] | None
     span: SourceSpan
     exclusively_owned: bool = False
+
+    @property
+    def value_type(self) -> IRType:
+        return self.stages[-1].output_type
 
 
 @dataclass

@@ -190,7 +190,7 @@ mod dispatch {
 
                 i_slint_backend_testing::init_no_event_loop();
                 let app = ui::App::new().unwrap();
-                let driver = Driver::new(logic::State::new());
+                let driver = Driver::new(logic::State::new().unwrap());
                 let mut observed = Vec::new();
                 let criterion = |value: &'static str| -> Transaction {
                     Box::new(move |state| state.dispatch_0(value.into()))
@@ -228,4 +228,156 @@ mod dispatch {
             }
         }
     }
+}
+
+macro_rules! check_collection_operations {
+    () => {{
+        i_slint_backend_testing::init_no_event_loop();
+        let app = ui::App::new().unwrap();
+        generated::attach(&app).unwrap();
+        app.window().set_size(PhysicalSize::new(800, 700));
+        app.show().unwrap();
+
+        let element = |label: &str| {
+            ElementHandle::find_by_accessible_label(&app, label)
+                .next()
+                .unwrap_or_else(|| panic!("no native element labelled {label:?}"))
+        };
+        let mut oracle = include_str!("ops_oracle.txt").lines();
+        for action in [
+            None,
+            Some("Reverse"),
+            Some("Needle 3"),
+            Some("Badge filter"),
+            Some("Append badge"),
+            Some("Toggle rows"),
+            Some("Toggle rows"),
+            Some("Overflow"),
+            Some("Append"),
+            Some("Skip middle"),
+        ] {
+            let previous = app.get_w2s_snapshot();
+            if let Some(button) = action {
+                element(button).mock_single_click(PointerEventButton::Left);
+                mock_elapsed_time(Duration::ZERO);
+            }
+            let view = app.get_w2s_snapshot();
+            assert_eq!(view.count as usize, view.rows.row_count());
+            assert_eq!(view.count_2 as usize, view.rows_2.row_count());
+            assert_eq!(view.count_3 as usize, view.rows_3.row_count());
+            assert_eq!(view.count_4 as usize, view.rows_4.row_count());
+            assert_eq!(view.count_5 as usize, view.rows_5.row_count());
+            assert_eq!(view.count_6 as usize, view.rows_6.row_count());
+            assert_eq!(view.empty, view.count == 0);
+            assert_eq!(view.empty_2, view.count_2 == 0);
+            assert_eq!(view.empty_3, view.count_3 == 0);
+            assert_eq!(view.empty_4, view.count_4 == 0);
+            assert_eq!(view.empty_5, view.count_5 == 0);
+            assert_eq!(view.empty_6, view.count_6 == 0);
+            let changed = [
+                previous.rows != view.rows, previous.rows_2 != view.rows_2,
+                previous.rows_3 != view.rows_3, previous.rows_4 != view.rows_4,
+                previous.rows_5 != view.rows_5, previous.rows_6 != view.rows_6,
+            ];
+            let expected = match action {
+                Some("Reverse") => [true, false, false, false, false, false],
+                Some("Toggle rows" | "Skip middle") => [true, false, false, false, true, false],
+                Some("Badge filter" | "Append badge") => [false, false, false, false, false, true],
+                Some("Append") => [true, true, true, false, true, false],
+                _ => [false; 6],
+            };
+            assert_eq!(changed, expected, "model invalidation after {action:?}");
+
+            let found = if view.scan_1.0 == 2 {
+                view.scan_1.1.id
+            } else {
+                assert_eq!(view.scan_1.0, 0);
+                -1
+            };
+            let first = if view.scan_6.0 == 2 {
+                view.scan_6.1.id
+            } else {
+                -1
+            };
+            element(&format!("Match {found}"));
+            element(&format!("Index {}", view.scan_2));
+            element(if view.scan_3 { "Some yes" } else { "Some no" });
+            element(if view.scan_4 { "Every yes" } else { "Every no" });
+            element(&format!("Sum {}", view.scan_5.sum));
+            element(&format!("First {first}"));
+            assert_eq!(
+                ElementHandle::find_by_accessible_label(&app, "No rows")
+                    .next()
+                    .is_some(),
+                view.empty,
+            );
+            let sorted = view
+                .rows
+                .iter()
+                .map(|row| {
+                    element(&format!("Row {}", row.id));
+                    format!("{}:{}", row.id, row.index)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let copied = view
+                .rows_2
+                .iter()
+                .map(|row| row.id.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let labels = view
+                .rows_3
+                .iter()
+                .map(|label| label.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let numbers = view
+                .rows_4
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let selected = view.rows_5.iter().map(|row| row.id.to_string()).collect::<Vec<_>>().join(",");
+            let badges = view.rows_6.iter().map(|row| row.label.to_string()).collect::<Vec<_>>().join(",");
+            assert_eq!(
+                format!(
+                    "{sorted}|{copied}|{labels}|{numbers}|{found}|{}|{}|{}|{}|{}|{first}|{selected}|{badges}",
+                    view.scan_2, view.scan_3, view.scan_4, view.scan_5.sum, view.scan_5.count
+                ),
+                oracle.next().expect("JavaScript reference revision"),
+            );
+        }
+        assert_eq!(oracle.next(), None);
+    }};
+}
+
+mod ops_source {
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/ops_source.rs"));
+    }
+    #[path = "../../ops_source/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn sorts_and_scans_generated_tsx() {
+        check_collection_operations!();
+    }
+
+    use super::*;
+}
+
+mod ops_bundle {
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/ops_bundle.rs"));
+    }
+    #[path = "../../ops_bundle/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn sorts_and_scans_generated_bundle() {
+        check_collection_operations!();
+    }
+
+    use super::*;
 }

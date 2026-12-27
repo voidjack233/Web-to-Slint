@@ -25,15 +25,22 @@ def main():
         work = Path(directory)
         shutil.copytree(FIXTURE, work, dirs_exist_ok=True)
         (work / "node_modules").symlink_to(args.vite_node_modules.resolve(), target_is_directory=True)
-        subprocess.run([work / "node_modules/.bin/vite", "build", "--configLoader", "native"], cwd=work, check=True)
         host = work / "host"
-        for name, path in (("source", "App.tsx"), ("bundle", "dist/index.html")):
-            compile_bundle(work / path, output_dir=host / name).write()
-        oracle = subprocess.check_output(["node", work / "oracle.mjs"], text=True)
-        (host / "tests" / "oracle.txt").write_text(oracle, encoding="utf-8")
-        # Path attributes inside inline Rust test modules resolve from the corresponding directory.
-        for module in ("source", "bundle"):
-            (host / "tests" / module).mkdir()
+        collection_ops = work / "collection_ops"
+        for file in ("main.tsx", "index.html"):
+            shutil.copyfile(work / file, collection_ops / file)
+        for prefix, fixture in (("", work), ("ops_", collection_ops)):
+            subprocess.run(
+                [work / "node_modules/.bin/vite", "build", "--configLoader", "native",
+                 "--config", work / "vite.config.mjs"],
+                cwd=fixture, check=True,
+            )
+            for name, path in (("source", "App.tsx"), ("bundle", "dist/index.html")):
+                compile_bundle(fixture / path, output_dir=host / (prefix + name)).write()
+                # Inline test modules resolve relative Rust paths from these directories.
+                (host / "tests" / (prefix + name)).mkdir()
+            oracle = subprocess.check_output(["node", fixture / "oracle.mjs"], text=True)
+            (host / "tests" / (prefix + "oracle.txt")).write_text(oracle, encoding="utf-8")
         subprocess.run(
             ["cargo", "test", *(["--offline"] if args.offline else []), "--", "--test-threads=1"],
             cwd=host, check=True,

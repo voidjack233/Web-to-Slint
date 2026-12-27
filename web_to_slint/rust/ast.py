@@ -79,13 +79,23 @@ class Vector:
 
 
 @dataclass(frozen=True)
+class TupleValue:
+    items: tuple[Expr, ...]
+
+
+@dataclass(frozen=True)
+class Try:
+    value: Expr
+
+
+@dataclass(frozen=True)
 class Closure:
     args: tuple[str, ...]
     body: tuple[Stmt, ...]
     move: bool = False
 
 
-Expr = Name | Literal | Field | Index | Call | Method | Unary | Binary | Choose | StructValue | Vector | Closure
+Expr = Name | Literal | Field | Index | Call | Method | Unary | Binary | Choose | StructValue | Vector | TupleValue | Try | Closure
 
 
 @dataclass(frozen=True)
@@ -171,6 +181,7 @@ class Impl:
     functions: tuple[Function, ...]
     trait: str = ""
     associated_types: tuple[tuple[str, Type], ...] = ()
+    generics: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

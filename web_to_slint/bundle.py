@@ -110,6 +110,7 @@ def compile_bundle(
         *(prop.value for prop in walk(result.slint_doc)
           if isinstance(prop, SlintProperty) and prop.kind == "image" and isinstance(prop.value, str)),
     })
+    primary = next((f for f in plan.collection_fields.values() if f.count is not None), None)
     manifest = {
         "interface_version": 1,
         "slint_version": "1.19.1",
@@ -120,11 +121,24 @@ def compile_bundle(
         "snapshot": {
             "property": bridge.snapshot_property,
             "type": bridge.snapshot_type,
-            "model": "rows",
-            "count": "count",
-            "empty": "empty",
+            "model": primary.value if primary else None,
+            "count": primary.count if primary else None,
+            "empty": primary.empty if primary else None,
             "ready": "ready",
             "state_fields": plan.scalar_fields,
+            "results": {
+                c.name: {
+                    "field": plan.collection_fields[c.name].value,
+                    "count": plan.collection_fields[c.name].count,
+                    "empty": plan.collection_fields[c.name].empty,
+                    "type": str(c.value_type),
+                    "dependencies": {
+                        "state": plan.collection_dependencies[c.name].state,
+                        "derived": plan.collection_dependencies[c.name].derived,
+                    },
+                }
+                for c in plan.collections
+            },
         },
         "state_owners": plan.state_owners,
         "attachment_callback": bridge.attachment_callback,

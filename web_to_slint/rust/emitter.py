@@ -61,6 +61,10 @@ def expr_code(value: r.Expr, parent: int = 0) -> str:
             return name + " " + _block(f"{field}: {expr_code(item)}," for field, item in fields)
         case r.Vector(items):
             return f"vec![{', '.join(map(expr_code, items))}]"
+        case r.TupleValue(items):
+            return "(" + ", ".join(map(expr_code, items)) + ("," if len(items) == 1 else "") + ")"
+        case r.Try(value):
+            return expr_code(value, 7) + "?"
         case r.Closure(args, body, move):
             return ("move " if move else "") + "|" + ", ".join(args) + "| " + _block(map(_stmt, body))
     raise TypeError(f"unknown Rust expression {value!r}")
@@ -102,8 +106,9 @@ def _item(item) -> str:
             attributes = "#[derive(" + ", ".join(derives) + ")]\n" if derives else ""
             arguments = "<" + ", ".join(generics) + ">" if generics else ""
             return f"{attributes}{visibility}struct {name}{arguments} " + _block(f"{f}: {type_code(t)}," for f, t in fields)
-        case r.Impl(target, functions, trait, associated):
-            head = f"impl {trait} for {target}" if trait else f"impl {target}"
+        case r.Impl(target, functions, trait, associated, generics):
+            args = "<" + ", ".join(generics) + ">" if generics else ""
+            head = f"impl{args} {trait} for {target}" if trait else f"impl{args} {target}"
             return head + " " + _block([
                 *(f"type {name} = {type_code(t)};" for name, t in associated),
                 *map(_item, functions),

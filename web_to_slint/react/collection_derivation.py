@@ -1,24 +1,40 @@
-"""Recognize a materialized collection before Slint's expression capability checks."""
+"""Recognize typed materialized collection operations in the shared React frontend."""
 
-from dataclasses import replace
+from dataclasses import dataclass, fields, is_dataclass, replace
 
-from ..ir import IRCollectionDerivation, IRCollectionStage, IRVarRefExpr
-from ..javascript.expression_lowerer import contains_unsupported, lower_js_expr
-from ..javascript.script_ast import (
-    JSArrayLiteral, JSArrowFunc, JSCallExpr, JSIdent, JSMemberExpr, JSReturnStmt,
+from ..ir import (
+    COLLECTION_ACCUMULATOR as ACCUMULATOR, COLLECTION_INDEX as INDEX, COLLECTION_ITEM as ITEM,
+    IRBinaryExpr, IRCallExpr, IRCollectionDerivation, IRCollectionOrder, IRCollectionStage,
+    IRLiteralExpr, IRReturnAction, IRTernaryExpr, IRType, IRUnaryExpr, IRVarRefExpr,
 )
+from ..javascript.expression_lowerer import contains_unsupported, lower_js_expr, to_bool_expr
+from ..javascript.script_ast import (
+    JSArrayLiteral, JSArrowFunc, JSCallExpr, JSExpr, JSIdent, JSMemberExpr, JSReturnStmt, JSSpreadElement,
+)
+from ..javascript.struct_types import field_expr
+
+_LIST_OPERATIONS = {"filter", "map", "sort", "toSorted", "slice"}
+_SCANS = {"find", "findIndex", "some", "every", "reduce"}
+_DEFAULT_KEYS = {"string", "int", "bool"}
+_RIGHT = "#collection-right"
 
 
-def _method(expr, name):
-    return (
-        isinstance(expr, JSCallExpr) and not expr.optional
-        and isinstance(expr.callee, JSMemberExpr) and not expr.callee.optional
-        and not expr.callee.computed and expr.callee.prop == name
-    )
+@dataclass
+class CollectionCandidate:
+    source: JSExpr
+    calls: list[JSCallExpr]
+    memo: JSCallExpr | None
 
 
-def collection_candidate(stmt, memos):
-    """Return the two calls and optional outer memo for a supported declaration shape."""
+def _method(expr):
+    if (isinstance(expr, JSCallExpr) and not expr.optional
+            and isinstance(expr.callee, JSMemberExpr) and not expr.callee.optional and not expr.callee.computed):
+        return expr.callee.prop
+    return None
+
+
+def collection_candidate(stmt, memos, *, extended=False):
+    """Keep standalone recognition scoped to its existing filter().map() diagnostic."""
     expr = getattr(stmt, "init", None)
     memo = None
     if isinstance(expr, JSCallExpr) and expr.span in memos and expr.args:
@@ -31,68 +47,206 @@ def collection_candidate(stmt, memos):
             if len(expr) != 1 or not isinstance(expr[0], JSReturnStmt):
                 return None
             expr = expr[0].value
-    if _method(expr, "map") and _method(expr.callee.obj, "filter"):
-        return expr.callee.obj, expr, memo
-    return None
+    if not extended:
+        if _method(expr) == "map" and _method(expr.callee.obj) == "filter":
+            return CollectionCandidate(expr.callee.obj.callee.obj, [expr.callee.obj, expr], memo)
+        return None
+    calls = []
+    while _method(expr) in _LIST_OPERATIONS | _SCANS:
+        calls.append(expr)
+        expr = expr.callee.obj
+    return CollectionCandidate(expr, calls[::-1], memo) if calls else None
+
+
+def _scoped(env, bindings):
+    return replace(env, local_exprs={
+        **env.local_exprs,
+        **{name: (IRVarRefExpr("local", name), t) for name, t in bindings},
+    })
+
+
+def _callback(call, env, bindings):
+    fn = env.pure_functions.lookup(call.args[0], env)
+    if fn is None or fn[1].variadic or len(fn[1].params) > len(bindings):
+        return None
+    args = [JSIdent(name, call.span) for name, _ in bindings[:len(fn[1].params)]]
+    result = env.pure_functions.call(JSCallExpr(call.args[0], args, call.span), env, None)
+    return result if result is not None and not contains_unsupported(result[0]) else None
+
+
+def _ordering(call, env, item_type):
+    if not call.args:
+        if item_type.kind in _DEFAULT_KEYS:
+            return IRCollectionOrder(None, item_type, IRLiteralExpr(False, IRType.bool()))
+        return None
+    if len(call.args) != 1:
+        return None
+    bindings = [(ITEM, item_type), (_RIGHT, item_type)]
+    result = _callback(call, _scoped(env, bindings), bindings)
+    if result is None or not isinstance(result[0], IRCallExpr):
+        return None
+    invocation = result[0]
+    fn = next(fn for fn in env.pure_functions.declarations if fn.name == invocation.callee)
+    if len(fn.params) < 2 or len(fn.body) != 1 or not isinstance(fn.body[0], IRReturnAction):
+        return None
+    left_param, right_param = [name for name, _ in fn.params[:2]]
+    if invocation.args[:2] != [IRVarRefExpr("local", ITEM), IRVarRefExpr("local", _RIGHT)]:
+        return None
+    captures = {name: arg for (name, _), arg in zip(fn.params[2:], invocation.args[2:])}
+
+    def match_fields(left, right):
+        if (isinstance(left, IRVarRefExpr) and isinstance(right, IRVarRefExpr)
+                and left.scope == right.scope == "event" and left.field_path == right.field_path
+                and {left.name, right.name} == {left_param, right_param}):
+            return left.field_path, left.name == right_param
+        return None
+
+    def literal(value, wanted):
+        return (isinstance(value, IRLiteralExpr) and value.value_type.kind == "int" and value.value == wanted
+                or wanted == -1 and isinstance(value, IRUnaryExpr) and value.op == "-"
+                and literal(value.operand, 1))
+
+    def capture(expr):
+        if isinstance(expr, IRVarRefExpr):
+            arg = captures[expr.name]
+            for field in expr.field_path:
+                arg = field_expr(arg, field)
+            return arg
+        if isinstance(expr, list):
+            return [capture(item) for item in expr]
+        if is_dataclass(expr) and not isinstance(expr, (IRType, IRLiteralExpr)):
+            return replace(expr, **{f.name: capture(getattr(expr, f.name)) for f in fields(expr)})
+        return expr
+
+    def order(value):
+        if isinstance(value, IRBinaryExpr) and value.op == "-":
+            relation = match_fields(value.left, value.right)
+            if relation is not None:
+                return *relation, "int"
+        if not isinstance(value, IRTernaryExpr):
+            return None
+        # A pair of opposite relational tests must agree on equality and the sign.
+        test, other = value.condition, value.when_false
+        if (isinstance(test, IRBinaryExpr) and test.op in ("<", ">")
+                and isinstance(other, IRTernaryExpr) and isinstance(other.condition, IRBinaryExpr)):
+            first = match_fields(test.left, test.right)
+            second = match_fields(other.condition.left, other.condition.right)
+            if (first is not None and second is not None and first[0] == second[0]
+                    and other.condition.op in ("<", ">")
+                    and (first[1] ^ (test.op == ">")) != (second[1] ^ (other.condition.op == ">"))
+                    and literal(other.when_false, 0)):
+                desc = first[1] ^ (test.op == ">")
+                if literal(value.when_true, -1) and literal(other.when_true, 1):
+                    return first[0], desc, "relational"
+                if literal(value.when_true, 1) and literal(other.when_true, -1):
+                    return first[0], not desc, "relational"
+        first, second = order(value.when_true), order(value.when_false)
+        if first and second and first[0] == second[0] and first[2] == second[2]:
+            # Captured direction can change between revisions, but never by row pair.
+            try:
+                condition = capture(value.condition)
+            except KeyError:
+                return None
+            def direction(flag):
+                return IRLiteralExpr(flag, IRType.bool()) if isinstance(flag, bool) else flag
+            return first[0], IRTernaryExpr(condition, direction(first[1]), direction(second[1])), first[2]
+        return None
+
+    normalized = order(fn.body[0].value)
+    if normalized is None:
+        return None
+    path, descending, kind = normalized
+    key = item_type
+    for field in path:
+        schema = env.struct_registry.get(key.struct_name) if key.kind == "struct" else None
+        key = next((f.field_type for f in schema.fields if f.name == field), None) if schema else None
+        if key is None:
+            return None
+    if key.kind not in ({"int"} if kind == "int" else {"int", "string"}):
+        return None
+    if isinstance(descending, bool):
+        descending = IRLiteralExpr(descending, IRType.bool())
+    return IRCollectionOrder(path, key, descending)
 
 
 def lower_collection(name, candidate, env, issue):
-    filter_call, map_call, memo = candidate
-    span = map_call.span
+    span = candidate.calls[-1].span
+    env = replace(env, collection_target=True)
 
-    def fail(message):
-        env.diag("warning", "filter().map(): " + message, span)
+    def fail(message, location=span):
+        env.diag("warning", f"collection '{name}': {message}", location)
         return None
 
-    source, source_type = lower_js_expr(filter_call.callee.obj, env)
     if issue:
         return fail(issue)
-    if not (
-        isinstance(source, IRVarRefExpr) and source.scope == "state" and not source.field_path
-        and source_type.kind == "list" and source_type.element_type.kind == "struct"
-    ):
-        return fail("requires a root useState collection of structured rows")
-
-    element = source_type.element_type
-    compiler = env.pure_functions
-    placeholder = "#collection-item"
-    scoped = replace(
-        env, strict_pure=True,
-        local_exprs={**env.local_exprs, placeholder: (IRVarRefExpr("local", placeholder), element)},
-    )
-
-    def stage(call):
-        if len(call.args) != 1:
-            return None
-        callback = compiler.lookup(call.args[0], scoped)
-        if callback is None:
-            return None
-        _, fn, _ = callback
-        # Index and original-array arguments need distinct stage semantics.
-        if len(fn.params) > 1 or fn.variadic:
-            return None
-        value, value_type = compiler.call(
-            JSCallExpr(call.args[0], [JSIdent(placeholder, span)][:len(fn.params)], span),
-            scoped, None,
-        )
-        if contains_unsupported(value):
-            return None
-        return IRCollectionStage(element, value_type, placeholder, value)
-
-    predicate, projection = stage(filter_call), stage(map_call)
-    if predicate is None or predicate.output_type.kind != "bool":
-        return fail("filter needs a pure boolean function with at most one row parameter")
-    if projection is None or projection.output_type.kind != "struct":
-        return fail("map needs a pure structured projection with at most one row parameter")
+    source_expr = candidate.source
+    fresh = isinstance(source_expr, JSArrayLiteral)
+    if fresh and len(source_expr.elements) == 1 and isinstance(source_expr.elements[0], JSSpreadElement):
+        source_expr = source_expr.elements[0].argument
+    source, t = lower_js_expr(source_expr, env)
+    if (contains_unsupported(source) or t.kind != "list" or t.element_type is None
+            or not (isinstance(source, IRVarRefExpr) and source.scope in ("state", "derived") and not source.field_path
+                    or isinstance(source_expr, JSArrayLiteral))):
+        return fail("requires a typed root useState collection, earlier materialized list, or dense array literal")
+    source_type = t
+    stages = []
+    owned_temp = fresh
+    for call in candidate.calls:
+        op = call.callee.prop
+        if t.kind != "list":
+            return fail(f".{op}() cannot follow a scalar scan", call.span)
+        element = t.element_type
+        expression = initial = ordering = None
+        if op in ("sort", "toSorted"):
+            if op == "sort" and not owned_temp:
+                return fail("shared in-place .sort() is unsupported; use .toSorted() or sort a fresh array", call.span)
+            ordering = _ordering(call, env, element)
+            if ordering is None:
+                return fail(f".{op}() needs a provable integer or string key order; default ordering is only supported for primitive rows", call.span)
+        elif op == "slice":
+            if call.args:
+                return fail("only argument-free .slice() is supported as a fresh copy", call.span)
+        else:
+            expected_args = 2 if op == "reduce" else 1
+            if len(call.args) != expected_args:
+                return fail(f".{op}() requires " + ("a pure reducer and an explicit initializer" if op == "reduce" else "one pure callback"), call.span)
+            bindings = [(ITEM, element), (INDEX, IRType.int())]
+            if op == "reduce":
+                initial, accumulator_type = lower_js_expr(call.args[1], env)
+                if contains_unsupported(initial) or accumulator_type.kind not in _DEFAULT_KEYS | {"struct"}:
+                    return fail(".reduce() needs a typed primitive or structured initializer", call.span)
+                bindings.insert(0, (ACCUMULATOR, accumulator_type))
+            result = _callback(call, _scoped(env, bindings), bindings)
+            if result is None:
+                return fail(f".{op}() needs a pure callback; the original array argument is unsupported", call.span)
+            expression, result_type = result
+            if op == "map":
+                if result_type.kind not in _DEFAULT_KEYS | {"struct"}:
+                    return fail(".map() requires a structured or primitive projection", call.span)
+                t = IRType.list_of(result_type)
+            elif op == "reduce":
+                if env.struct_registry.shape(result_type) != env.struct_registry.shape(accumulator_type):
+                    return fail(".reduce() must preserve its initializer's accumulator type", call.span)
+                t = accumulator_type
+            else:
+                if result_type.kind not in _DEFAULT_KEYS:
+                    return fail(f".{op}() requires a pure boolean, integer, or string predicate", call.span)
+                expression, _ = to_bool_expr(expression, result_type, env, call.span)
+                t = {
+                    "filter": t, "find": IRType.nullable(element, "undefined"),
+                    "findIndex": IRType.int(), "some": IRType.bool(), "every": IRType.bool(),
+                }[op]
+        stages.append(IRCollectionStage(op, element, t, expression, initial, ordering))
+        owned_temp = t.kind == "list"
 
     dependencies = None
-    if memo and len(memo.args) != 1:
-        if len(memo.args) != 2 or not isinstance(memo.args[1], JSArrayLiteral):
+    if candidate.memo and len(candidate.memo.args) != 1:
+        if len(candidate.memo.args) != 2 or not isinstance(candidate.memo.args[1], JSArrayLiteral):
             return fail("collection useMemo dependencies must be an inline array")
         dependencies = []
-        for dependency in memo.args[1].elements:
+        for dependency in candidate.memo.args[1].elements:
             value, _ = lower_js_expr(dependency, env)
             if contains_unsupported(value):
-                return fail("unresolved collection useMemo dependency")
+                return fail("unresolved collection useMemo dependency", dependency.span)
             dependencies.append(value)
-    return IRCollectionDerivation(name, source, predicate, projection, dependencies, span)
+    return IRCollectionDerivation(name, source, source_type, fresh, tuple(stages), dependencies, span)

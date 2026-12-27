@@ -25,35 +25,44 @@ class BridgeOutput:
 class BridgeLowerer:
     def __init__(self, plan, domain, fields):
         self.plan = plan
-        self.collection = plan.collection
         self.domain = domain
         self.fields = fields
         self.symbols, self.scope = register_document_symbols(plan.slint)
 
     def _boundary(self, t, value):
+        if t.kind == "nullable":
+            return r.Method(r.Method(value, "as_ref"), "map_or_else", (
+                r.Closure((), (r.Return(r.TupleValue((r.Literal(0), r.Call("Default::default")))),)),
+                r.Closure(("payload",), (r.Return(r.TupleValue((
+                    r.Literal(2), self._boundary(t.element_type, r.Unary("*", r.Name("payload"))),
+                ))),)),
+            ))
         if t.kind == "struct":
-            return r.Call("publish_" + self.domain[t.struct_name].lower(), (value,))
+            return r.Call("publish_" + self.domain[t.struct_name].lower(), (r.Unary("&", value),))
         if t.kind == "string":
-            return r.Call("slint::SharedString::from", (value,))
+            return r.Call("slint::SharedString::from", (r.Method(value, "as_str"),))
         return value
 
     def _module(self, property_name, attachment_callback, event_names):
-        row = self.collection.projection.output_type
-        ui_row = r.Type("ui::" + _rust_member(self.symbols.struct_names[row.struct_name]))
-        ui_snapshot = "ui::" + _rust_member(self.symbols.struct_names[self.plan.snapshot.name])
+        ui_row = r.Type("T")
         ui_app = "ui::" + _rust_member(self.scope.component_name)
-        model = r.Struct("PublishedRows", (("rows", r.Type("Vec", (ui_row,))),))
+        model = r.Struct("PublishedRows", (("rows", r.Type("Vec", (ui_row,))),), generics=("T",))
         rows = r.Field(r.Name("self"), "rows")
-        model_impl = r.Impl("PublishedRows", (
+        model_impl = r.Impl("PublishedRows<T>", (
             r.Function("row_count", (("&self", None),), (r.Return(r.Method(rows, "len")),), r.Type("usize")),
             r.Function("row_data", (("&self", None), ("index", r.Type("usize"))), (
                 r.Return(r.Method(r.Method(rows, "get", (r.Name("index"),)), "cloned")),
             ), r.Type("Option", (ui_row,))),
             r.Function("model_tracker", (("&self", None),), (r.Return(r.Name("&()")),), r.Type("dyn slint::ModelTracker", reference="&")),
-        ), "slint::Model", (("Data", ui_row),))
+        ), "slint::Model", (("Data", ui_row),), ("T: Clone + 'static",))
 
         conversions = []
-        pending = [row.struct_name]
+        pending = []
+        for collection in self.plan.collections:
+            t = collection.value_type
+            payload = t.element_type if t.kind in ("list", "nullable") else t
+            if payload.kind == "struct":
+                pending.append(payload.struct_name)
         seen = set()
         while pending:
             name = pending.pop()
@@ -69,22 +78,45 @@ class BridgeLowerer:
             domain_type = self.domain[name]
             ui_type = "ui::" + _rust_member(self.symbols.struct_names[name])
             conversions.append(r.Function(
-                "publish_" + domain_type.lower(), (("value", r.Type("logic::" + domain_type)),),
+                "publish_" + domain_type.lower(), (("value", r.Type("logic::" + domain_type, reference="&")),),
                 (r.Return(r.StructValue(ui_type, tuple(fields))),), r.Type(ui_type),
             ))
-        snapshot = r.StructValue(ui_snapshot, (
-            ("ready", r.Literal(True)), ("count", r.Name("count")),
-            ("empty", r.Binary(r.Name("count"), "==", r.Literal(0))),
-            ("rows", r.Call("slint::ModelRc::new", (r.StructValue("PublishedRows", (("rows", r.Name("rows")),)),))),
-            *((field.replace("-", "_"), self._boundary(s.value_type, r.Field(r.Name("view"), field.replace("-", "_"))))
-              for s in self.plan.hosted_state if (field := self.plan.scalar_fields.get(s.name))),
-        ))
-        projected = r.Field(r.Name("view"), "rows")
+        snapshot = r.Name("snapshot")
+        prepare = [
+            r.Let("snapshot", r.Method(r.Name("ui"), "get_" + property_name), mutable=True),
+            r.Assign(r.Field(snapshot, "ready"), r.Literal(True)),
+        ]
+        has_models = False
+        for collection in self.plan.collections:
+            fields = self.plan.collection_fields[collection.name]
+            name = fields.value.replace("-", "_")
+            projected = r.Field(r.Name("view"), name)
+            t = collection.value_type
+            value = r.Name("value")
+            if fields.count is None:
+                prepare.append(r.IfLet("Some(value)", projected, (
+                    r.Assign(r.Field(snapshot, name), self._boundary(t, r.Unary("*", value))),
+                )))
+                continue
+            has_models = True
+            count = fields.count.replace("-", "_")
+            empty = fields.empty.replace("-", "_")
+            transform = r.Closure(("row",), (r.Return(self._boundary(t.element_type, r.Unary("*", r.Name("row")))),))
+            rows = r.Method(r.Method(r.Method(value, "iter"), "map", (transform,)), "collect")
+            prepare.append(r.IfLet("Some(value)", projected, (
+                r.Let("count", r.Call("logic::count_as_int", (r.Method(value, "len"),))),
+                r.Assign(r.Field(snapshot, count), r.Name("count")),
+                r.Assign(r.Field(snapshot, empty), r.Binary(r.Name("count"), "==", r.Literal(0))),
+                r.Assign(r.Field(snapshot, name), r.Call("slint::ModelRc::new", (
+                    r.StructValue("PublishedRows", (("rows", rows),)),
+                ))),
+            )))
+        for state in self.plan.hosted_state:
+            if field := self.plan.scalar_fields.get(state.name):
+                name = field.replace("-", "_")
+                prepare.append(r.Assign(r.Field(snapshot, name), self._boundary(state.value_type, r.Field(r.Name("view"), name))))
         publish = r.Function("publish", (("ui", r.Type(ui_app, reference="&")), ("view", r.Type("logic::View"))), (
-            r.Let("count", r.Call("logic::count_as_int", (r.Method(projected, "len"),))),
-            r.Let("rows", r.Method(r.Method(r.Method(projected, "into_iter"), "map",
-                                             (r.Name("publish_" + self.domain[row.struct_name].lower()),)), "collect")),
-            r.Evaluate(r.Method(r.Name("ui"), "set_" + property_name, (snapshot,))),
+            *prepare, r.Evaluate(r.Method(r.Name("ui"), "set_" + property_name, (snapshot,))),
         ))
         register = []
         for i, (name, event) in enumerate(zip(event_names, self.plan.events)):
@@ -106,20 +138,21 @@ class BridgeLowerer:
                 ), move=True),))),
             ))
 
-        first_view = r.Closure(("state",), (
-            r.Return(r.Call("Ok", (r.Call("Some", (r.Method(r.Name("state"), "view"),)),))),
-        ))
+        first_view = r.Closure(("_state",), (
+            r.Return(r.Call("Ok", (r.Call("Some", (r.Name("view"),)),))),
+        ), move=True)
         attach = r.Function("attach", (("ui", r.Type(ui_app, reference="&")),), (
             r.If(r.Method(r.Name("ui"), "invoke_" + attachment_callback),
                  (r.Return(r.Call("Err", (r.Literal("generated application is already attached"),))),)),
+            r.Let("initial", r.Try(r.Call("logic::State::new")), mutable=True),
+            r.Let("view", r.Try(r.Method(r.Name("initial"), "view"))),
             r.Evaluate(r.Method(r.Name("ui"), "on_" + attachment_callback, (
                 r.Closure((), (r.Return(r.Literal(True)),)),
             ))),
-            r.Let("initial", r.Call("logic::State::new")),
             *((r.Let("owner", r.Call("Rc::new", (r.Call("Driver::new", (r.Name("initial"),)),))),
                *register, self._submit("owner", first_view, r.Name("ui")))
               if register else (
-                  r.Evaluate(r.Call("publish", (r.Name("ui"), r.Method(r.Name("initial"), "view")))),
+                  r.Evaluate(r.Call("publish", (r.Name("ui"), r.Name("view")))),
               )),
             r.Return(r.Call("Ok", (r.Name("()"),))),
         ), r.Type("Result", (r.Type("()"), r.Type("str", reference="&'static "))), "pub ")
@@ -133,7 +166,7 @@ class BridgeLowerer:
             r.Type("dyn FnOnce(&mut logic::State) -> logic::DispatchResult"),
         )))
         return r.Module((
-            model, model_impl, *conversions, publish, *((transaction, *dispatch_items()) if register else ()), attach,
+            *((model, model_impl) if has_models else ()), *conversions, publish, *((transaction, *dispatch_items()) if register else ()), attach,
         ), imports)
 
     @staticmethod

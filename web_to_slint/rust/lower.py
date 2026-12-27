@@ -11,8 +11,9 @@ from ..ir import (
     IRType, IRUnaryExpr, IRVarRefExpr,
 )
 from ..javascript.function_lowerer import reachable_functions
-from ..target_allocation import EventPort, TargetError, TargetPlan, walk
+from ..target_allocation import EventPort, TargetError, TargetPlan, state_writes, walk
 from . import ast as r
+from .collections import lower_collections
 
 
 def _field(target, name):
@@ -21,6 +22,10 @@ def _field(target, name):
 
 def _generic(path, argument):
     return r.Type(path, (argument,))
+
+
+def _result(value):
+    return r.Type("Result", (value, r.Type("str", reference="&'static ")))
 
 
 @dataclass
@@ -33,7 +38,7 @@ class RustLowerer:
     def __init__(self, plan: TargetPlan):
         self.plan = plan
         self.collection = plan.collection
-        self.source = self.collection.source.name
+        self.sources = plan.sources
         self.schemas = {schema.name: schema for schema in plan.semantic.structs}
         self.fields = {
             name: {field.name: (f"field_{i}", field.field_type) for i, field in enumerate(schema.fields)}
@@ -43,15 +48,16 @@ class RustLowerer:
         self.states = {state.name: f"state_{i}" for i, state in enumerate(plan.hosted_state)}
         self.constants = {const.name: const for const in plan.semantic.constants}
         self.needed = reachable_functions(plan.semantic.functions, (
-            self.collection, plan.hosted_state, [event.actions for event in plan.events],
+            plan.collections, plan.hosted_state, [event.actions for event in plan.events],
             plan.semantic.constants,
         ))
         self.functions = {fn.name: (f"calculate_{i}", fn) for i, fn in enumerate(self.needed)}
         self.serial = 0
         self.event_span = None
+        self.collection_span = None
 
     def fail(self, message):
-        span = self.event_span or self.collection.span
+        span = self.event_span or self.collection_span or self.collection.span
         raise TargetError([Diagnostic(
             "warning", f"Rust collection target: {message}",
             source=span.file, line=span.line, column=span.column,
@@ -69,8 +75,10 @@ class RustLowerer:
                 return r.Type("bool")
             case "string":
                 return r.Type("String")
-            case "list" if it.element_type is not None and it.element_type.kind == "struct":
+            case "list" if it.element_type is not None:
                 return _generic("Vec", self.ty(it.element_type))
+            case "nullable" if it.element_type is not None:
+                return _generic("Option", self.ty(it.element_type))
             case "struct" if it.struct_name in self.schemas and self.fields[it.struct_name]:
                 return r.Type(self.domain.setdefault(it.struct_name, f"Record{len(self.domain) + 1}"))
         self.fail(f"unsupported value type '{it}'")
@@ -102,7 +110,7 @@ class RustLowerer:
             ):
                 self.fail("array indexing requires a compiler-proven in-bounds collection update")
             array, t = self.place(base, scope)
-            if write and base.name == self.source:
+            if write and base.name in self.sources:
                 array = r.Call("Rc::make_mut", (r.Unary("&mut ", array),))
             index = self.value(index, scope, IRType.int())
             return r.Index(array, r.Call("index_to_usize", (index,))), t.element_type
@@ -136,9 +144,9 @@ class RustLowerer:
                 return self.expression(self.constants[name].value, Scope({}))
             case IRVarRefExpr() | IRIndexExpr():
                 base, t = self.place(expr, scope)
-                if expr == IRVarRefExpr("state", self.source):
+                if isinstance(expr, IRVarRefExpr) and expr.scope == "state" and expr.name in self.sources:
                     base = r.Method(base, "as_ref")
-                return (r.Method(base, "clone") if t.kind in {"struct", "string", "list"} else base), t
+                return (r.Method(base, "clone") if t.kind in {"struct", "string", "list", "nullable"} else base), t
             case IRFieldAccessExpr(target, field):
                 base, t = self.expression(target, scope)
                 return self.member(base, t, field)
@@ -164,6 +172,14 @@ class RustLowerer:
                     return r.Binary(lhs, op, rhs), IRType.bool()
                 if op in ("<", "<=", ">", ">=") and lt == rt == IRType.int():
                     return r.Binary(lhs, op, rhs), IRType.bool()
+                if op in ("<", "<=", ">", ">=") and lt == rt == IRType.string():
+                    cmp = r.Method(r.Method(lhs, "encode_utf16"), "cmp", (r.Method(rhs, "encode_utf16"),))
+                    relation = {"<": "is_lt", "<=": "is_le", ">": "is_gt", ">=": "is_ge"}[op]
+                    return r.Method(cmp, relation), IRType.bool()
+                if op in ("+", "-", "*") and lt == rt == IRType.int():
+                    method = {"+": "checked_add", "-": "checked_sub", "*": "checked_mul"}[op]
+                    checked = r.Method(lhs, method, (rhs,))
+                    return r.Try(r.Method(checked, "ok_or", (r.Literal("collection arithmetic exceeds the supported i32 range"),))), IRType.int()
                 if op in ("&&", "||") and lt == rt == IRType.bool():
                     return r.Binary(lhs, op, rhs), IRType.bool()
                 if op == "+" and lt == rt == IRType.string():
@@ -187,7 +203,7 @@ class RustLowerer:
                 name, fn = self.functions[callee]
                 if len(args) != len(fn.params):
                     self.fail(f"invalid call signature for '{callee}'")
-                return r.Call(name, tuple(self.argument(arg, scope, t) for arg, (_, t) in zip(args, fn.params))), fn.return_type
+                return r.Try(r.Call(name, tuple(self.argument(arg, scope, t) for arg, (_, t) in zip(args, fn.params)))), fn.return_type
             case IRCallExpr("len", [IRVarRefExpr() as ref]):
                 place, t = self.place(ref, scope)
                 if t.kind == "list":
@@ -222,7 +238,7 @@ class RustLowerer:
                     scope.values["local", name] = (r.Name(local), t)
                     scope.indices = frozenset(guard for guard in scope.indices if guard[1] != name)
                 case IRReturnAction(value) if return_type is not None:
-                    out.append(r.Return(self.value(value, scope, return_type)))
+                    out.append(r.Return(r.Call("Ok", (self.value(value, scope, return_type),))))
                 case IRIfAction(condition, yes, no):
                     cond = self.value(condition, scope, IRType.bool())
                     yes_scope = Scope(dict(scope.values), scope.indices | self._index_guard(condition))
@@ -241,7 +257,7 @@ class RustLowerer:
                 case IRCollectionMutateAction(target, op, index, value) if return_type is None:
                     target_root = target
                     base, t = self.place(target, scope)
-                    if target != IRVarRefExpr("state", self.source) or t.kind != "list":
+                    if not self._owned_source(target) or t.kind != "list":
                         self.fail("collection mutation must target the Rust-owned source")
                     if (op == "push" and (index is not None or value is None)
                             or op == "remove" and (index is None or value is not None)):
@@ -250,7 +266,7 @@ class RustLowerer:
                     if op != "push":
                         if op != "remove":
                             self.fail("insertion at a dynamic index is outside this Rust slice")
-                        if not isinstance(index, IRVarRefExpr) or (self.source, index.name) not in scope.indices:
+                        if not isinstance(index, IRVarRefExpr) or (target.name, index.name) not in scope.indices:
                             self.fail("collection removal requires an in-bounds guard")
                         args = (r.Call("index_to_usize", (self.value(index, scope, IRType.int()),)),)
                     if value is not None:
@@ -260,26 +276,29 @@ class RustLowerer:
                     if op == "push":
                         out.append(self._check_source_size(base, ">="))
                     else:
-                        scope.indices = frozenset()
+                        scope.indices = frozenset(guard for guard in scope.indices if guard[0] != target.name)
                     draft = r.Call("Rc::make_mut", (r.Unary("&mut ", base),))
                     out.append(r.Evaluate(r.Method(draft, op, args)))
                 case _:
                     self.fail(f"unsupported transaction action '{type(action).__name__}'")
             while isinstance(target_root, (IRFieldAccessExpr, IRIndexExpr)):
                 target_root = target_root.target
-            if target_root == IRVarRefExpr("state", self.source):
-                out.append(r.Assign(r.Name("source_changed"), r.Literal(True)))
+            if self._owned_source(target_root):
+                out.append(r.Assign(_field("changes", self.states[target_root.name]), r.Literal(True)))
         return tuple(out)
+
+    def _owned_source(self, ref):
+        return isinstance(ref, IRVarRefExpr) and ref.scope == "state" and not ref.field_path and ref.name in self.sources
 
     def _assign(self, out, place, value, scope):
         target, t = self.place(place, scope, write=True)
         value = self.value(value, scope, t)
-        if place == IRVarRefExpr("state", self.source):
+        if self._owned_source(place):
             local = self.new_local()
             out.append(r.Let(local, value, self.ty(t)))
             out.append(self._check_source_size(r.Name(local), ">"))
             value = r.Call("Rc::new", (r.Name(local),))
-            scope.indices = frozenset()
+            scope.indices = frozenset(guard for guard in scope.indices if guard[0] != place.name)
         out.append(r.Assign(target, value))
 
     @staticmethod
@@ -300,7 +319,7 @@ class RustLowerer:
                 ("event", raw): (r.Unary("*", r.Name(arg)) if t.kind == "struct" else r.Name(arg), t)
                 for (raw, t), (arg, _) in zip(fn.params, params)
             })
-            result.append(r.Function(name, params, self.actions(fn.body, scope, fn.return_type), self.ty(fn.return_type)))
+            result.append(r.Function(name, params, self.actions(fn.body, scope, fn.return_type), _result(self.ty(fn.return_type))))
         return result
 
     def state_scope(self):
@@ -323,75 +342,69 @@ class RustLowerer:
             statements = self.actions(port.actions, scope)
         finally:
             self.event_span = None
-        mark = r.Assign(r.Name("source_changed"), r.Literal(True))
-        next_view = r.Call("Some", (r.Method(r.Name("self"), "view"),))
-        if mark in statements:
-            return r.Function(
-                f"dispatch_{index}", parameters,
-                (*_omit_marker(statements, mark), r.Return(r.Call("Ok", (next_view,)))),
-                result, "pub(super) ",
-            )
-        state_values = [s for s in self.plan.hosted_state if s.name in self.plan.scalar_fields]
-        before = tuple(
-            r.Let(f"old_{i}", self.value(IRVarRefExpr("state", s.name), scope))
-            for i, s in enumerate(state_values)
-        )
-        source_written = mark in walk(statements)
-        changed = r.Name("source_changed") if source_written else None
-        for i, s in enumerate(state_values):
-            unequal = r.Binary(r.Name(f"old_{i}"), "!=", _field("self", self.states[s.name]))
-            changed = unequal if changed is None else r.Binary(changed, "||", unequal)
+        written = state_writes(port.actions)
+        touched = [s.name for s in self.plan.hosted_state if s.name in written and
+                   (s.name in self.plan.scalar_fields or s.name in self.sources)]
+        before = []
+        comparisons = []
+        dirty = None
+        for name in touched:
+            state_field = self.states[name]
+            flag = _field("changes", state_field)
+            if name in self.plan.scalar_fields:
+                old = "old_" + state_field
+                before.append(r.Let(old, self.value(IRVarRefExpr("state", name), scope)))
+                comparisons.append(r.Assign(flag, r.Binary(r.Name(old), "!=", _field("self", state_field))))
+            dirty = flag if dirty is None else r.Binary(dirty, "||", flag)
+        view = r.Try(r.Method(r.Name("self"), "refresh", (r.Name("changes"),)))
         return r.Function(
             f"dispatch_{index}", parameters,
-            (*((r.Let("source_changed", r.Literal(False), mutable=True),) if source_written else ()),
-             *before, *statements,
-             r.Return(r.Call("Ok", (
-                 r.Choose(changed, next_view, r.Name("None")) if changed is not None else r.Name("None"),
-             )))),
+            (r.Let("changes", r.Call("Changes::default"), mutable=True),
+             *before, *statements, *comparisons,
+             r.Return(r.Call("Ok", (r.Choose(dirty, r.Call("Some", (view,)), r.Name("None")),)))),
             result, "pub(super) ",
         )
 
     def logic(self):
         pure = self.pure()
         state_types = tuple(
-            (self.states[s.name], _generic("Rc", self.ty(s.value_type)) if s.name == self.source else self.ty(s.value_type))
+            (self.states[s.name], _generic("Rc", self.ty(s.value_type)) if s.name in self.sources else self.ty(s.value_type))
             for s in self.plan.hosted_state
         )
         scalar_types = tuple((self.plan.scalar_fields[s.name].replace("-", "_"), self.ty(s.value_type))
                              for s in self.plan.hosted_state if s.name in self.plan.scalar_fields)
-        row_type = self.ty(self.collection.projection.output_type)
-        fields = (("rows", _generic("Vec", row_type)), *scalar_types)
+        cache_types = tuple(_generic("Option", _generic("Rc", self.ty(c.value_type))) for c in self.plan.collections)
+        caches = tuple((f"collection_{i}", t) for i, t in enumerate(cache_types))
+        fields = (
+            *((self.plan.collection_fields[c.name].value.replace("-", "_"), t)
+              for c, t in zip(self.plan.collections, cache_types)),
+            *scalar_types,
+        )
+        change_fields = tuple(
+            (self.states[s.name], r.Type("bool")) for s in self.plan.hosted_state
+            if s.name in self.sources or s.name in self.plan.scalar_fields
+        )
         initializers = []
         for state in self.plan.hosted_state:
             value = self.value(state.initial_value, Scope({}), state.value_type)
-            if state.name == self.source:
+            if state.name in self.sources:
                 value = r.Call("Rc::new", (value,))
             initializers.append((self.states[state.name], value))
-        constructor = r.Function("new", (), (r.Return(r.StructValue("Self", tuple(initializers))),),
-                                 r.Type("Self"), "pub(super) ")
+        initializers.extend((field, r.Name("None")) for field, _ in caches)
+        constructor = r.Function("new", (), (r.Return(r.Call("Ok", (r.StructValue("Self", tuple(initializers)),))),),
+                                 _result(r.Type("Self")), "pub(super) ")
         stage_scope = self.state_scope()
-        predicate, projection = self.collection.predicate, self.collection.projection
-        # The first pass finishes the filter before the mapper is invoked.
-        row = r.Unary("*", r.Name("row"))
-        stage_scope.values["local", predicate.item] = (row, predicate.input_type)
-        test = self.value(predicate.expression, stage_scope, predicate.output_type)
-        stage_scope.values["local", projection.item] = (row, projection.input_type)
-        projected = self.value(projection.expression, stage_scope, projection.output_type)
-        # A row reference is also cloned by generic value lowering. Bind a borrowed
-        # row as a dereferenced place so field reads and argument clones work normally.
-        view = r.Function("view", (("&self", None),), (
-            r.Let("matching", r.Call("Vec::new"), mutable=True),
-            r.For("row", r.Method(_field("self", self.states[self.source]), "iter"), (
-                r.If(test, (r.Evaluate(r.Method(r.Name("matching"), "push", (r.Name("row"),))),)),
-            )),
-            r.Let("rows", r.Call("Vec::with_capacity", (r.Method(r.Name("matching"), "len"),)), mutable=True),
-            r.For("row", r.Name("matching"), (r.Evaluate(r.Method(r.Name("rows"), "push", (projected,))),)),
-            r.Return(r.StructValue("View", (("rows", r.Name("rows")), *(
-                (self.plan.scalar_fields[s.name].replace("-", "_"),
-                 self.value(IRVarRefExpr("state", s.name), stage_scope))
-                for s in self.plan.hosted_state if s.name in self.plan.scalar_fields
-            )))),
-        ), r.Type("View"), "pub(super) ")
+        steps, results = lower_collections(self, stage_scope)
+        scalar_values = tuple(
+            (self.plan.scalar_fields[s.name].replace("-", "_"), self.value(IRVarRefExpr("state", s.name), stage_scope))
+            for s in self.plan.hosted_state if s.name in self.plan.scalar_fields
+        )
+        refresh = r.Function("refresh", (("&mut self", None), ("changes", r.Type("Changes"))), (
+            *steps, r.Return(r.Call("Ok", (r.StructValue("View", (*results, *scalar_values)),))),
+        ), _result(r.Type("View")))
+        view = r.Function("view", (("&mut self", None),), (
+            r.Return(r.Method(r.Name("self"), "refresh", (r.Call("Changes::default"),))),
+        ), _result(r.Type("View")), "pub(super) ")
         transactions = [self.event(i, port) for i, port in enumerate(self.plan.events)]
 
         count = r.Function("count_as_int", (("count", r.Type("usize")),), (
@@ -413,7 +426,7 @@ class RustLowerer:
                 ("Clone",), "pub(super) ",
             ))
         needs_bound = any(
-            isinstance(item, IRSetStateAction) and item.state_name == self.source
+            isinstance(item, IRSetStateAction) and item.state_name in self.sources
             or isinstance(item, IRCollectionMutateAction) and item.op == "push"
             for event in self.plan.events for item in walk(event.actions)
         )
@@ -423,7 +436,8 @@ class RustLowerer:
         return r.Module((
             *((dispatch_result,) if transactions else ()),
             *((r.Constant("MAX_ROWS", r.Type("usize"), r.Name("i32::MAX as usize")),) if needs_bound else ()),
-            *records, r.Struct("State", state_types, ("Clone",), "pub(super) "),
+            *records, r.Struct("State", (*state_types, *caches), ("Clone",), "pub(super) "),
+            r.Struct("Changes", change_fields, ("Default",)),
             r.Struct("View", tuple((f"pub(super) {n}", t) for n, t in fields), visibility="pub(super) "),
             count, *((index,) if any(
                 isinstance(stmt, (IRIndexExpr, IRCollectionMutateAction)) and (
@@ -431,14 +445,5 @@ class RustLowerer:
                 )
                 for port in self.plan.events for stmt in walk(port.actions)
             ) else ()),
-            *pure, r.Impl("State", (constructor, view, *transactions)),
+            *pure, r.Impl("State", (constructor, refresh, view, *transactions)),
         ), ("use std::{convert::TryFrom, rc::Rc};",))
-
-
-def _omit_marker(stmts, marker):
-    for stmt in stmts:
-        if stmt == marker:
-            continue
-        if isinstance(stmt, r.If):
-            stmt = replace(stmt, yes=tuple(_omit_marker(stmt.yes, marker)), no=tuple(_omit_marker(stmt.no, marker)))
-        yield stmt

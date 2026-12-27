@@ -113,6 +113,7 @@ class JSLoweringEnv:
     function_frame: FunctionFrame | None = None
     module_id: str | None = None
     strict_pure: bool = False
+    collection_target: bool = False
     legacy_inline_functions: bool = False
     render_bindings: dict[str, tuple[IRExpr, IRType]] | None = None
 
@@ -276,10 +277,7 @@ def _substitute_expr(expr: JSExpr, param_map: dict[str, JSExpr]) -> JSExpr:
             expr.span,
         )
     if isinstance(expr, JSArrayLiteral):
-        return JSArrayLiteral(
-            [_substitute_expr(el, param_map) for el in expr.elements],
-            expr.span,
-        )
+        return replace(expr, elements=[_substitute_expr(el, param_map) for el in expr.elements])
     if isinstance(expr, JSCallExpr):
         return JSCallExpr(
             _substitute_expr(expr.callee, param_map),
@@ -582,6 +580,8 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
         return True, obj
 
     if isinstance(expr, JSArrayLiteral):
+        if env.collection_target and expr.sparse:
+            return False, None
         arr: list[Any] = []
         for el_expr in expr.elements:
             if isinstance(el_expr, JSSpreadElement):
@@ -1731,6 +1731,8 @@ def _lower_js_expr(
         )
 
     if isinstance(expr, JSArrayLiteral):
+        if env.collection_target and expr.sparse:
+            return _type_error(expr, env, "sparse arrays are unsupported by the Rust collection target")
         if any(isinstance(el, JSSpreadElement) for el in expr.elements):
             st_ok, st_val = try_eval_static(expr, env)
             if not (st_ok and isinstance(st_val, list)):
@@ -1924,7 +1926,12 @@ def _lower_js_expr(
                 return arg_ir, IRType.unknown()
             return IRUnaryExpr("-", arg_ir), arg_t
         if expr.op == "+":
-            return lower_js_expr(expr.arg, env)
+            arg, t = lower_js_expr(expr.arg, env)
+            if not env.collection_target or contains_unsupported(arg) or t.kind in ("int", "float"):
+                return arg, t
+            if t.kind == "bool":
+                return IRTernaryExpr(arg, IRLiteralExpr(1, IRType.int()), IRLiteralExpr(0, IRType.int())), IRType.int()
+            return _type_error(expr, env, "unsupported coercion in unary '+'; expected a number or boolean")
         env.diag("warning", f"unsupported unary operator '{expr.op}'", expr.span)
         return (
             IRUnsupportedExpr(

@@ -69,6 +69,20 @@ class JSObjectLiteral:
 class JSArrayLiteral:
     elements: list[JSExpr]
     span: SourceSpan
+    sparse: bool = False
+
+
+def has_array_holes(node) -> bool:
+    """Distinguish an elision from a legal trailing comma."""
+    expecting_element = True
+    for child in node.children:
+        if child.type == ",":
+            if expecting_element:
+                return True
+            expecting_element = True
+        elif child.type not in ("[", "]", "comment"):
+            expecting_element = False
+    return False
 
 
 @dataclass(frozen=True)
@@ -735,7 +749,7 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
                     )
             else:
                 elements.append(_convert_expr(child, filename, diagnostics))
-        return JSArrayLiteral(elements, span)
+        return JSArrayLiteral(elements, span, sparse=has_array_holes(node))
 
     if t == "subscript_expression":
         obj = node.child_by_field_name("object")

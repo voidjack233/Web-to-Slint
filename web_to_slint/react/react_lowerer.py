@@ -924,6 +924,17 @@ class _ComponentLowerer:
         list[IRConstDecl],
         IRNode,
     ]:
+        if self.materialize_collections:
+            # Mutation planning can consume array elements without lowering the
+            # literal itself. Reject holes before either path can erase them.
+            def reject_sparse(value):
+                if isinstance(value, JSArrayLiteral) and value.sparse:
+                    self.diag("warning", "sparse arrays are unsupported by the Rust collection target", value.span)
+                for child in _nested_values(value):
+                    reject_sparse(child)
+
+            reject_sparse((comp.state_hooks, comp.local_stmts, comp.helpers, comp.returns, comp.effect_calls))
+
         for h_name, h_span in comp.unsupported_hooks:
             if h_name == "useEffect-location":
                 self.diag("warning", "useEffect(): requires an unconditional top-level effect statement", h_span)
@@ -938,9 +949,15 @@ class _ComponentLowerer:
                 h_span,
             )
 
-        invalid_memos = memo_issues(comp)
+        candidates = {
+            stmt.init.span: candidate for stmt in comp.local_stmts if isinstance(stmt, JSVarDecl)
+            if (candidate := collection_candidate(stmt, comp.memo_calls, extended=self.materialize_collections))
+            is not None
+        }
+        invalid_memos = memo_issues(comp, candidates if self.materialize_collections and is_root else ())
         for span, issue in invalid_memos.items():
-            self.diag("warning", f"useMemo(): {issue}", span)
+            label = "useMemo()" if span in comp.memo_calls else "materialized collection"
+            self.diag("warning", f"{label}: {issue}", span)
 
         def memo_value(stmt, env, aliases):
             call = getattr(stmt, "init", None)
@@ -988,6 +1005,7 @@ class _ComponentLowerer:
             struct_registry=self.struct_registry,
             pure_functions=compiler,
             module_id=module_id,
+            collection_target=self.materialize_collections,
         )
         for name, path in self.model.asset_bindings.items():
             init_env.local_exprs[name] = (IRAssetExpr(self.asset_path(path)), IRType.image())
@@ -1076,7 +1094,7 @@ class _ComponentLowerer:
             while stmt is not None and hook.span is not None and stmt.span is not None and (
                 stmt.span.line, stmt.span.column
             ) < (hook.span.line, hook.span.column):
-                if self.materialize_collections and collection_candidate(stmt, comp.memo_calls):
+                if self.materialize_collections and isinstance(stmt, JSVarDecl) and stmt.init is not None and stmt.init.span in candidates:
                     # A hosted result is published after construction. It cannot
                     # initialize native state during the initial render.
                     stmt = next(init_stmts, None)
@@ -1158,6 +1176,7 @@ class _ComponentLowerer:
             struct_registry=self.struct_registry,
             pure_functions=compiler,
             module_id=module_id,
+            collection_target=self.materialize_collections,
         )
         for k, (_, _, t) in self.const_decls.items():
             js_env.local_exprs[k] = (IRVarRefExpr("const", k), t)
@@ -1192,13 +1211,15 @@ class _ComponentLowerer:
             js_env.local_exprs[name] = (ref, t)
 
         for st in comp.local_stmts:
-            candidate = collection_candidate(st, comp.memo_calls) if isinstance(st, JSVarDecl) else None
+            candidate = (
+                candidates.get(st.init.span) if isinstance(st, JSVarDecl) and st.init is not None else None
+            )
             if candidate is not None:
                 if self.materialize_collections and is_root:
                     collection = lower_collection(st.name, candidate, js_env, invalid_memos.get(st.init.span))
                     if collection is not None:
                         collections.append(collection)
-                        t = IRType.list_of(collection.projection.output_type)
+                        t = collection.value_type
                         js_env.local_exprs[st.name] = (IRVarRefExpr("derived", st.name), t)
                         continue
                 else:
@@ -1316,9 +1337,10 @@ class _ComponentLowerer:
                 collect_state_reads(child)
 
         for collection in collections:
-            collection.exclusively_owned = ownership_report.is_owned(collection.source.name)
+            if isinstance(collection.source, IRVarRefExpr) and collection.source.scope == "state":
+                collection.exclusively_owned = ownership_report.is_owned(collection.source.name)
             self.collection_derivations.append(collection)
-            collect_state_reads((collection.source, collection.predicate, collection.projection, collection.dependencies))
+            collect_state_reads(collection)
 
         state_env = HandlerStateEnv(
             state_order=state_order,
@@ -2240,7 +2262,7 @@ def lower_react_app_to_ir(
         struct_registry.add_named_schema(s_name, s_fields)
     const_decls: dict[str, tuple[IRConstDecl, IRExpr, IRType]] = {}
 
-    const_env = JSLoweringEnv(struct_registry=struct_registry)
+    const_env = JSLoweringEnv(struct_registry=struct_registry, collection_target=materialize_collections)
     for k, path in model.asset_bindings.items():
         const_env.local_exprs[k] = (IRAssetExpr(asset_path(path)), IRType.image())
     for c_name, (c_expr, _) in model.module_constants.items():

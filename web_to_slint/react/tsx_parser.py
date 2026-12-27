@@ -47,6 +47,7 @@ from ..javascript.script_ast import (
     _node_text,
     _parse_number,
     _span_of,
+    has_array_holes,
     has_optional_chain,
     combine_js_surrogates,
     decode_js_escapes,
@@ -869,7 +870,7 @@ class _TSXConverter:
                     elems.append(JSSpreadElement(self.convert_expr(arg_node), self._span(ch)))
                 else:
                     elems.append(self.convert_expr(ch))
-            return JSArrayLiteral(elems, span)
+            return JSArrayLiteral(elems, span, sparse=has_array_holes(node))
 
         if t == "call_expression":
             fn_node = node.child_by_field_name("function")

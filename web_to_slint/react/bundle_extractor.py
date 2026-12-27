@@ -1019,10 +1019,7 @@ class _BundleNormalizer:
                 expr.span,
             )
         if isinstance(expr, JSArrayLiteral):
-            return JSArrayLiteral(
-                [self._rewrite_hook_expr(el) for el in expr.elements],
-                expr.span,
-            )
+            return replace(expr, elements=[self._rewrite_hook_expr(el) for el in expr.elements])
         return expr
 
     def _rewrite_expr_with_jsx(self, expr: JSExpr) -> ReactExpr:
@@ -1091,10 +1088,7 @@ class _BundleNormalizer:
                 expr.span,
             )
         if isinstance(expr, JSArrayLiteral):
-            return JSArrayLiteral(
-                [self._rewrite_expr_with_jsx(el) for el in expr.elements],  # type: ignore[misc]
-                expr.span,
-            )
+            return replace(expr, elements=[self._rewrite_expr_with_jsx(el) for el in expr.elements])  # type: ignore[misc]
         return expr
 
     def _rewrite_stmt(self, st: JSStmt) -> JSStmt:

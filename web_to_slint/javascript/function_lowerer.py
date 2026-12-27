@@ -169,6 +169,7 @@ class FunctionCompiler:
             struct_registry=self.registry, diagnostics=caller.diagnostics,
             seen_diagnostics=caller.seen_diagnostics, js_registry=caller.js_registry,
             pure_functions=self, module_id=module_id, strict_pure=True,
+            collection_target=caller.collection_target,
         )
 
     def constant(self, expr: JSExpr, env: JSLoweringEnv, *, static: bool = False):
@@ -299,7 +300,7 @@ class FunctionCompiler:
             )
         frame = FunctionFrame(env, dict(closure.functions) if closure is not None else {})
         env.function_frame = frame
-        key = (id(fn), captures, tuple((t, repr(static)) for _, t, static in args), expected)
+        key = (id(fn), captures, tuple((t, repr(static)) for _, t, static in args), expected, env.collection_target)
         cached = self.specializations.get(key)
         if cached is not None:
             result, captured_args = cached
