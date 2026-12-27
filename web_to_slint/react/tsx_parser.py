@@ -53,6 +53,7 @@ from ..javascript.script_ast import (
     _unquote_js_string,
     parse_destructuring_pattern,
 )
+from .memo_model import contains_return, memo_calls, statement_names
 from .react_ast import (
     ReactAppModel,
     ReactChild,
@@ -417,6 +418,8 @@ class _TSXConverter:
         self.local_schema_names: dict[str, str] = {}
         self.components: dict[str, ReactComponentDef] = {}
         self.call_type_hints: dict[int, IRType] = {}
+        self.memo_imports: set[tuple[str, str | None]] = set()
+        self.effect_imports: set[tuple[str, str | None]] = set()
         self.arrow_prop_params: dict[int, tuple[list[ReactPropParam], str | None, dict[str, IRType], dict[str, tuple[list[IRType], IRType | None]]]] = {}
 
     def _span(self, node: Any) -> SourceSpan:
@@ -501,7 +504,9 @@ class _TSXConverter:
                             )
 
         children = self._convert_jsx_children_from_nodes(child_nodes)
-        if tag in _FRAGMENT_TAGS:
+        # The TSX grammar also represents shorthand fragments as JSX
+        # elements with an empty opening tag.
+        if tag in _FRAGMENT_TAGS or (not tag and open_tag is not None and _node_text(open_tag) == "<>"):
             return ReactFragmentNode(children=children, span=span)
 
         return ReactElementNode(
@@ -942,7 +947,7 @@ class _TSXConverter:
 
         if t == "arrow_function":
             raw_text = _node_text(node).lstrip()
-            if raw_text.startswith("async "):
+            if any(child.type == "async" for child in node.children):
                 return JSUnsupportedExpr(raw_text[:80], "async arrow function unsupported", span)
             params_node = node.child_by_field_name("parameters") or node.child_by_field_name("parameter")
             body_node = node.child_by_field_name("body")
@@ -962,7 +967,7 @@ class _TSXConverter:
 
         if t == "function_expression":
             raw_text = _node_text(node).lstrip()
-            if raw_text.startswith("async "):
+            if any(child.type == "async" for child in node.children):
                 return JSUnsupportedExpr(raw_text[:80], "async function unsupported", span)
             params_node = node.child_by_field_name("parameters")
             body_node = node.child_by_field_name("body")
@@ -1085,7 +1090,7 @@ class _TSXConverter:
 
         if t == "function_declaration":
             raw_text = _node_text(node).lstrip()
-            if raw_text.startswith("async "):
+            if any(child.type == "async" for child in node.children):
                 return [JSUnsupportedStmt(raw_text[:80], "async function declaration is not supported", span)]
             name_node = node.child_by_field_name("name")
             params_node = node.child_by_field_name("parameters")
@@ -1104,6 +1109,8 @@ class _TSXConverter:
                 cb_hints,
                 self.call_type_hints,
                 span,
+                memo_imports=self.memo_imports,
+                effect_imports=self.effect_imports,
             )
             if comp is not None:
                 self.components[fn_name] = comp
@@ -1313,6 +1320,8 @@ def _try_extract_component_def(
     span: SourceSpan | None,
     *,
     force: bool = False,
+    memo_imports: set[tuple[str, str | None]] | None = None,
+    effect_imports: set[tuple[str, str | None]] | None = None,
 ) -> ReactComponentDef | None:
     """Extract a ReactComponentDef from a PascalCase function (or forced root fn)."""
     if not force and (not name or not name[0].isupper()):
@@ -1320,7 +1329,9 @@ def _try_extract_component_def(
     if not force and not _stmts_contain_jsx(body_stmts):
         # Also allow component returning null conditionally or using hooks.
         has_hooks = any(
-            isinstance(s, (JSVarDecl, JSDestructVarDecl)) and s.init is not None and _is_hook_call(s.init) is not None
+            isinstance(s, (JSVarDecl, JSDestructVarDecl)) and s.init is not None
+            and (_is_hook_call(s.init) is not None or any(memo_calls(s.init, memo_imports or ())))
+            or isinstance(s, JSExprStmt) and any(memo_calls(s.expr, effect_imports or ()))
             for s in body_stmts
         )
         if not has_hooks:
@@ -1333,11 +1344,47 @@ def _try_extract_component_def(
     helpers: dict[str, JSFuncDecl | JSArrowFunc] = {}
     returns: list[ReactReturnBranch] = []
 
+    shadowed = {p.local_name for p in prop_params}
+    if props_obj_name:
+        shadowed.add(props_obj_name)
+    for st in body_stmts:
+        shadowed.update(statement_names(st))
+    memo_symbols = {key for key in (memo_imports or ()) if key[0] not in shadowed}
+    memos: dict[SourceSpan, IRType | None] = {}
+    effect_symbols = {key for key in (effect_imports or ()) if key[0] not in shadowed}
+    effects: list[JSCallExpr] = []
+    has_early_return = False
+
     def _walk_body(stmts: list[JSStmt]) -> None:
+        nonlocal has_early_return
         for st in stmts:
+            init = st.init if isinstance(st, (JSVarDecl, JSDestructVarDecl)) else None
+            direct_memo = False
+            for call in memo_calls(st, memo_symbols):
+                if call is init:
+                    direct_memo = True
+                if call is init and not has_early_return and not call.optional:
+                    memos[call.span] = call_type_hints.get(id(call))
+                else:
+                    unsupported_hooks.append(("useMemo", call.span))
+            direct_effect = False
+            for call in memo_calls(st, effect_symbols):
+                if isinstance(st, JSExprStmt) and call is st.expr and not has_early_return and not call.optional:
+                    effects.append(call)
+                    direct_effect = True
+                else:
+                    unsupported_hooks.append(("useEffect-location", call.span))
+            if isinstance(st, (JSIfStmt, JSReturnStmt, JSSwitchStmt, JSForOfStmt)):
+                has_early_return |= contains_return(st)
+            if direct_effect:
+                continue
+            if direct_memo and isinstance(init, JSCallExpr):
+                if init.span in memos:
+                    local_stmts.append(st)
+                continue
             if isinstance(st, JSDestructVarDecl) and isinstance(st.pattern, JSArrayPattern):
                 hook = _is_hook_call(st.init)
-                if hook is not None:
+                if hook is not None and hook[0] not in ("useMemo", "useEffect"):
                     h_name, h_args, h_span = hook
                     if h_name == "useState" and len(st.pattern.elements) >= 1:
                         s_nm = st.pattern.elements[0] if isinstance(st.pattern.elements[0], str) else None
@@ -1392,7 +1439,7 @@ def _try_extract_component_def(
             elif isinstance(st, JSVarDecl):
                 if st.init is not None:
                     hook = _is_hook_call(st.init)
-                    if hook is not None:
+                    if hook is not None and hook[0] not in ("useMemo", "useEffect"):
                         unsupported_hooks.append((hook[0], hook[2]))
                         continue
                     if isinstance(st.init, JSArrowFunc):
@@ -1403,7 +1450,7 @@ def _try_extract_component_def(
                 helpers[st.name] = st
             elif isinstance(st, JSExprStmt):
                 hook = _is_hook_call(st.expr)
-                if hook is not None:
+                if hook is not None and hook[0] not in ("useMemo", "useEffect"):
                     unsupported_hooks.append((hook[0], hook[2]))
                     continue
                 local_stmts.append(st)
@@ -1430,7 +1477,26 @@ def _try_extract_component_def(
             else:
                 local_stmts.append(st)
 
-    _walk_body(body_stmts)
+    def split_effect_sequences(stmts):
+        # Minifiers join adjacent effect calls into a comma expression statement.
+        def parts(expr):
+            if isinstance(expr, JSBinaryExpr) and expr.op == ",":
+                return [*parts(expr.left), *parts(expr.right)]
+            return [expr]
+
+        for stmt in stmts:
+            expression = stmt.expr if isinstance(stmt, JSExprStmt) else stmt.value if isinstance(stmt, JSReturnStmt) else None
+            if isinstance(expression, JSBinaryExpr) and expression.op == "," and any(memo_calls(expression, effect_symbols)):
+                sequence = parts(expression)
+                if isinstance(stmt, JSReturnStmt):
+                    yield from (JSExprStmt(expr, expr.span) for expr in sequence[:-1])
+                    yield replace(stmt, value=sequence[-1])
+                else:
+                    yield from (JSExprStmt(expr, expr.span) for expr in sequence)
+            else:
+                yield stmt
+
+    _walk_body(list(split_effect_sequences(body_stmts)))
     return ReactComponentDef(
         name=name,
         params=prop_params,
@@ -1441,6 +1507,8 @@ def _try_extract_component_def(
         helpers=helpers,
         returns=returns,
         unsupported_hooks=unsupported_hooks,
+        memo_calls=memos,
+        effect_calls=effects,
         props_type_hints=prop_hints,
         callback_type_hints=cb_hints,
         span=span,
@@ -1569,6 +1637,16 @@ def _parse_single_module(
         default=0,
     )
     _prescan_module_types(tree.root_node, conv, occupied)
+    for child in tree.root_node.named_children:
+        if child.type == "import_statement":
+            for decl in conv.convert_stmt(child):
+                if isinstance(decl, JSImportDecl) and decl.source == "react":
+                    for name, symbols in (("useMemo", conv.memo_imports), ("useEffect", conv.effect_imports)):
+                        if decl.default_local:
+                            symbols.add((decl.default_local, name))
+                        for original, local in decl.specifiers:
+                            if original in ("*", name):
+                                symbols.add((local, name if original == "*" else None))
     mod = _ParsedModule(path=path.resolve(), diagnostics=diags)
 
     for child in tree.root_node.named_children:
@@ -1612,6 +1690,8 @@ def _parse_single_module(
                             a_params[3],
                             conv.call_type_hints,
                             st.span,
+                            memo_imports=conv.memo_imports,
+                            effect_imports=conv.effect_imports,
                         )
                         if comp is not None:
                             conv.components[st.name] = comp

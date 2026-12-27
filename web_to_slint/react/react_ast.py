@@ -8,6 +8,7 @@ from ..ir import Diagnostic, IRType
 from ..javascript.module_scope import ModuleScope
 from ..javascript.script_ast import (
     JSArrowFunc,
+    JSCallExpr,
     JSExpr,
     JSFuncDecl,
     JSStmt,
@@ -111,6 +112,8 @@ class ReactComponentDef:
     callback_type_hints: dict[str, tuple[list[IRType], IRType | None]] = field(
         default_factory=dict
     )
+    memo_calls: dict[SourceSpan, IRType | None] = field(default_factory=dict)
+    effect_calls: list[JSCallExpr] = field(default_factory=list)
     span: SourceSpan | None = None
     exported: bool = False
 

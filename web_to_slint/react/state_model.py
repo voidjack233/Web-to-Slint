@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable
 
+from .memo_model import snapshot_memo_reads
 from ..ir import (
     IRAction,
     IRBinaryExpr,
@@ -507,6 +508,7 @@ class HandlerStateEnv:
     derived_bindings: dict[str, tuple[IRExpr, IRType]]
     helpers: dict[str, JSFuncDecl | JSArrowFunc]
     alloc_scratch: Callable[[str, IRType, IRExpr], str]
+    memo_types: dict[str, IRType] = field(default_factory=dict)
     callback_types: dict[str, tuple[IRType, ...]] = field(default_factory=dict)
     callback_aliases: dict[str, str] = field(default_factory=dict)
     snapshot_props: dict[str, tuple[IRExpr, IRType]] = field(default_factory=dict)
@@ -2548,10 +2550,11 @@ def lower_react_event_handler(
     state_env.last_summary.multi_callback_paths = [
         p for p in _collect_callback_paths(effects) if len(p) >= 2
     ]
-    return params, _flush_pending_states(
+    actions = _flush_pending_states(
         state_env,
         final_pending,
         effects,
         final_cols=final_cols,
         struct_registry=js_env.struct_registry,
     )
+    return params, snapshot_memo_reads(actions, state_env.memo_types, state_env.next_local)

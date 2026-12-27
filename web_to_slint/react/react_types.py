@@ -16,6 +16,8 @@ from ..javascript.script_ast import (
 )
 from ..javascript.struct_types import StructRegistry, bind_destructuring_pattern
 from ..javascript.type_infer import unify_types
+from .effect_model import effect_body
+from .memo_model import lower_memo
 from .react_ast import ReactAppModel, ReactComponentDef, ReactElementNode, ReactPropParam
 
 Key = tuple[str, str]
@@ -157,9 +159,22 @@ class _TypePass:
                 env.local_exprs[hook.state_name] = (IRVarRefExpr("state", hook.state_name), state_t)
                 hook = next(hooks, None)
             if stmt is not None:
-                self.visit(stmt, comp, env)
+                call = getattr(stmt, "init", None)
+                if isinstance(call, JSCallExpr) and call.span in comp.memo_calls:
+                    value = lower_memo(call, comp.memo_calls[call.span], env)
+                    if isinstance(stmt, JSVarDecl):
+                        env.local_exprs[stmt.name] = (IRVarRefExpr("local", stmt.name), value[1])
+                    elif not contains_unsupported(value[0]):
+                        self.bind(stmt.pattern, value, env)
+                else:
+                    self.visit(stmt, comp, env)
         for fn in comp.helpers.values():
             self.handler(fn, (), comp, env)
+        for call in comp.effect_calls:
+            if len(call.args) == 2 and isinstance(call.args[1], JSArrayLiteral):
+                body = effect_body(call, {h.setter_name for h in comp.state_hooks}, comp.helpers, lambda *_: None)
+                if body is not None:
+                    self.handler(JSArrowFunc([], body, call.span), (), comp, env)
         for branch in comp.returns:
             self.visit(branch.condition, comp, env)
             self.visit(branch.value, comp, env)

@@ -834,7 +834,7 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
 
     if t == "arrow_function":
         raw_text = _node_text(node).lstrip()
-        if raw_text.startswith("async "):
+        if any(child.type == "async" for child in node.children):
             return JSUnsupportedExpr(_node_text(node)[:80], "async arrow function unsupported", span)
         params_node = node.child_by_field_name("parameters") or node.child_by_field_name("parameter")
         body_node = node.child_by_field_name("body")
@@ -849,7 +849,7 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
 
     if t == "function_expression":
         raw_text = _node_text(node).lstrip()
-        if raw_text.startswith("async "):
+        if any(child.type == "async" for child in node.children):
             return JSUnsupportedExpr(_node_text(node)[:80], "async function unsupported", span)
         params_node = node.child_by_field_name("parameters")
         body_node = node.child_by_field_name("body")
@@ -934,7 +934,7 @@ def _convert_stmt(node, filename: str, diagnostics: list[Diagnostic]) -> list[JS
 
     if t == "function_declaration":
         raw_text = _node_text(node).lstrip()
-        if raw_text.startswith("async "):
+        if any(child.type == "async" for child in node.children):
             return [JSUnsupportedStmt(raw_text[:80], "async function declaration is not supported", span)]
         name_node = node.child_by_field_name("name")
         params_node = node.child_by_field_name("parameters")

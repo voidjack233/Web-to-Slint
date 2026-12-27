@@ -46,13 +46,13 @@ def _is_nonzero_length(val: str | None) -> bool:
     low = val.strip().lower()
     return low not in _ZERO_VALUES and low != "auto" and low != "none"
 
-def _resolve_percent_for_length(val: str, slint_prop: str) -> str:
+def _resolve_percent_for_length(val: str, slint_prop: str, basis: str | None = None) -> str:
     stripped = val.strip()
     m = re.match(r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+))%$", stripped)
     if not m:
         return stripped
     num = float(m.group(1))
-    axis = "parent.height" if slint_prop in _VERTICAL_LENGTH_PROPS else "parent.width"
+    axis = basis or ("parent.height" if slint_prop in _VERTICAL_LENGTH_PROPS else "parent.width")
     if num == 100:
         return axis
     return f"{axis} * {num / 100.0:g}"

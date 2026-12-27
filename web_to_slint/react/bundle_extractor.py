@@ -44,6 +44,7 @@ from ..javascript.script_ast import (
     _node_text,
     _span_of,
 )
+from .memo_model import statement_names
 from .bundle_temporaries import _descendants, fold_inlined_temporaries
 from .react_ast import (
     ReactAppModel,
@@ -83,13 +84,11 @@ _PURE_READ_METHODS = frozenset(
 _REACT_HOOK_NAMES = frozenset(
     {
         "useState",
-        "useEffect",
         "useLayoutEffect",
         "useInsertionEffect",
         "useRef",
         "useContext",
         "useReducer",
-        "useMemo",
         "useCallback",
         "useId",
         "useTransition",
@@ -106,6 +105,8 @@ class _RuntimeInfo:
     react_dom_ns: set[str]
     jsx_ns: set[str]
     all_runtime_vars: set[str]
+    hook_ns: set[str]
+    hook_aliases: dict[str, set[str]]
 
 
 def _ast_contains_modulepreload_markers(node: Any) -> bool:
@@ -419,6 +420,67 @@ def _is_zero_arg_call_to(call_node: Any, target_names: set[str]) -> str | None:
     return fn_name
 
 
+def _has_namespace_wrapper_markers(node: Any) -> bool:
+    """Recognize the CommonJS-to-ESM wrapper's default export setup."""
+    node = _unwrap_parens(node)
+    if node is None or node.type not in ("arrow_function", "function_expression"):
+        return False
+    markers = set()
+
+    def visit(child):
+        if child.type in ("identifier", "property_identifier", "string", "template_string"):
+            markers.add(_node_text(child).strip("'\"`"))
+        for nested in child.named_children:
+            visit(nested)
+
+    body = node.child_by_field_name("body")
+    if body is None:
+        return False
+    visit(body)
+    return {"__esModule", "default", "value", "enumerable"} <= markers
+
+
+def _runtime_hook_aliases(declarators, react_ns):
+    """Resolve memo and effect hooks through recognized bundler namespace wrappers."""
+    hook_ns = set(react_ns)
+    wrappers = {name for name, init in declarators.items() if _has_namespace_wrapper_markers(init)}
+    for name, init in declarators.items():
+        if init is None or init.type != "call_expression":
+            continue
+        callee = _unwrap_parens(init.child_by_field_name("function"))
+        args = init.child_by_field_name("arguments")
+        if callee is None or args is None:
+            continue
+        if callee.type == "identifier":
+            is_wrapper = _node_text(callee) in wrappers
+        else:
+            is_wrapper = _has_namespace_wrapper_markers(callee)
+        if not is_wrapper:
+            continue
+        values = [n for n in args.named_children if n.type != "comment"]
+        if (
+            len(values) in (1, 2)
+            and (
+                _is_zero_arg_call_to(values[0], react_ns)
+                or values[0].type == "identifier" and _node_text(values[0]) in react_ns
+            )
+            and (len(values) == 1 or _node_text(values[1]) in {"0", "1", "true", "false"})
+        ):
+            hook_ns.add(name)
+    aliases: dict[str, set[str]] = {"useMemo": set(), "useEffect": set()}
+    for name, init in declarators.items():
+        member = _unwrap_parens(init)
+        if member is None or member.type != "member_expression":
+            continue
+        obj = member.child_by_field_name("object")
+        prop = member.child_by_field_name("property")
+        if obj is not None and obj.type == "identifier" and _node_text(obj) in hook_ns and prop is not None:
+            method = _node_text(prop)
+            if method in aliases:
+                aliases[method].add(name)
+    return hook_ns, aliases
+
+
 def _fingerprint_runtimes(
     declarators: dict[str, Any],
     declarator_texts: dict[str, str],
@@ -535,12 +597,15 @@ def _fingerprint_runtimes(
                 all_rt.add(dep)
                 queue.append(dep)
 
+    hook_ns, hook_aliases = _runtime_hook_aliases(declarators, react_ns)
     return _RuntimeInfo(
         wrapper_helpers=wrapper_helpers,
         react_ns=react_ns,
         react_dom_ns=react_dom_ns,
         jsx_ns=jsx_ns,
-        all_runtime_vars=all_rt,
+        all_runtime_vars=all_rt | hook_ns | set().union(*hook_aliases.values()),
+        hook_ns=hook_ns,
+        hook_aliases=hook_aliases,
     )
 
 
@@ -672,9 +737,10 @@ def _analyze_immutability(
     violations: dict[str, str] = {}
     tracked = set(target_names)
     aliases: dict[str, str] = {}  # alias -> origin
+    shadowed: set[str] = set()
 
     def _origin(name: str) -> str | None:
-        if name in tracked:
+        if name in tracked and name not in shadowed:
             return name
         return aliases.get(name)
 
@@ -831,9 +897,23 @@ def _analyze_immutability(
                 _visit_stmt(s)
 
     for item in app_nodes:
+        shadowed = set()
+        aliases.clear()
         if isinstance(item, ReactComponentDef):
+            shadowed = {p.local_name for p in item.params} | set(item.helpers)
+            if item.props_object_name is not None:
+                shadowed.add(item.props_object_name)
+            for h in item.state_hooks:
+                shadowed.update((h.state_name, h.setter_name))
+            for h in item.reducer_hooks:
+                shadowed.update((h.state_name, h.dispatch_name))
+            for st in item.local_stmts:
+                shadowed.update(statement_names(st))
             for h in item.state_hooks:
                 _visit_expr(h.initial_expr)
+            for call in item.effect_calls:
+                if call.args:
+                    _visit_expr(call.args[0])
             for st in item.local_stmts:
                 _visit_stmt(st)
             for fn in item.helpers.values():
@@ -1049,6 +1129,9 @@ class _BundleNormalizer:
             return replace(st, body=[self._rewrite_stmt(s) for s in st.body])
         return st
 
+    def _hook_symbols(self, name: str) -> set[tuple[str, str | None]]:
+        return {(ns, name) for ns in self.rt.hook_ns} | {(alias, None) for alias in self.rt.hook_aliases[name]}
+
     def _extract_component_from_fn(
         self,
         name: str,
@@ -1082,6 +1165,8 @@ class _BundleNormalizer:
             call_type_hints={},
             span=fn.span,
             force=True,
+            memo_imports=self._hook_symbols("useMemo"),
+            effect_imports=self._hook_symbols("useEffect"),
         )
         assert comp is not None
         self.components[name] = comp
@@ -1532,6 +1617,9 @@ def _extract_bundle_js_into_model(
         if isinstance(node, ReactComponentDef):
             for h in node.state_hooks:
                 _collect_idents_in_expr(h.initial_expr, referenced)
+            for call in node.effect_calls:
+                for arg in call.args:
+                    _collect_idents_in_expr(arg, referenced)
             for st in node.local_stmts:
                 _collect_idents_in_stmt(st, referenced)
             for fn in node.helpers.values():

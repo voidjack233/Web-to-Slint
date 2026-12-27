@@ -6,7 +6,9 @@ from .module_scope import Function
 from .script_ast import (
     JSArrayLiteral, JSArrowFunc, JSBinaryExpr, JSCallExpr, JSIdent, JSIfStmt, JSLiteral,
     JSMemberExpr, JSObjectLiteral, JSReturnStmt, JSTemplateLiteral, JSTernaryExpr,
-    JSUnaryExpr, JSVarDecl, static_member_key,
+    JSAssignExpr, JSDestructVarDecl, JSExpr, JSExprStmt, JSForOfStmt, JSFuncDecl,
+    JSLetExpr, JSSpreadElement, JSStmt, JSSwitchStmt, JSUpdateExpr,
+    JSUnaryExpr, JSVarDecl, pattern_names, static_member_key,
 )
 
 _READ_METHODS = frozenset({
@@ -92,3 +94,124 @@ def _scalar(expr, scalars: set[str], bound: set[str]) -> bool:
             return len(expr.args) == 1 and isinstance(expr.args[0], JSArrowFunc) and _reader_body(expr.args[0], scalars, bound)
         return all(_readonly(arg, scalars, bound) for arg in expr.args)
     return False
+
+
+def free_identifiers(fn: Function, global_names: frozenset[str] = frozenset()) -> list[str]:
+    """Return free identifier names referenced inside a function."""
+    free: list[str] = []
+    seen: set[str] = set()
+    pat_map = dict(fn.param_patterns)
+    bound: set[str] = set(global_names)
+    for i, p in enumerate(fn.params):
+        if i in pat_map:
+            bound.update(pattern_names(pat_map[i]))
+        elif p:
+            bound.add(p)
+
+    def record(name: str, local_bound: set[str]) -> None:
+        if name not in local_bound and name not in seen:
+            seen.add(name)
+            free.append(name)
+
+    def visit_expr(expr: JSExpr, local_bound: set[str]) -> None:
+        if isinstance(expr, JSIdent):
+            record(expr.name, local_bound)
+        elif isinstance(expr, JSMemberExpr):
+            visit_expr(expr.obj, local_bound)
+            if expr.computed and expr.index_expr is not None:
+                visit_expr(expr.index_expr, local_bound)
+        elif isinstance(expr, JSSpreadElement):
+            visit_expr(expr.argument, local_bound)
+        elif isinstance(expr, JSObjectLiteral):
+            for _, v in expr.entries:
+                visit_expr(v, local_bound)
+        elif isinstance(expr, JSArrayLiteral):
+            for el in expr.elements:
+                visit_expr(el, local_bound)
+        elif isinstance(expr, JSCallExpr):
+            visit_expr(expr.callee, local_bound)
+            for a in expr.args:
+                visit_expr(a, local_bound)
+        elif isinstance(expr, JSUnaryExpr):
+            visit_expr(expr.arg, local_bound)
+        elif isinstance(expr, JSUpdateExpr):
+            visit_expr(expr.arg, local_bound)
+        elif isinstance(expr, JSBinaryExpr):
+            visit_expr(expr.left, local_bound)
+            visit_expr(expr.right, local_bound)
+        elif isinstance(expr, JSAssignExpr):
+            visit_expr(expr.left, local_bound)
+            visit_expr(expr.right, local_bound)
+        elif isinstance(expr, JSTernaryExpr):
+            visit_expr(expr.test, local_bound)
+            visit_expr(expr.consequent, local_bound)
+            visit_expr(expr.alternate, local_bound)
+        elif isinstance(expr, JSLetExpr):
+            visit_expr(expr.value, local_bound)
+            visit_expr(expr.body, local_bound | {expr.name})
+        elif isinstance(expr, JSTemplateLiteral):
+            for part in expr.parts:
+                if not isinstance(part, str):
+                    visit_expr(part, local_bound)
+        elif isinstance(expr, JSArrowFunc):
+            inner = set(local_bound)
+            ap = dict(expr.param_patterns)
+            for i, p in enumerate(expr.params):
+                if i in ap:
+                    inner.update(pattern_names(ap[i]))
+                elif p:
+                    inner.add(p)
+            for _, default in expr.param_defaults:
+                visit_expr(default, inner)
+            if isinstance(expr.body, list):
+                visit_stmts(expr.body, inner)
+            else:
+                visit_expr(expr.body, inner)
+
+    def visit_stmts(stmts: list[JSStmt], local_bound: set[str]) -> None:
+        cur = set(local_bound)
+        for st in stmts:
+            if isinstance(st, JSVarDecl):
+                if st.init is not None:
+                    visit_expr(st.init, cur)
+                cur.add(st.name)
+            elif isinstance(st, JSDestructVarDecl):
+                visit_expr(st.init, cur)
+                cur.update(pattern_names(st.pattern))
+            elif isinstance(st, JSReturnStmt):
+                if st.value is not None:
+                    visit_expr(st.value, cur)
+            elif isinstance(st, JSExprStmt):
+                visit_expr(st.expr, cur)
+            elif isinstance(st, JSIfStmt):
+                visit_expr(st.test, cur)
+                visit_stmts(st.consequent, cur)
+                visit_stmts(st.alternate, cur)
+            elif isinstance(st, JSSwitchStmt):
+                visit_expr(st.discriminant, cur)
+                for case in st.cases:
+                    if case.test is not None:
+                        visit_expr(case.test, cur)
+                    visit_stmts(case.body, cur)
+            elif isinstance(st, JSForOfStmt):
+                visit_expr(st.iterable, cur)
+                visit_stmts(st.body, cur | {st.var_name})
+            elif isinstance(st, JSFuncDecl):
+                inner = set(cur) | {st.name}
+                fp = dict(st.param_patterns)
+                for i, p in enumerate(st.params):
+                    if i in fp:
+                        inner.update(pattern_names(fp[i]))
+                    elif p:
+                        inner.add(p)
+                for _, default in st.param_defaults:
+                    visit_expr(default, inner)
+                visit_stmts(st.body, inner)
+
+    for _, default in fn.param_defaults:
+        visit_expr(default, bound)
+    if isinstance(fn.body, list):
+        visit_stmts(fn.body, bound)
+    else:
+        visit_expr(fn.body, bound)
+    return free

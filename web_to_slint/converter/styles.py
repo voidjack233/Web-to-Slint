@@ -274,6 +274,12 @@ def collect_css_props(
                 emitted_slint_names.add(stretch_p)
 
     resp_list = responsive or []
+    if styles.get("position") == "sticky":
+        # Sticky is rendered in normal flow. Its insets are scroll thresholds,
+        # not coordinates for the element assigned a position by its layout.
+        insets = {"top", "right", "bottom", "left"}
+        styles = {k: v for k, v in styles.items() if k not in insets}
+        resp_list = [(cond, {k: v for k, v in rs.items() if k not in insets}) for cond, rs in resp_list]
 
     for prop, val in styles.items():
         rule = registry.get_css(prop)
@@ -656,13 +662,13 @@ def apply_relative_offset(
     # Remove raw top/left that _collect_css_props may have attached directly.
     inner.properties = [p for p in inner.properties if p.name not in ("x", "y")]
     if _is_nonzero_length(left):
-        _set_or_replace_prop(inner, SlintProperty("x", str(left), "raw"))
+        _set_or_replace_prop(inner, SlintProperty("x", _resolve_percent_for_length(left, "x"), "raw"))
     elif _is_nonzero_length(right):
-        _set_or_replace_prop(inner, SlintProperty("x", f"-{right}", "raw"))
+        _set_or_replace_prop(inner, SlintProperty("x", _negate_inset(right, "x"), "raw"))
     if _is_nonzero_length(top):
-        _set_or_replace_prop(inner, SlintProperty("y", str(top), "raw"))
+        _set_or_replace_prop(inner, SlintProperty("y", _resolve_percent_for_length(top, "y"), "raw"))
     elif _is_nonzero_length(bottom):
-        _set_or_replace_prop(inner, SlintProperty("y", f"-{bottom}", "raw"))
+        _set_or_replace_prop(inner, SlintProperty("y", _negate_inset(bottom, "y"), "raw"))
 
     wrapper = SlintNode(element="Rectangle")
     return [_wrap_preserving_hoisted(wrapper, inner)]
@@ -713,33 +719,45 @@ def _soften_blurred_ambient_bg(node: IRNode, target: SlintNode) -> None:
     _set_or_replace_prop(target, SlintProperty("background", fade, "raw"))
 
 
+def _negate_inset(value: str, axis: str) -> str:
+    resolved = _resolve_percent_for_length(value, axis)
+    return f"-{resolved}" if parse_px(resolved) is not None else f"-({resolved})"
+
+
 def convert_positioned_overlay(
     converter: ConverterProtocol,
     node: IRNode, ctx: _ConvertContext
 ) -> list[SlintNode | SlintComment]:
-    styles = node.styles
-    pos = styles.get("position", "")
-    if pos == "fixed":
-        ctx.diagnostics.append(
-            Diagnostic(
-                level="info",
-                message=f"position: fixed on <{node.tag}> approximated as absolute relative to parent container",
-                tag=node.tag,
-            )
-        )
     rendered = converter._convert_node(node, ctx, _positioned=True)
-    if not rendered or not isinstance(rendered[0], SlintNode):
-        return rendered
+    if node.styles.get("position") == "fixed":
+        ctx.diagnostics.append(Diagnostic(
+            level="info", message=f"position: fixed on <{node.tag}> uses the component's viewport overlay layer",
+            tag=node.tag,
+        ))
+    if rendered and isinstance(rendered[0], SlintNode):
+        position_overlay(rendered[0], node.styles)
+        _soften_blurred_ambient_bg(node, rendered[0])
+    return rendered
 
-    target = rendered[0]
-    # Remove raw x/y from CSS mapping before applying full top/right/bottom/left math.
+
+def position_overlay(target: SlintNode, styles: dict[str, str]) -> None:
+    """Resolve CSS insets against the overlay's containing block."""
+    target.fixed_overlay = styles.get("position") == "fixed"
+    # The outer component passes the window dimensions through to fixed overlays.
+    width_basis = "root.width" if target.fixed_overlay else "parent.width"
+    height_basis = "root.height" if target.fixed_overlay else "parent.height"
     target.properties = [p for p in target.properties if p.name not in ("x", "y")]
 
-    left = None if styles.get("left") == "auto" else styles.get("left")
-    right = None if styles.get("right") == "auto" else styles.get("right")
-    top = None if styles.get("top") == "auto" else styles.get("top")
-    bottom = None if styles.get("bottom") == "auto" else styles.get("bottom")
+    def inset(name: str, axis: str, basis: str) -> str | None:
+        value = styles.get(name)
+        if value is None or value == "auto":
+            return None
+        return _resolve_percent_for_length(value, axis, basis)
 
+    left = inset("left", "x", width_basis)
+    right = inset("right", "x", width_basis)
+    top = inset("top", "y", height_basis)
+    bottom = inset("bottom", "y", height_basis)
     has_both_x = left is not None and right is not None
     has_both_y = top is not None and bottom is not None
 
@@ -774,53 +792,30 @@ def convert_positioned_overlay(
     tx_pct = _eval_translate_pct(translate_toks[0]) if len(translate_toks) >= 1 else None
     ty_pct = _eval_translate_pct(translate_toks[1]) if len(translate_toks) >= 2 else None
 
-    if has_both_x:
-        _set_or_replace_prop(target, SlintProperty("x", str(left), "raw"))
-        if _get_prop_value(target, "width") is None:
-            _set_or_replace_prop(
-                target,
-                SlintProperty("width", f"parent.width - {left} - {right}", "raw"),
-            )
-    elif left is not None:
-        if left.strip() == "50%" and tx_pct is not None and abs(tx_pct + 50.0) < 0.01:
-            _set_or_replace_prop(
-                target, SlintProperty("x", "(parent.width - self.width) / 2", "raw")
-            )
-        elif _is_percent(left):
-            _set_or_replace_prop(
-                target, SlintProperty("x", _resolve_percent_for_length(left, "x"), "raw")
-            )
+    for axis, dimension, start, end, basis, translate in (
+        ("x", "width", left, right, width_basis, tx_pct),
+        ("y", "height", top, bottom, height_basis, ty_pct),
+    ):
+        if start is not None:
+            coordinate = start
+            if start == f"{basis} * 0.5" and translate is not None and abs(translate + 50) < 0.01:
+                coordinate = f"({basis} - self.{dimension}) / 2"
+            elif translate:
+                coordinate = f"{start} + self.{dimension} * {translate / 100:g}"
+        elif end is not None:
+            coordinate = f"{basis} - self.{dimension} - {end}"
+            if translate:
+                coordinate += f" + self.{dimension} * {translate / 100:g}"
         else:
-            _set_or_replace_prop(target, SlintProperty("x", str(left), "raw"))
-    elif right is not None:
-        _set_or_replace_prop(
-            target,
-            SlintProperty("x", f"parent.width - self.width - {right}", "raw"),
-        )
+            continue
+        _set_or_replace_prop(target, SlintProperty(axis, coordinate, "raw"))
+        if start is not None and end is not None and _get_prop_value(target, dimension) is None:
+            _set_or_replace_prop(
+                target, SlintProperty(dimension, f"{basis} - {start} - {end}", "raw"),
+            )
 
-    if has_both_y:
-        _set_or_replace_prop(target, SlintProperty("y", str(top), "raw"))
-        if _get_prop_value(target, "height") is None:
-            _set_or_replace_prop(
-                target,
-                SlintProperty("height", f"parent.height - {top} - {bottom}", "raw"),
-            )
-    elif top is not None:
-        if top.strip() == "50%" and ty_pct is not None and abs(ty_pct + 50.0) < 0.01:
-            _set_or_replace_prop(
-                target, SlintProperty("y", "(parent.height - self.height) / 2", "raw")
-            )
-        elif _is_percent(top):
-            _set_or_replace_prop(
-                target, SlintProperty("y", _resolve_percent_for_length(top, "y"), "raw")
-            )
-        else:
-            _set_or_replace_prop(target, SlintProperty("y", str(top), "raw"))
-    elif bottom is not None:
-        _set_or_replace_prop(
-            target,
-            SlintProperty("y", f"parent.height - self.height - {bottom}", "raw"),
-        )
+    if "z-index" in styles and _get_prop_value(target, "z") is None:
+        _set_or_replace_prop(target, SlintProperty("z", styles["z-index"], "raw"))
 
     # CSS shrink-to-fit for absolutely positioned elements without explicit dimensions
     # or opposing edge insets (prevents Slint Rectangle from defaulting to 100% of parent).
@@ -841,8 +836,6 @@ def convert_positioned_overlay(
             target, SlintProperty("height", "self.preferred-height", "raw")
         )
 
-    _soften_blurred_ambient_bg(node, target)
-    return rendered
 
 
 def _find_inner_text_node(node: SlintNode) -> SlintNode | None:

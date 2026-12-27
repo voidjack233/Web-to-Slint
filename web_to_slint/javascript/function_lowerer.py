@@ -204,7 +204,7 @@ class FunctionCompiler:
         captured = {name: value for name, value in values.items()
                     if not (isinstance(value[0], IRVarRefExpr) and value[0].scope == "const")}
         scoped = replace(self._module_env(env, env.module_id or ""), local_exprs=captured,
-                         object_bindings=dict(env.object_bindings))
+                         object_bindings=dict(env.object_bindings), unsupported_locals=set(env.unsupported_locals))
         frame = FunctionFrame(scoped)
         frame.functions.update({name: (fn, frame) for name, fn in self.component_functions.items()})
         scoped.function_frame = frame

@@ -897,6 +897,32 @@ class TestMediaQueriesAndPositioning(unittest.TestCase):
         self.assertTrue(any("position: fixed" in m for m in msgs))
         self.assertTrue(any("position: sticky" in m for m in msgs))
 
+    def test_percentage_insets_resolve_against_the_correct_axis(self) -> None:
+        result = compile_html("""
+            <style>
+              .host { position: relative; width: 300px; height: 200px; }
+              .stretch { position: absolute; top: 10%; bottom: 20%; left: 15%; right: 25%; }
+              .corner { position: absolute; right: 10%; bottom: 15%; }
+              .offset { position: relative; right: 5%; top: 25%; }
+            </style>
+            <div class="host">
+              <div class="stretch">Stretch</div>
+              <span class="corner">Corner</span>
+              <span class="offset">Offset</span>
+            </div>
+        """)
+        code = result.code
+        for expected in (
+            "y: parent.height * 0.1;",
+            "height: parent.height - parent.height * 0.1 - parent.height * 0.2;",
+            "width: parent.width - parent.width * 0.15 - parent.width * 0.25;",
+            "x: parent.width - self.width - parent.width * 0.1;",
+            "y: parent.height - self.height - parent.height * 0.15;",
+            "x: -(parent.width * 0.05);",
+            "y: parent.height * 0.25;",
+        ):
+            self.assertIn(expected, code)
+
 
 class TestTypographyBordersBackgroundsOverflow(unittest.TestCase):
     def test_gradients_shadows_side_borders_text_props_and_mixed_overflow(self) -> None:

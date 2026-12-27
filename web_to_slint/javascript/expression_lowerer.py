@@ -2433,11 +2433,18 @@ def _lower_js_expr(
 
         # String/array .length
         if expr.prop == "length":
-            obj_ir, _ = lower_js_expr(expr.obj, env)
+            obj_ir, obj_t = lower_js_expr(expr.obj, env)
             if contains_unsupported(obj_ir):
                 return obj_ir, IRType.int()
-            if env.strict_pure and obj_t.kind == "string":
-                return _type_error(expr, env, "runtime String.length counts UTF-16 units; Slint 1.19.1 only counts graphemes")
+            if env.strict_pure:
+                if obj_t.kind == "string":
+                    return _type_error(expr, env, "runtime String.length counts UTF-16 units; Slint 1.19.1 only counts graphemes")
+                if obj_t.kind == "struct" and env.struct_registry is not None:
+                    field_type = env.struct_registry.field_type(obj_t.struct_name, "length")
+                    if field_type is not None:
+                        return field_expr(obj_ir, "length"), field_type
+                if obj_t.kind != "list":
+                    return _type_error(expr, env, f"runtime '.length' is unsupported on '{obj_t}'")
             return IRCallExpr("len", [obj_ir]), IRType.int()
 
         # DOM element property reads (direct ident OR inline querySelector)
@@ -2533,11 +2540,18 @@ def _lower_js_expr(
         if env.strict_pure and isinstance(callee, JSMemberExpr):
             method = static_member_key(callee)
             if method in ("some", "every", "map", "filter", "reduce", "find", "sort"):
-                return _type_error(expr, env, f"runtime '.{method}()' requires model iteration in a Slint pure function")
-            if isinstance(callee.obj, JSIdent) and callee.obj.name in (
+                note = " and mutates its receiver" if method == "sort" else ""
+                return _type_error(expr, env, f"runtime '.{method}()' requires model iteration in a Slint pure function{note}")
+            api_path = [method or "[computed]"]
+            root = callee.obj
+            while isinstance(root, JSMemberExpr):
+                api_path.insert(0, static_member_key(root) or "[computed]")
+                root = root.obj
+            if isinstance(root, JSIdent) and root.name in (
                 "Date", "Intl", "window", "document", "localStorage", "navigator", "performance", "crypto", "console",
             ):
-                return _type_error(expr, env, f"browser-dependent or effectful call '{callee.obj.name}.{method}()' is unsupported")
+                name = ".".join([root.name, *api_path])
+                return _type_error(expr, env, f"browser-dependent or effectful call '{name}()' is unsupported")
         if env.strict_pure and not isinstance(callee, (JSIdent, JSMemberExpr)):
             return _type_error(expr, env, "dynamic function dispatch is unsupported")
         # el.classList.contains("cls")

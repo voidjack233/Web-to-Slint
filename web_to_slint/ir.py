@@ -433,6 +433,12 @@ IRChild = (
 
 
 @dataclass
+class IRPropertyChange:
+    property_name: str
+    actions: list[IRAction] = field(default_factory=list)
+
+
+@dataclass
 class IRComponent:
     name: str
     root: IRNode
@@ -444,6 +450,8 @@ class IRComponent:
     init_actions: list[IRAction] = field(default_factory=list)
     exported: bool = False
     functions: list[IRFunctionDecl] = field(default_factory=list)
+    property_changes: list[IRPropertyChange] = field(default_factory=list)
+    deferred_init_actions: list[IRAction] = field(default_factory=list)
 
 
 @dataclass
@@ -463,3 +471,5 @@ class IRDocument:
     public_dir: object | None = None
     base_url: str = "/"
     functions: list[IRFunctionDecl] = field(default_factory=list)
+    property_changes: list[IRPropertyChange] = field(default_factory=list)
+    deferred_init_actions: list[IRAction] = field(default_factory=list)

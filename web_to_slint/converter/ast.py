@@ -214,6 +214,7 @@ class SlintNode:
     condition: str | None = None
     node_id: str | None = None
     for_loop: tuple[str, str | None, str] | None = None
+    fixed_overlay: bool = False
 
 
 @dataclass

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -264,6 +266,56 @@ export default function App() {
             # Component-local dynamic className resolved through CSS cascade.
             self.assertIn("root.active ? #ff0000 : #333333", res.code)
 
+    def test_viewport_constraints_and_conditional_overlays_compile(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            _write_files(root, {
+                "App.tsx": """
+                    import './app.css';
+                    function Dialog() {
+                      return <div className="modal"><div className="panel">Dialog</div></div>;
+                    }
+                    function Header({open}: {open: boolean}) {
+                      return <header className="header"><div className="field">
+                        Input{open && <button className="clear">Clear</button>}
+                      </div></header>;
+                    }
+                    function Shell({open}: {open: boolean}) {
+                      return <><main><Header open={open}/><div className="grid">
+                        <div>One</div><div>Two</div>
+                      </div></main>{open && <Dialog/>}</>;
+                    }
+                    export default function App() { return <Shell open={true}/>; }
+                """,
+                "app.css": """
+                    main { min-height: 100vh; }
+                    .grid { display:grid; grid-template-columns: 1fr; }
+                    .header { position:sticky; top:0; display:flex; padding:4px; }
+                    .field { position:relative; width: 140px; height: 40px; }
+                    .clear { position:absolute; right:5%; top:50%; }
+                    .modal { position:fixed; inset:0; display:flex; justify-content:center;
+                             align-items:center; background:#0008; }
+                    .panel { max-height:90vh; overflow-y:auto; }
+                    @media (min-width: 640px) {
+                      .header { padding:20px; }
+                      .grid { grid-template-columns: repeat(2, 1fr); }
+                    }
+                """,
+            })
+            result = compile_file(root / "App.tsx", enable_react=True)
+        code = result.code
+        self.assertIn("root.viewport-width >= 640px", code)
+        self.assertIn("max-height: root.viewport-height * 0.9;", code)
+        self.assertIn("viewport-width: root.width;", code)
+        self.assertIn("viewport-width: root.viewport-width;", code)
+        self.assertIn("y: parent.height * 0.5;", code)
+        self.assertIn("width: root.viewport-width - 0px - 0px;", code)
+        if viewer := shutil.which("slint-viewer"):
+            checked = subprocess.run(
+                [viewer, "--check", "-"], input=code, text=True, capture_output=True, timeout=30,
+            )
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
     def test_unsupported_hooks_and_surface_wrapped_dynamic_img_src(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -293,7 +345,8 @@ export default function App() {
                 },
             )
             res = compile_file(root / "src/App.tsx", enable_react=True)
-            self.assertTrue(any("useEffect" in d.message for d in res.diagnostics))
+            self.assertFalse(any("useEffect" in d.message for d in res.diagnostics))
+            self.assertFalse(res.ir.deferred_init_actions)
             self.assertTrue(any("useRef" in d.message for d in res.diagnostics))
             # Surface-wrapped Image must receive dynamic source on the inner Image node.
             self.assertIn("source: root.swap ? @image-url(", res.code)

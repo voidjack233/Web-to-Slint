@@ -27,6 +27,7 @@ from ..ir import (
     IRLiteralExpr,
     IRNode,
     IRPropDecl,
+    IRPropertyChange,
     IRRepeatNode,
     IRSlotNode,
     IRStateDecl,
@@ -99,6 +100,8 @@ from .react_ast import (
     ReactPropParam,
     ReactTextNode,
 )
+from .effect_model import lower_effects
+from .memo_model import lower_memo, memo_issues, statement_names
 from .react_types import ReactTypes, infer_react_types, prop_reference
 from .state_model import HandlerBatchSummary, HandlerStateEnv, lower_react_event_handler
 
@@ -308,7 +311,7 @@ def _discover_props(comp: ReactComponentDef) -> ReactComponentDef:
         for child in _nested_values(value):
             visit(child)
 
-    for value in (comp.state_hooks, local_stmts, comp.helpers, comp.returns):
+    for value in (comp.state_hooks, local_stmts, comp.helpers, comp.returns, comp.effect_calls):
         visit(value)
     return replace(comp, params=list(params.values()), local_stmts=local_stmts)
 
@@ -334,10 +337,10 @@ def _nested_values(value):
     return ()
 
 
-def _reads_render_binding(expr: IRExpr) -> bool:
+def _reads_render_binding(expr: IRExpr, memos=()) -> bool:
     if isinstance(expr, IRVarRefExpr):
-        return expr.scope in ("prop", "state")
-    return any(_reads_render_binding(child) for child in _nested_values(expr))
+        return expr.scope in ("prop", "state") or expr.scope == "derived" and expr.name in memos
+    return any(_reads_render_binding(child, memos) for child in _nested_values(expr))
 
 
 def _presence_prop(callback: str) -> str:
@@ -878,6 +881,8 @@ class _ComponentLowerer:
         self.types = types
         self.params = params
         self.component_inits: dict[str, list[IRAction]] = {}
+        self.component_changes: dict[str, list[IRPropertyChange]] = {}
+        self.component_deferred_inits: dict[str, list[IRAction]] = {}
         self.component_functions: dict[str, list[IRFunctionDecl]] = {}
         self.diagnostics = diagnostics
         self.seen_diags: set[tuple[str, str | None, int | None, int | None, str]] = set()
@@ -916,11 +921,29 @@ class _ComponentLowerer:
         IRNode,
     ]:
         for h_name, h_span in comp.unsupported_hooks:
+            if h_name == "useEffect-location":
+                self.diag("warning", "useEffect(): requires an unconditional top-level effect statement", h_span)
+                continue
             self.diag(
                 "warning",
-                f"unsupported React hook '{h_name}()' in component '{comp.name}'",
+                (
+                    "useMemo(): requires an unconditional render-local declaration"
+                    if h_name == "useMemo"
+                    else f"unsupported React hook '{h_name}()' in component '{comp.name}'"
+                ),
                 h_span,
             )
+
+        invalid_memos = memo_issues(comp)
+        for span, issue in invalid_memos.items():
+            self.diag("warning", f"useMemo(): {issue}", span)
+
+        def memo_value(stmt, env, aliases):
+            call = getattr(stmt, "init", None)
+            if isinstance(call, JSCallExpr) and call.span in comp.memo_calls:
+                return lower_memo(call, comp.memo_calls[call.span], env, aliases=aliases,
+                                  issue=invalid_memos.get(call.span))
+            return None
 
         state_decls: list[IRStateDecl] = []
         state_order: list[str] = []
@@ -1041,6 +1064,7 @@ class _ComponentLowerer:
         init_actions: list[IRAction] = []
         init_stmts = iter(comp.local_stmts)
         stmt = next(init_stmts, None)
+        init_memo_env = replace(init_env, diagnostics=[], seen_diagnostics=set())
 
         # First pass for state hooks (preserving declaration order); retry untyped `useState([])`
         # after scalar states are registered so setter payloads referencing e.g. `nextId`/`draft` infer cleanly.
@@ -1049,11 +1073,11 @@ class _ComponentLowerer:
                 stmt.span.line, stmt.span.column
             ) < (hook.span.line, hook.span.column):
                 if isinstance(stmt, JSVarDecl) and stmt.init is not None and not isinstance(stmt.init, (ReactElementNode, ReactFragmentNode)):
-                    val, t = lower_js_expr(stmt.init, init_env, struct_hint=stmt.name)
+                    val, t = memo_value(stmt, init_memo_env, {}) or lower_js_expr(stmt.init, init_env, struct_hint=stmt.name)
                     if not contains_unsupported(val) and self.struct_registry.is_resolved(t):
                         init_env.local_exprs[stmt.name] = (val, t)
                 elif isinstance(stmt, JSDestructVarDecl):
-                    val, t = lower_js_expr(stmt.init, init_env)
+                    val, t = memo_value(stmt, init_memo_env, {}) or lower_js_expr(stmt.init, init_env)
                     if not contains_unsupported(val):
                         bindings, ok = bind_destructuring_pattern(
                             stmt.pattern, val, t, self.struct_registry, self.diag, stmt.span
@@ -1139,10 +1163,46 @@ class _ComponentLowerer:
         # Lower pure local const declarations to IRDerivedDecl (and track derived `.filter()` views).
         derived_decls: list[IRDerivedDecl] = []
         derived_bindings: dict[str, tuple[IRExpr, IRType]] = {}
+        memo_types: dict[str, IRType] = {}
+        memo_aliases: dict[str, IRExpr] = {}
         local_jsx_vars: dict[str, ReactChild] = {}
         filtered_list_vars: dict[str, tuple[IRExpr, IRType, str, dict[int, Any], JSExpr, SourceSpan | None]] = {}
+        def add_derived(name, t, expr, *, memo=False):
+            ref = IRVarRefExpr("derived", name)
+            derived_decls.append(IRDerivedDecl(name, t, expr, visibility="private"))
+            memo_aliases[name] = expr
+            if memo:
+                memo_types[name] = t
+                derived_bindings[name] = (ref, t)
+            else:
+                expanded = _inline_derived(expr, derived_bindings)
+                derived_bindings[name] = (
+                    expanded if _reads_render_binding(expanded, memo_types) else ref, t,
+                )
+            js_env.local_exprs[name] = (ref, t)
+
         for st in comp.local_stmts:
-            if isinstance(st, JSDestructVarDecl):
+            memo = memo_value(st, js_env, memo_aliases)
+            if memo is not None:
+                value, t = memo
+                if contains_unsupported(value):
+                    js_env.unsupported_locals.update(statement_names(st))
+                    continue
+                if isinstance(st, JSDestructVarDecl):
+                    # Multiple destructured names must share one native memo property.
+                    name = f"#memo-{st.span.line}-{st.span.column}"
+                    ref = IRVarRefExpr("derived", name)
+                    bs, ok = bind_destructuring_pattern(st.pattern, ref, t, self.struct_registry, self.diag, st.span)
+                    if not ok:
+                        self.diag("warning", "useMemo(): result cannot be destructured", st.span)
+                        js_env.unsupported_locals.update(statement_names(st))
+                        continue
+                    add_derived(name, t, value, memo=True)
+                    for b_name, b_expr, b_type, _, _ in bs:
+                        add_derived(b_name, b_type, b_expr)
+                else:
+                    add_derived(st.name, t, value, memo=True)
+            elif isinstance(st, JSDestructVarDecl):
                 src_ir, src_t = lower_js_expr(st.init, js_env)
                 if contains_unsupported(src_ir):
                     self.diag(
@@ -1162,10 +1222,7 @@ class _ComponentLowerer:
                 if not ok:
                     continue
                 for b_nm, b_ir, b_t, _, _ in bs:
-                    derived_decls.append(IRDerivedDecl(b_nm, b_t, b_ir, visibility="private"))
-                    expanded = _inline_derived(b_ir, derived_bindings)
-                    derived_bindings[b_nm] = (expanded if _reads_render_binding(expanded) else IRVarRefExpr("derived", b_nm), b_t)
-                    js_env.local_exprs[b_nm] = (IRVarRefExpr("derived", b_nm), b_t)
+                    add_derived(b_nm, b_t, b_ir)
             elif isinstance(st, JSVarDecl) and st.init is not None:
                 if isinstance(st.init, (ReactElementNode, ReactFragmentNode)):
                     local_jsx_vars[st.name] = st.init
@@ -1202,10 +1259,7 @@ class _ComponentLowerer:
                         st.span,
                     )
                     continue
-                derived_decls.append(IRDerivedDecl(st.name, val_t, val_ir, visibility="private"))
-                expanded = _inline_derived(val_ir, derived_bindings)
-                derived_bindings[st.name] = (expanded if _reads_render_binding(expanded) else IRVarRefExpr("derived", st.name), val_t)
-                js_env.local_exprs[st.name] = (IRVarRefExpr("derived", st.name), val_t)
+                add_derived(st.name, val_t, val_ir)
             else:
                 self.diag(
                     "warning",
@@ -1237,6 +1291,7 @@ class _ComponentLowerer:
             prop_bindings=prop_bindings,
             snapshot_props=snapshot_props,
             derived_bindings=derived_bindings,
+            memo_types=memo_types,
             helpers=helpers,
             alloc_scratch=_alloc_scratch,
             props_object_name=comp.props_object_name,
@@ -2076,6 +2131,13 @@ class _ComponentLowerer:
                 acc = [IRConditionalNode(c_ir, then_c, acc)]
             root_children = acc
 
+        deferred_init: list[IRAction] = []
+        changes = lower_effects(
+            comp, js_env, state_env, state_decls, derived_decls, init_actions, deferred_init,
+            lambda message, span: self.diag("warning", message, span),
+        )
+        self.component_changes[comp.name] = changes
+        self.component_deferred_inits[comp.name] = deferred_init
         all_state = state_decls + scratch_decls
         if is_root:
             root_node = IRNode(
@@ -2101,7 +2163,7 @@ class _ComponentLowerer:
             )
 
         self.component_functions[comp.name] = reachable_functions(
-            compiler.declarations, (prop_decls, all_state, derived_decls, used_consts, init_actions, root_node),
+            compiler.declarations, (prop_decls, all_state, derived_decls, used_consts, init_actions, deferred_init, changes, root_node),
         )
         return prop_decls, all_state, derived_decls, callback_decls, used_consts, root_node
 
@@ -2191,6 +2253,8 @@ def lower_react_app_to_ir(
                 callbacks=cb_d,
                 constants=co_d,
                 init_actions=lowerer.component_inits[name],
+                property_changes=lowerer.component_changes[name],
+                deferred_init_actions=lowerer.component_deferred_inits[name],
                 exported=c_def.exported,
                 functions=lowerer.component_functions[name],
             )
@@ -2217,6 +2281,8 @@ def lower_react_app_to_ir(
         root=r_root,
         diagnostics=diagnostics,
         init_actions=lowerer.component_inits.get(model.root_component or "", []),
+        property_changes=lowerer.component_changes.get(model.root_component or "", []),
+        deferred_init_actions=lowerer.component_deferred_inits.get(model.root_component or "", []),
         functions=lowerer.component_functions.get(model.root_component or "", []),
         components=ir_components,
         state=r_s,
@@ -2230,7 +2296,7 @@ def lower_react_app_to_ir(
     )
 
     for value in (ir_doc.root, ir_doc.components, ir_doc.props, ir_doc.state, ir_doc.derived,
-                  ir_doc.callbacks, ir_doc.constants, ir_doc.init_actions, ir_doc.functions):
+                  ir_doc.callbacks, ir_doc.constants, ir_doc.init_actions, ir_doc.functions, ir_doc.property_changes, ir_doc.deferred_init_actions):
         _find_used_structs(value, used_structs, struct_registry)
     ir_doc.structs = [st for st in struct_registry.all_structs() if st.name in used_structs]
     shapes: dict[tuple, str] = {}

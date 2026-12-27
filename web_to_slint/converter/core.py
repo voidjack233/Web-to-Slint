@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ..ir import (
     ConversionStrategy,
     Diagnostic,
@@ -34,6 +36,7 @@ from .ast import (
     _WINDOW_SIZING_PROPS,
     _WRAPPER_BOX_PROPS,
     _build_ternary,
+    _get_prop_value,
     _set_or_replace_prop,
     _subtree_references_root_size,
 )
@@ -92,11 +95,13 @@ from .styles import (
     collect_css_props,
     convert_positioned_overlay,
     emit_style_diagnostics,
+    position_overlay,
     has_effective_surface,
     strip_noop_surface_props,
     translate_responsive,
 )
 from .symbols import _ComponentScope, _DocSymbols
+from .viewport import anchor_component_overlays, connect_viewport_inputs, take_fixed_overlays
 from .widgets import (
     convert_decorated,
     convert_fieldset,
@@ -136,6 +141,8 @@ class SlintConverter:
         parent_spacing_prop: str | None = None,
     ) -> list[SlintNode | SlintComment | SlintSlot]:
         if isinstance(child, IRNode):
+            if child.styles.get("position") in ("fixed", "absolute"):
+                return convert_positioned_overlay(self, child, ctx)
             return self._convert_node(child, ctx)
         if isinstance(child, IRSlotNode):
             return [SlintSlot()]
@@ -153,10 +160,43 @@ class SlintConverter:
                 parent_spacing_prop=parent_spacing_prop,
             )
         if isinstance(child, IRComponentInstance):
-            return convert_component_instance(
-                self, child, ctx, parent_layout=parent_layout
-            )
+            rendered = convert_component_instance(self, child, ctx, parent_layout=parent_layout)
+            styles = self._placement_styles(child, ctx)
+            if styles.get("position") in ("absolute", "fixed") and rendered and isinstance(rendered[0], SlintNode):
+                position_overlay(rendered[0], styles)
+            return rendered
         return []
+
+    @staticmethod
+    def _placement_styles(child: IRChild, ctx: _ConvertContext) -> dict[str, str]:
+        if isinstance(child, IRComponentInstance):
+            definition = ctx.symbols.component_defs.get(child.component_name) if ctx.symbols else None
+            return {**(definition.root.styles if definition else {}), **child.styles}
+        return child.styles if isinstance(child, IRNode) else {}
+
+    def _partition_positioned(
+        self, child: IRChild, ctx: _ConvertContext,
+    ) -> tuple[list[IRChild], list[IRChild]]:
+        if isinstance(child, IRConditionalNode):
+            flow, overlays = [], []
+            for then, branch in ((True, child.then_children), (False, child.else_children)):
+                for item in branch:
+                    normal, positioned = self._partition_positioned(item, ctx)
+                    for source, target in ((normal, flow), (positioned, overlays)):
+                        for sub in source:
+                            target.append(IRConditionalNode(
+                                condition=child.condition,
+                                then_children=[sub] if then else [],
+                                else_children=[] if then else [sub],
+                            ))
+            return (flow, overlays) if overlays else ([child], [])
+        if isinstance(child, IRRepeatNode):
+            flow, overlays = self._partition_positioned(child.template, ctx)
+            if overlays and not flow:
+                return [], [child]
+        if self._placement_styles(child, ctx).get("position") in ("absolute", "fixed"):
+            return [], [child]
+        return [child], []
 
     def _convert_container(
         self,
@@ -209,37 +249,21 @@ class SlintConverter:
         ):
             paint_props.append(SlintProperty("clip", "true", "raw"))
 
-        # Separate positioned overlay children (absolute / fixed), preserving DOM order and z-index.
+        # Positioned children do not participate in flow, including conditional
+        # JSX branches and instances whose component root defines the position.
         flow_children: list[IRChild] = []
-        overlay_children: list[tuple[int, IRNode]] = []
-        min_flow_idx: int | None = None
+        overlay_children: list[IRChild] = []
         max_flow_z = 0
-        for child_idx, child in enumerate(node.children):
-            if isinstance(child, IRNode):
-                pos = child.styles.get("position", "")
-                if pos in ("absolute", "fixed"):
-                    overlay_children.append((child_idx, child))
-                    continue
-                if pos == "sticky":
-                    ctx.diagnostics.append(
-                        Diagnostic(
-                            level="info",
-                            message=f"position: sticky on <{child.tag}> rendered in normal flow",
-                            tag=child.tag,
-                        )
-                    )
-                if min_flow_idx is None:
-                    min_flow_idx = child_idx
-                raw_z = child.styles.get("z-index", "")
-                if raw_z:
+        for child in node.children:
+            flow, overlays = self._partition_positioned(child, ctx)
+            flow_children.extend(flow)
+            overlay_children.extend(overlays)
+            for item in flow:
+                if isinstance(item, IRNode):
                     try:
-                        max_flow_z = max(max_flow_z, int(float(raw_z)))
+                        max_flow_z = max(max_flow_z, int(float(item.styles.get("z-index", "0"))))
                     except ValueError:
                         pass
-            else:
-                if min_flow_idx is None:
-                    min_flow_idx = child_idx
-            flow_children.append(child)
 
         # Fallback for directly constructed IR containers carrying text without children.
         if not node.children and (node.text or node.dynamic_text is not None):
@@ -532,24 +556,18 @@ class SlintConverter:
         # Build positioned overlay nodes partitioned behind/in-front-of flow layout.
         before_overlays: list[SlintNode | SlintComment] = []
         after_overlays: list[SlintNode | SlintComment] = []
-        for orig_idx, ochild in overlay_children:
-            z_val = 0
-            raw_z = ochild.styles.get("z-index", "")
-            if raw_z:
-                try:
-                    z_val = int(float(raw_z))
-                except ValueError:
-                    z_val = 0
-            rendered_ov = convert_positioned_overlay(self, ochild, ctx)
-            # CSS2 §E.2 painting order (within a single container, not full stacking contexts):
-            # positioned elements with z-index: auto (0) paint IN FRONT of non-positioned
-            # normal-flow blocks regardless of DOM order, and BEHIND positioned flow siblings
-            # with positive z-index (e.g. `relative z-10`). Negative z-index paints behind flow.
-            go_before = z_val < 0 or (z_val == 0 and max_flow_z > 0)
-            if go_before:
-                before_overlays.extend(rendered_ov)
-            else:
-                after_overlays.extend(rendered_ov)
+        for child in overlay_children:
+            for item in self._convert_child(child, ctx):
+                z_val = 0
+                if isinstance(item, SlintNode):
+                    try:
+                        z_val = int(float(_get_prop_value(item, "z") or "0"))
+                    except ValueError:
+                        pass
+                # Auto/zero overlays paint above ordinary flow, but below
+                # flow siblings with a positive explicit z-index.
+                go_before = z_val < 0 or (z_val == 0 and max_flow_z > 0)
+                (before_overlays if go_before else after_overlays).append(item)
         overlay_nodes: list[SlintNode | SlintComment] = [*before_overlays, *after_overlays]
         side_dividers = [] if skip_paint else build_side_borders(styles)
 
@@ -633,6 +651,10 @@ class SlintConverter:
     ) -> list[SlintNode | SlintComment]:
         if node.role == "text_node":
             return convert_text_node(self, node, ctx)
+        if node.styles.get("position") == "sticky":
+            ctx.diagnostics.append(Diagnostic(
+                level="info", message=f"position: sticky on <{node.tag}> rendered in normal flow", tag=node.tag,
+            ))
 
         spec = self.registry.get_element(node.tag)
         if node.strategy == ConversionStrategy.UNKNOWN or spec is None:
@@ -887,7 +909,20 @@ class SlintConverter:
             ir_comp.callbacks,
             comp_ctx,
         )
-        comp_children = self._convert_node(ir_comp.root, comp_ctx)
+        root = ir_comp.root
+        positioned = root.styles.get("position") in ("absolute", "fixed")
+        if positioned:
+            # The instance owns placement. Its definition only supplies the content and paint.
+            insets = {"top", "right", "bottom", "left"}
+            root = replace(
+                root,
+                styles={name: val for name, val in root.styles.items() if name not in insets},
+                responsive_styles=[
+                    (cond, {name: val for name, val in styles.items() if name not in insets})
+                    for cond, styles in root.responsive_styles
+                ],
+            )
+        comp_children = self._convert_node(root, comp_ctx, _positioned=positioned)
         comp_callbacks = sorted(set(cb_lines) | comp_ctx.callbacks)
         comp_handlers: list[SlintHandler] = []
         if ir_comp.init_actions:
@@ -896,6 +931,8 @@ class SlintConverter:
                 comp_handlers.append(
                     SlintHandler(name="init", body=format_action_body(init_stmts))
                 )
+
+        comp_handlers.extend(_convert_property_changes(ir_comp.property_changes, comp_ctx))
 
         inherits: str | None = None
         comp_props: list[SlintProperty] = []
@@ -913,6 +950,11 @@ class SlintConverter:
             comp_handlers.extend(root_rect.handlers)
             comp_children = root_rect.children
 
+        fixed_overlays = take_fixed_overlays(comp_children)
+        anchor_component_overlays(fixed_overlays, comp_props)
+        comp_children.extend(fixed_overlays)
+        if ir_comp.deferred_init_actions:
+            comp_children.append(_convert_deferred_init(ir_comp.deferred_init_actions, comp_ctx))
         protected = _collect_referenced_node_props(comp_children, comp_handlers)
         comp_props = _eliminate_redundant_props_for_element(
             inherits or "Rectangle", comp_props, parent_element=None
@@ -953,6 +995,8 @@ class SlintConverter:
             or ir_doc.callbacks
             or ir_doc.constants
             or ir_doc.init_actions
+            or ir_doc.deferred_init_actions
+            or ir_doc.property_changes
             or ir_doc.functions
         )
         symbols = _DocSymbols()
@@ -1047,6 +1091,8 @@ class SlintConverter:
         body_children = self._convert_container(
             ir_doc.root, ctx, skip_paint=True, responsive=root_resp
         )
+        fixed_overlays = take_fixed_overlays(body_children)
+        connect_viewport_inputs(slint_components, [*body_children, *fixed_overlays], symbols)
         # When descendants react to root.width/root.height (e.g. @media or vw/vh),
         # decouple the root body layout from Window's intrinsic layoutinfo to break
         # Slint binding loops and keep the window interactively resizable.
@@ -1106,6 +1152,8 @@ class SlintConverter:
                 _set_or_replace_prop(root_body, SlintProperty("y", "0px", "raw"))
                 _set_or_replace_prop(root_body, SlintProperty("width", "100%", "raw"))
                 _set_or_replace_prop(root_body, SlintProperty("height", "100%", "raw"))
+
+        body_children.extend(fixed_overlays)
 
         # Window dimensions are responsive inputs; never emit self-referencing bindings.
         window_resp: list[tuple[str, dict[str, str]]] = []
@@ -1269,6 +1317,9 @@ class SlintConverter:
             )
         ]
 
+        window_handlers.extend(_convert_property_changes(ir_doc.property_changes, ctx))
+        if ir_doc.deferred_init_actions:
+            body_children.append(_convert_deferred_init(ir_doc.deferred_init_actions, ctx))
         protected_app_refs = _collect_referenced_node_props(body_children, window_handlers)
         functions = _convert_functions(ir_doc.functions, ctx)
         grouped_diagnostics = _group_diagnostics(ctx.diagnostics)
@@ -1293,6 +1344,30 @@ class SlintConverter:
             property_decls=app_prop_decls,
             functions=functions,
         )
+
+
+
+def _convert_deferred_init(actions, ctx: _ConvertContext) -> SlintNode:
+    # Slint 1.19.1 registers change callbacks after init. A self-stopping
+    # Timer schedules the first notification after the component is constructed.
+    body = format_action_body(["self.running = false;", *lower_actions(actions, ctx)])
+    return SlintNode(
+        element="Timer",
+        properties=[SlintProperty("interval", "0ms")],
+        handlers=[SlintHandler("triggered", body)],
+    )
+
+
+def _convert_property_changes(changes, ctx: _ConvertContext) -> list[SlintHandler]:
+    handlers = []
+    for change in changes:
+        property_ref = ctx.scope.resolve_member("derived", change.property_name) if ctx.scope else None
+        if property_ref is not None:
+            handlers.append(SlintHandler(
+                name=f"changed {property_ref[0]}",
+                body=format_action_body(lower_actions(change.actions, ctx)),
+            ))
+    return handlers
 
 
 def _group_diagnostics(diagnostics: list[Diagnostic]) -> list[Diagnostic]:
