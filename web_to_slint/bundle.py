@@ -99,10 +99,9 @@ def compile_bundle(
         materialize_collections=True, asset_path=package_asset,
     )
     semantic.diagnostics[:0] = diagnostics
-    # Gate TSX/React frontend float allocation until Milestones B/C complete frontend lowering.
     return compile_ir_bundle(
         semantic, output_dir=output, registry=registry,
-        window_constraints=window_constraints, assets=assets, allow_float=False,
+        window_constraints=window_constraints, assets=assets, frontend_numeric=True,
     )
 
 
@@ -114,6 +113,7 @@ def compile_ir_bundle(
     window_constraints: WindowConstraints | None = None,
     assets: dict[str, bytes] | None = None,
     allow_float: bool = True,
+    frontend_numeric: bool = False,
 ) -> BundleResult:
     """Compile a typed semantic IRDocument into coordinated Slint and Rust artifacts."""
     from . import compile_ir
@@ -121,7 +121,7 @@ def compile_ir_bundle(
     destination = Path(output_dir)
     output = destination.parent.resolve() / destination.name
     assets = dict(assets or {})
-    plan = allocate_targets(semantic, allow_float=allow_float)
+    plan = allocate_targets(semantic, allow_float=allow_float, frontend_numeric=frontend_numeric)
     rust = RustLowerer(plan)
     logic = rust.logic()
     bridge = BridgeLowerer(plan, rust.domain, rust.fields).lower()

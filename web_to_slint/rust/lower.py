@@ -752,6 +752,11 @@ class RustLowerer:
             ("event", ref.name): (r.Name(name), t)
             for (ref, t), (name, _) in zip(port.arguments, args)
         })
+        for j, derived in enumerate(self.plan.hosted_derived):
+            cache = _field("self", f"derived_{j}")
+            cached = r.Method(r.Method(cache, "as_deref"), "expect",
+                              (r.Literal("derived cache was initialized"),))
+            scope.values["derived", derived.name] = (r.Unary("*", cached), derived.value_type)
         parameters = (("&mut self", None), *args)
         generics = ()
         if self.caps.event_uses_env(index):

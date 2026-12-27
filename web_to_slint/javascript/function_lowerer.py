@@ -21,7 +21,7 @@ from .script_ast import (
     JSReturnStmt, JSSpreadElement, JSStmt, JSSwitchStmt, JSUnaryExpr, JSUnsupportedStmt, JSVarDecl,
     SourceSpan, pattern_names, static_member_key,
 )
-from .struct_types import StructRegistry, coerce_value, field_expr, nullable_value
+from .struct_types import StructRegistry, coerce_value, field_expr, narrow_ts_number_hint, nullable_value
 from .type_infer import unify_types
 
 Binding = tuple[IRExpr, IRType]
@@ -270,7 +270,7 @@ class FunctionCompiler:
                 payload = None
             if payload is None and isinstance(arg, JSObjectLiteral) and not arg.entries:
                 payload = IRType.struct_ref(self.registry.register_inferred("EmptyObject", {}))
-            value, t = lower_js_expr(arg, caller, expected_type=payload)
+            value, t = self._annotated_value(arg, caller, payload)
             if contains_unsupported(value):
                 self._fail(caller, arg.span, f"argument {index + 1} cannot be evaluated as a pure value")
             known, static = try_eval_static(arg, caller)
@@ -366,7 +366,13 @@ class FunctionCompiler:
         else:
             self._return(fn.body, env, actions, body, context)
 
-        return_type = hint if hint is not None else self._return_type(body, expected, env, fn.span)
+        if hint is None:
+            return_type = self._return_type(body, expected, env, fn.span)
+        elif env.collection_target and hint.kind in ("float", "struct", "nullable", "list"):
+            concrete = self._return_type(body, hint, env, fn.span)
+            return_type = narrow_ts_number_hint(hint, concrete, self.registry)
+        else:
+            return_type = hint
         if fn.return_type == IRType.void() and return_type.kind != "undefined":
             self._fail(env, fn.span, f"function declared void returns '{return_type}'")
         if return_type.kind in ("null", "undefined"):
@@ -577,7 +583,9 @@ class FunctionCompiler:
                 elif fn.params[1]:
                     self._bind(fn.params[1], a_ref, a_t, a_st, env, actions, body, store=False)
 
-        context = expected or state_t
+        # With no authoritative state type the frontend is probing updates.
+        # Let actual return expressions supply evidence before coercion.
+        context = expected if env.collection_target else (expected or state_t)
         if isinstance(fn.body, list):
             statements, exited = self._block(fn.body, frame, body, context, nested=False)
             actions.extend(statements)
@@ -686,6 +694,19 @@ class FunctionCompiler:
         native_name = self._name(f"pure-{name}")
         self.declarations.append(IRFunctionDecl(native_name, params, return_type, lift(actions)))
         return (IRCallExpr(native_name, [*explicit_args, *captured_args]), return_type), captured_args
+
+    def _annotated_value(self, expr, env, hint) -> Binding:
+        # A TS object annotation supplies context for absent values and empty
+        # arrays. An independently resolved shape gives stronger numeric evidence.
+        if env.collection_target and hint is not None and hint.kind == "struct" and isinstance(expr, JSObjectLiteral):
+            probe = replace(env, diagnostics=[], seen_diagnostics=set())
+            value, concrete = lower_js_expr(expr, probe)
+            if (
+                not contains_unsupported(value) and self.registry.is_resolved(concrete)
+                and coerce_value(value, concrete, hint, self.registry) is not None
+            ):
+                return value, concrete
+        return lower_js_expr(expr, env, expected_type=hint)
 
     def _value(self, expr, env, expected=None) -> Binding:
         value, t = lower_js_expr(expr, env, expected_type=expected)
@@ -801,7 +822,10 @@ class FunctionCompiler:
             binding = IRLiteralExpr(None, IRType("undefined")), IRType("undefined")
         else:
             payload = expected.element_type if expected is not None and expected.kind == "nullable" else expected
-            binding = self._value(value, env, payload if payload is not None and self.registry.is_resolved(payload) else None)
+            hint = payload if payload is not None and self.registry.is_resolved(payload) else None
+            binding = self._annotated_value(value, env, hint)
+            if contains_unsupported(binding[0]):
+                self._fail(env, value.span, "expression has unsupported effects, operations, or types")
         action = IRReturnAction(binding[0])
         actions.append(action)
         body.returns.append((action, binding[1]))

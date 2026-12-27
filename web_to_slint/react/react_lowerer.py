@@ -106,7 +106,7 @@ from .react_ast import (
 from .effect_model import lower_effects
 from .collection_derivation import collection_candidate, lower_collection
 from .memo_model import lower_memo, memo_issues, statement_names
-from .react_types import ReactTypes, infer_react_types, prop_reference
+from .react_types import ReactTypes, infer_react_types, prop_reference, state_initializer
 from .state_model import HandlerBatchSummary, HandlerStateEnv, ReducerBinding, lower_react_event_handler
 
 _UNITLESS_CSS_PROPS = frozenset(
@@ -1176,14 +1176,15 @@ class _ComponentLowerer:
                     self.const_decls, self.struct_registry,
                 )
             if (
-                hint == IRType.list_of(IRType.float()) and isinstance(hook.initial_expr, JSArrayLiteral)
+                not self.materialize_collections
+                and hint == IRType.list_of(IRType.float()) and isinstance(hook.initial_expr, JSArrayLiteral)
                 and hook.initial_expr.elements
                 and all(isinstance(el, JSLiteral) and el.kind == "int" for el in hook.initial_expr.elements)
             ):
                 # Preserve integer model codegen until the numeric update pre-scan
                 # finds actual evidence that fractional elements are needed.
                 hint = IRType.list_of(IRType.int())
-            init_ir, s_type = lower_js_expr(hook.initial_expr, init_env, expected_type=hint, struct_hint=hook.state_name)
+            init_ir, s_type = lower_js_expr(state_initializer(hook, init_env), init_env, expected_type=hint, struct_hint=hook.state_name)
             if hint is not None and self.struct_registry.is_resolved(hint):
                 converted = coerce_value(init_ir, s_type, hint, self.struct_registry)
                 if converted is not None:
@@ -1207,19 +1208,19 @@ class _ComponentLowerer:
 
         self.component_inits[comp.name] = init_actions
 
-        # Numeric promotion pre-scan (int -> float) so TSX and stripped production bundles
-        # agree on fractional/division updates without altering pure-integer counters or shared schemas.
-        ext_structs = set(getattr(self, "external_structs", ()))
-        _promote_float_react_states(
-            comp,
-            state_decls,
-            state_types,
-            setter_to_state,
-            self.struct_registry,
-            prop_decls=prop_decls,
-            const_decls=[d for d, _, _ in self.const_decls.values()],
-            external_structs=ext_structs,
-        )
+        if not self.materialize_collections:
+            # Standalone Slint retains its existing numeric compatibility behavior.
+            ext_structs = set(getattr(self, "external_structs", ()))
+            _promote_float_react_states(
+                comp,
+                state_decls,
+                state_types,
+                setter_to_state,
+                self.struct_registry,
+                prop_decls=prop_decls,
+                const_decls=[d for d, _, _ in self.const_decls.values()],
+                external_structs=ext_structs,
+            )
 
         # Build shared JSLoweringEnv for pure expressions & derived values.
         js_env = JSLoweringEnv(
@@ -1525,6 +1526,11 @@ class _ComponentLowerer:
                             [],
                         )
                     ]
+                if self.materialize_collections and lhs_t.kind == "float":
+                    return [IRConditionalNode(
+                        IRCallExpr("bool.from_float", [lhs_ir]), then_nodes,
+                        [IRNode("#text", "text_node", ConversionStrategy.DIRECT, dynamic_text=lhs_ir)],
+                    )]
                 if lhs_t.kind in ("int", "float"):
                     zero_lit = IRLiteralExpr(0 if lhs_t.kind == "int" else 0.0, lhs_t)
                     zero_txt = IRNode(
@@ -1580,7 +1586,9 @@ class _ComponentLowerer:
                     zero_lit = IRLiteralExpr(0 if lhs_t.kind == "int" else 0.0, lhs_t)
                     return [
                         IRConditionalNode(
-                            IRBinaryExpr("!=", lhs_ir, zero_lit),
+                            IRCallExpr("bool.from_float", [lhs_ir])
+                            if self.materialize_collections and lhs_t.kind == "float"
+                            else IRBinaryExpr("!=", lhs_ir, zero_lit),
                             [
                                 IRNode(
                                     tag="#text",

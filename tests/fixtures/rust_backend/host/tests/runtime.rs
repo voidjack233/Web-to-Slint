@@ -1254,3 +1254,73 @@ mod num_backend {
         }
     }
 }
+
+macro_rules! check_frontend_numeric {
+    () => {{
+        i_slint_backend_testing::init_no_event_loop();
+        let app = ui::App::new().unwrap();
+        generated::attach(&app).unwrap();
+        app.window().set_size(PhysicalSize::new(1000, 650));
+        app.show().unwrap();
+        let click = |label: &str| {
+            ElementHandle::find_by_accessible_label(&app, label)
+                .next()
+                .unwrap_or_else(|| panic!("no native element labelled {label:?}"))
+                .mock_single_click(PointerEventButton::Left);
+            mock_elapsed_time(Duration::ZERO);
+        };
+        let mut oracle = include_str!("num_frontend_oracle.txt").lines();
+        let constants = oracle.next().unwrap();
+        let check = |trace: &str| {
+            let snapshot = app.get_w2s_snapshot();
+            assert!(snapshot.ready);
+            assert_eq!(snapshot.derived_5, constants);
+            assert_eq!(snapshot.derived_4, trace);
+            assert!(ElementHandle::find_by_accessible_label(&app, trace).next().is_some());
+        };
+        check(oracle.next().unwrap());
+        for label in [
+            "Step", "Step", "Step", "Use derived", "Copy derived", "Exact callback",
+            "Negative zero", "NaN", "Infinity",
+        ] {
+            click(label);
+            check(oracle.next().unwrap());
+        }
+        assert!(oracle.next().is_none());
+        let snapshot = app.get_w2s_snapshot();
+        click("Checked overflow");
+        assert_eq!(app.get_w2s_snapshot().derived_4, snapshot.derived_4);
+        assert_eq!(app.get_w2s_snapshot().value_1, 2_000_000_000);
+        click("Open guarded calculation");
+        assert_eq!(app.get_w2s_snapshot().derived_4, snapshot.derived_4);
+        assert!(ElementHandle::find_by_accessible_label(&app, "Guard closed").next().is_some());
+    }};
+}
+
+mod num_frontend_source {
+    use super::*;
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/num_frontend_source.rs"));
+    }
+    #[path = "../../num_frontend_source/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn tsx_matches_node() {
+        check_frontend_numeric!();
+    }
+}
+
+mod num_frontend_bundle {
+    use super::*;
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/num_frontend_bundle.rs"));
+    }
+    #[path = "../../num_frontend_bundle/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn vite_bundle_matches_node() {
+        check_frontend_numeric!();
+    }
+}

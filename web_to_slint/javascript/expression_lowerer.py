@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import math
+import sys
+
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -305,7 +308,7 @@ def is_static_truthy(val: Any) -> bool:
     if isinstance(val, bool):
         return val
     if isinstance(val, (int, float)):
-        return val != 0
+        return val != 0 and val == val
     if isinstance(val, str):
         return val != ""
     if isinstance(val, (dict, list, IRNode)):
@@ -601,10 +604,125 @@ def _lift_static_list_to_ir(
     return IRListLiteralExpr(items_sc, et), IRType.list_of(et)
 
 
+# JavaScript Number constants have IEEE 754 binary64 values.
+_NUMERIC_CONSTANTS = {
+    "Math": {
+        "E": math.e, "PI": math.pi, "LN2": math.log(2), "LN10": math.log(10),
+        "LOG2E": math.log2(math.e), "LOG10E": math.log10(math.e),
+        "SQRT1_2": float.fromhex("0x1.6a09e667f3bcdp-1"), "SQRT2": math.sqrt(2),
+    },
+    "Number": {
+        "EPSILON": sys.float_info.epsilon, "MAX_VALUE": sys.float_info.max,
+        "MIN_VALUE": float.fromhex("0x0.0000000000001p-1022"),
+        "MAX_SAFE_INTEGER": 9007199254740991.0, "MIN_SAFE_INTEGER": -9007199254740991.0,
+        "POSITIVE_INFINITY": math.inf, "NEGATIVE_INFINITY": -math.inf, "NaN": math.nan,
+    },
+}
+
+
+def _unshadowed(name: str, env: JSLoweringEnv) -> bool:
+    return not (
+        name in env.local_exprs or name in env.unsupported_locals or name in env.virtual_objects
+        or name in env.const_vars or name in env.static_values or name in env.state_vars or name in env.functions
+        or (env.pure_functions is not None and env.pure_functions.shadows_builtin(name, env))
+    )
+
+
+def _number_literal(value: int | float) -> int | float:
+    if isinstance(value, float) and -(2**31) <= value < 2**31 and value.is_integer():
+        if value != 0 or math.copysign(1.0, value) > 0:
+            return int(value)
+    if isinstance(value, int) and not -(2**31) <= value < 2**31:
+        try:
+            return float(value)
+        except OverflowError:
+            return math.inf if value > 0 else -math.inf
+    return value
+
+
+def _native_numeric_literal(expr: JSExpr, env: JSLoweringEnv):
+    if isinstance(expr, JSLiteral) and expr.kind in ("int", "float"):
+        return _number_literal(expr.value)
+    if isinstance(expr, JSUnaryExpr) and expr.op == "-" and isinstance(expr.arg, JSLiteral):
+        if expr.arg.kind in ("int", "float"):
+            return -0.0 if expr.arg.value == 0 else _number_literal(-expr.arg.value)
+    if isinstance(expr, JSIdent) and expr.name in ("NaN", "Infinity") and _unshadowed(expr.name, env):
+        return math.nan if expr.name == "NaN" else math.inf
+    if isinstance(expr, JSMemberExpr) and isinstance(expr.obj, JSIdent):
+        namespace = _NUMERIC_CONSTANTS.get(expr.obj.name)
+        if namespace is not None and _unshadowed(expr.obj.name, env):
+            return namespace.get(static_member_key(expr), _UNSET)
+    return _UNSET
+
+
+def _lower_numeric_call(expr: JSCallExpr, env: JSLoweringEnv):
+    callee = expr.callee
+    if isinstance(callee, JSIdent) and callee.name == "Boolean" and _unshadowed("Boolean", env):
+        if not expr.args:
+            return IRLiteralExpr(False, IRType.bool()), IRType.bool()
+        if len(expr.args) != 1:
+            return _type_error(expr, env, "Boolean() supports at most one argument")
+        arg, t = lower_js_expr(expr.args[0], env)
+        truth, _ = to_bool_expr(arg, t, env, expr.span)
+        return truth, IRType.bool()
+    if not isinstance(callee, JSMemberExpr) or not isinstance(callee.obj, JSIdent):
+        return None
+    receiver, method = callee.obj.name, static_member_key(callee)
+    if receiver not in ("Math", "Number") or not _unshadowed(receiver, env):
+        return None
+    predicates = {
+        "isNaN": "is_nan", "isFinite": "is_finite",
+        "isInteger": "is_integer", "isSafeInteger": "is_safe_integer",
+    }
+    if receiver == "Number" and method in predicates:
+        if len(expr.args) != 1:
+            return _type_error(expr, env, f"Number.{method}() requires one argument")
+        arg, t = lower_js_expr(expr.args[0], env)
+        if contains_unsupported(arg):
+            return arg, IRType.bool()
+
+        def predicate(value, value_type):
+            if value_type.kind in ("int", "float"):
+                return IRCallExpr("math." + predicates[method], [value])
+            return IRLiteralExpr(False, IRType.bool())
+
+        def test(value):
+            if t.kind == "nullable" and t.element_type is not None:
+                return IRBinaryExpr(
+                    "&&", has_value(value), predicate(field_expr(value, "value"), t.element_type)
+                ), IRType.bool()
+            return predicate(value, t), IRType.bool()
+
+        if t.kind in ("int", "float", "null", "undefined") or isinstance(arg, (IRLiteralExpr, IRVarRefExpr)):
+            return test(arg)
+        if env.pure_functions is not None:
+            return env.pure_functions.once(arg, t, env, expr.span, test, force=True)
+        return _type_error(expr, env, f"cannot preserve argument evaluation for Number.{method}()")
+    fixed_arity = {"abs": 1, "floor": 1, "ceil": 1, "round": 1, "trunc": 1,
+                   "sqrt": 1, "sign": 1, "pow": 2}
+    if receiver != "Math" or (method not in fixed_arity and method not in ("min", "max")):
+        return None
+    if method in fixed_arity and len(expr.args) != fixed_arity[method]:
+        return _type_error(expr, env, f"Math.{method}() requires {fixed_arity[method]} argument(s)")
+    if not expr.args:
+        return IRLiteralExpr(math.inf if method == "min" else -math.inf, IRType.float()), IRType.float()
+    args = [lower_js_expr(arg, env) for arg in expr.args]
+    if any(contains_unsupported(arg) for arg, _ in args):
+        return next((arg, t) for arg, t in args if contains_unsupported(arg))
+    if any(t.kind not in ("int", "float") for _, t in args):
+        return _type_error(expr, env, f"Math.{method}() requires numeric arguments")
+    result = IRType.int() if method in ("abs", "min", "max") and all(t.kind == "int" for _, t in args) else IRType.float()
+    return IRCallExpr(f"math.{method}", [arg for arg, _ in args]), result
+
+
 def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
     """Attempt side-effect-free compile-time evaluation of a JSExpr."""
     if _has_optional_segment(expr):
         return False, None
+    if env.collection_target:
+        number = _native_numeric_literal(expr, env)
+        if number is not _UNSET:
+            return True, number
     if isinstance(expr, JSLiteral):
         if expr.kind == "undefined":
             return True, JS_UNDEFINED
@@ -674,6 +792,8 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
                 ok, v = try_eval_static(p, env)
                 if not ok:
                     return False, None
+                if env.collection_target and isinstance(v, float):
+                    return False, None
                 out_parts.append(_js_str(v))
         return True, "".join(out_parts)
 
@@ -686,7 +806,7 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
         if expr.op == "!":
             return True, not is_static_truthy(v)
         if expr.op == "-" and isinstance(v, (int, float)) and not isinstance(v, bool):
-            return True, -v
+            return True, -0.0 if env.collection_target and type(v) is int and v == 0 else -v
         if expr.op == "+" and isinstance(v, (int, float)) and not isinstance(v, bool):
             return True, +v
         return False, None
@@ -742,6 +862,17 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
             if _is_static_nullish(lv) or _is_static_nullish(rv):
                 return True, True
             return True, lv != rv
+        if env.collection_target and op in ("+", "-", "*", "/", "%", "**"):
+            if isinstance(lv, float) or isinstance(rv, float) or op in ("/", "**"):
+                return False, None
+            if type(lv) is int and type(rv) is int:
+                # Folding these into an integer would lose the sign of zero.
+                if op == "*" and ((lv == 0 and rv < 0) or (rv == 0 and lv < 0)):
+                    return False, None
+                if op == "%" and lv < 0 and rv != 0 and lv % rv == 0:
+                    return False, None
+                if op == "*" and abs(lv * rv) > 2**53:
+                    return False, None
         if op == "+":
             if isinstance(lv, str) or isinstance(rv, str):
                 return True, _js_str(lv) + _js_str(rv)
@@ -761,7 +892,6 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
                 if isinstance(lv, int) and isinstance(rv, int):
                     rem = abs(lv) % abs(rv)
                     return True, (-rem if lv < 0 else rem)
-                import math
                 return True, math.fmod(lv, rv)
             if op == "<":
                 return True, lv < rv
@@ -1029,7 +1159,7 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
                         return True, acc
         if isinstance(callee, JSIdent) and callee.name == "String" and len(expr.args) == 1:
             a_ok, a_val = try_eval_static(expr.args[0], env)
-            if a_ok and _is_static_scalar(a_val):
+            if a_ok and _is_static_scalar(a_val) and not (env.collection_target and isinstance(a_val, float)):
                 return True, _js_str(a_val)
         return False, None
 
@@ -1055,7 +1185,9 @@ def to_bool_expr(
         return IRBinaryExpr("!=", ir_expr, IRLiteralExpr(0, IRType.int())), True
     if ir_type.kind == "float":
         if isinstance(ir_expr, IRLiteralExpr) and isinstance(ir_expr.value, (int, float)):
-            return IRLiteralExpr(bool(ir_expr.value), IRType.bool()), True
+            return IRLiteralExpr(is_static_truthy(ir_expr.value), IRType.bool()), True
+        if env.collection_target:
+            return IRCallExpr("bool.from_float", [ir_expr]), True
         return IRBinaryExpr("!=", ir_expr, IRLiteralExpr(0.0, IRType.float())), True
     if ir_type.kind == "string":
         if isinstance(ir_expr, IRLiteralExpr) and isinstance(ir_expr.value, str):
@@ -1582,6 +1714,14 @@ def _lower_js_expr(
             resolved = env.pure_functions.constant(expr, env)
             if resolved is not None:
                 return resolved
+    if env.collection_target:
+        number = _native_numeric_literal(expr, env)
+        if number is not _UNSET:
+            return _static_to_ir(number)
+        if isinstance(expr, JSCallExpr):
+            numeric = _lower_numeric_call(expr, env)
+            if numeric is not None:
+                return numeric
     if isinstance(expr, JSLiteral):
         if expr.kind == "int":
             return IRLiteralExpr(int(expr.value), IRType.int()), IRType.int()
@@ -2241,7 +2381,7 @@ def _lower_js_expr(
                 IRType.unknown(),
             )
 
-        mapped_op = _BINARY_OP_MAP.get(expr.op)
+        mapped_op = "**" if env.collection_target and expr.op == "**" else _BINARY_OP_MAP.get(expr.op)
         if mapped_op is None:
             env.diag("warning", f"unsupported binary operator '{expr.op}'", expr.span)
             return (
@@ -2341,7 +2481,7 @@ def _lower_js_expr(
                 if a is not None and b is not None:
                     return IRBinaryExpr("+", a, b), IRType.string()
             return _type_error(expr, env, f"operator '{expr.op}' on nullable operands is unsupported; use '??' or a nullish comparison")
-        if env.strict_pure:
+        if env.strict_pure or (env.collection_target and "float" in (left_t.kind, right_t.kind)):
             kinds = {left_t.kind, right_t.kind}
             numeric = kinds <= {"int", "float"}
             if mapped_op == "+" and "string" in kinds:
@@ -2391,8 +2531,10 @@ def _lower_js_expr(
             res_t = IRType.bool()
         elif mapped_op == "+" and (left_t.kind == "string" or right_t.kind == "string"):
             res_t = IRType.string()
-        elif mapped_op == "/" and left_t.kind == "int" and right_t.kind == "int":
+        elif mapped_op in ("/", "**") and left_t.kind in ("int", "float") and right_t.kind in ("int", "float"):
             res_t = IRType.float()
+        elif mapped_op == "**":
+            return _type_error(expr, env, "exponentiation requires numeric operands")
         elif left_t.kind == "float" or right_t.kind == "float":
             res_t = IRType.float()
         else:

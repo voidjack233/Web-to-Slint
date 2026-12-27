@@ -273,6 +273,8 @@ def lower_collection_stages(
                 return fail(f".{op}() needs a pure callback; the original array argument is unsupported", call.span)
             expression, result_type = result
             if op == "map":
+                if result_type.kind == "float":
+                    return fail("floating-point collection projections are outside the frontend Rust subset", call.span)
                 if result_type.kind not in allowed_types:
                     return fail(".map() requires a structured or primitive projection", call.span)
                 t = IRType.list_of(result_type)

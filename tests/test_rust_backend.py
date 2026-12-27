@@ -107,7 +107,7 @@ D.createRoot(document.getElementById("root")).render(J.jsx(c,{}));
             ("shown.length}</button>", "rows.length}</button>", "escapes its owning transaction"),
             (".filter(row =>", ".filter((row, index, input) =>", "original array argument"),
             ("const shown", "const sorted = rows.sort(); const shown", "shared in-place"),
-            ("text:label(row.details.title)", "text:label(row.details.title), extra:1.5", "supported structured values"),
+            ("text:label(row.details.title)", "text:label(row.details.title), extra:1.5", "floating-point collection operations"),
         ]:
             with self.subTest(error=error):
                 output = self.path / "generated"

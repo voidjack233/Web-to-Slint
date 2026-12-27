@@ -33,10 +33,11 @@ def main():
         collection_ops = work / "collection_ops"
         reducer = work / "reducer"
         semantics = work / "semantics"
-        for sub in (collection_ops, reducer, semantics):
+        frontend_numeric = work / "frontend_numeric"
+        for sub in (collection_ops, reducer, semantics, frontend_numeric):
             for file in ("main.tsx", "index.html"):
                 shutil.copyfile(work / file, sub / file)
-        for prefix, fixture in (("", work), ("ops_", collection_ops), ("reducer_", reducer), ("sem_", semantics)):
+        for prefix, fixture in (("", work), ("ops_", collection_ops), ("reducer_", reducer), ("sem_", semantics), ("num_frontend_", frontend_numeric)):
             subprocess.run(
                 [work / "node_modules/.bin/vite", "build", "--configLoader", "native",
                  "--config", work / "vite.config.mjs"],

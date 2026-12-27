@@ -320,18 +320,6 @@ export default function App() {
                 "mix Rust state writes",
             ),
             (
-                "float reducer state rejected",
-                """
-import { useReducer } from 'react';
-function r(s, a) { return s + 1.5; }
-export default function App() {
-  const [n, d] = useReducer(r, 1.5);
-  return <button onClick={() => d('inc')}>{n}</button>;
-}
-""",
-                "unsupported type 'float'",
-            ),
-            (
                 "missing useMemo dependency on reducer field",
                 """
 import { useMemo, useReducer } from 'react';
@@ -422,44 +410,7 @@ export default function App() {
                     compile_bundle(entry, output_dir=self.path / f"out-{label.replace(' ', '-')}")
 
     def test_integer_inference_remainder_math_and_overflow(self):
-        # TS `number` hint must NOT narrow to int when an update produces float.
-        float_cases = [
-            (
-                "division update on TS number field",
-                """
-import { useReducer } from 'react';
-type S = { score: number };
-function r(s: S, a: { type: 'half' }): S {
-  switch (a.type) {
-    case 'half': return { score: s.score / 2 };
-    default: return s;
-  }
-}
-export default function App() {
-  const [s, d] = useReducer(r, { score: 10 });
-  return <button onClick={() => d({ type: 'half' })}>{s.score}</button>;
-}
-""",
-                "uses unsupported type 'S'",
-            ),
-            (
-                "float literal update on TS number field",
-                """
-import { useReducer } from 'react';
-type S = { score: number };
-function r(s: S, a: { type: 'bump' }): S {
-  switch (a.type) {
-    case 'bump': return { score: 1.5 };
-    default: return s;
-  }
-}
-export default function App() {
-  const [s, d] = useReducer(r, { score: 0 });
-  return <button onClick={() => d({ type: 'bump' })}>{s.score}</button>;
-}
-""",
-                "uses unsupported type 'S'",
-            ),
+        rejected_cases = [
             (
                 "bitwise or truncation",
                 """
@@ -471,30 +422,6 @@ export default function App() {
 }
 """,
                 r"unsupported binary operator '\|'",
-            ),
-            (
-                "exponentiation operator",
-                """
-import { useReducer } from 'react';
-function r(s, a) { return s ** 2; }
-export default function App() {
-  const [n, d] = useReducer(r, 2);
-  return <button onClick={() => d('x')}>{n}</button>;
-}
-""",
-                r"unsupported binary operator '\*\*'",
-            ),
-            (
-                "Math.min with zero args",
-                """
-import { useReducer } from 'react';
-function r(s, a) { return Math.min(); }
-export default function App() {
-  const [n, d] = useReducer(r, 0);
-  return <button onClick={() => d('x')}>{n}</button>;
-}
-""",
-                r"Math\.min\(\) requires at least 1 argument",
             ),
             (
                 "Math.abs with non-numeric arg",
@@ -521,7 +448,7 @@ export default function App() {
                 "exceeds the Slint int range",
             ),
         ]
-        for label, code, expected in float_cases:
+        for label, code, expected in rejected_cases:
             with self.subTest(case=label):
                 fname = f"num-{label.replace(' ', '-')}.tsx"
                 entry = self.write_files({fname: code}, entry=fname)

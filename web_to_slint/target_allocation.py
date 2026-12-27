@@ -7,13 +7,14 @@ from typing import Any, Literal
 
 from .ir import (
     Diagnostic, IRAction, IRBinaryExpr, IRCallExpr, IRCollectionDerivation, IRCollectionExpr,
-    IRCollectionMutateAction, IRComponentInstance, IRDerivedDecl, IRDocument,
+    IRCollectionMutateAction, IRComponentInstance, IRConditionalNode, IRDerivedDecl, IRDocument,
     IREmitCallbackAction, IRExpr, IRCallbackDecl, IRCallbackHandler, IRFieldAccessExpr, IRIfAction,
     IRIndexExpr, IRListConcatExpr, IRLiteralExpr, IRNode, IRPropDecl, IRReducerDecl, IRRepeatNode,
     IRSetFieldAction, IRSetStateAction, IRStateDecl, IRStruct, IRStructField, IRStructLiteralExpr,
-    IRType, IRUnaryExpr, IRVarRefExpr, SourceSpan,
+    IRTernaryExpr, IRType, IRUnaryExpr, IRVarRefExpr, SourceSpan,
 )
 from .capabilities import BUILTIN_CAPABILITIES, CAPABILITY_SPECS, CapabilityAnalysis, analyze_capabilities
+from .css.values import _LENGTH_PROPERTIES
 from .javascript.function_lowerer import reachable_functions
 
 
@@ -127,6 +128,9 @@ def state_writes(actions):
 def _resolve_field_path_type(base_type: IRType, path: tuple[str, ...], schemas: dict[str, IRStruct]) -> IRType | None:
     cur = base_type
     for field_name in path:
+        if cur.kind == "nullable" and field_name == "value" and cur.element_type is not None:
+            cur = cur.element_type
+            continue
         if cur.kind != "struct" or cur.struct_name not in schemas:
             return None
         match = next((f.field_type for f in schemas[cur.struct_name].fields if f.name == field_name), None)
@@ -142,8 +146,11 @@ def _needs_rust_eval(
     rust_derived: set[str],
     seen_fns: set[str],
     int64_states: frozenset[str] = frozenset(),
+    numeric=None,
 ) -> bool:
     for item in walk(expr):
+        if numeric is not None and numeric(item):
+            return True
         if isinstance(item, (IRCollectionExpr, IRListConcatExpr)):
             return True
         if isinstance(item, IRBinaryExpr) and item.op == "**":
@@ -159,7 +166,7 @@ def _needs_rust_eval(
                 return True
             if item.callee in fn_map and item.callee not in seen_fns:
                 seen_fns.add(item.callee)
-                if _needs_rust_eval(fn_map[item.callee].body, fn_map, rust_derived, seen_fns, int64_states):
+                if _needs_rust_eval(fn_map[item.callee].body, fn_map, rust_derived, seen_fns, int64_states, numeric):
                     return True
         if isinstance(item, IRVarRefExpr) and item.scope == "derived" and item.name in rust_derived:
             return True
@@ -187,7 +194,9 @@ def _replace_refs(value: Any, mapping: dict[tuple[str, str, tuple[str, ...]], IR
     return value
 
 
-def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
+def allocate_targets(
+    ir: IRDocument, *, allow_float: bool = True, frontend_numeric: bool = False,
+) -> TargetPlan:
     active_scalars = SCALARS if allow_float else (SCALARS - {"float"})
     problems = [d for d in ir.diagnostics if d.level == "warning"]
     if problems:
@@ -206,8 +215,6 @@ def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
             line=location.line if location else None, column=location.column if location else None,
         )])
 
-    if not collections and not reducers:
-        fail("slint-rust requires a materialized collection operation or useReducer in the exported root")
     states = {s.name: s for s in ir.state}
     schemas = {s.name: s for s in ir.structs}
     reducer_states = frozenset(r.state_name for r in reducers)
@@ -230,6 +237,190 @@ def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
 
     def contains_float(t):
         return contains_kind(t, "float")
+
+    fn_map = {fn.name: fn for fn in ir.functions}
+    const_by_name = {c.name: c for c in ir.constants}
+    derived_by_name = {d.name: d for d in ir.derived}
+    typed_refs = {
+        **{("state", name): decl.value_type for name, decl in states.items()},
+        **{("derived", name): decl.value_type for name, decl in derived_by_name.items()},
+        **{("const", name): decl.value_type for name, decl in const_by_name.items()},
+    }
+
+    def numeric(item, seen=frozenset()):
+        if isinstance(item, IRLiteralExpr):
+            return item.value_type.kind == "float"
+        if isinstance(item, IRBinaryExpr):
+            return item.op in ("/", "**")
+        if isinstance(item, IRCallExpr):
+            if item.callee in fn_map and item.callee not in seen:
+                fn = fn_map[item.callee]
+                return (
+                    contains_float(fn.return_type) or any(contains_float(t) for _, t in fn.params)
+                    or any(numeric(sub, seen | {item.callee}) for sub in walk(fn.body))
+                )
+            return item.callee in _RUST_NUMERIC_BUILTINS or item.callee in {"math.floor", "math.ceil", "math.round"}
+        if isinstance(item, (IRFieldAccessExpr, IRVarRefExpr)):
+            path = ()
+            while isinstance(item, IRFieldAccessExpr):
+                path = (item.field, *path)
+                item = item.target
+            if isinstance(item, IRVarRefExpr):
+                t = typed_refs.get((item.scope, item.name))
+                t = _resolve_field_path_type(t, (*item.field_path, *path), schemas) if t is not None else None
+                if t is not None and contains_float(t):
+                    return True
+                key = (item.scope, item.name)
+                if key not in seen and item.scope == "const" and item.name in const_by_name:
+                    return any(numeric(sub, seen | {key}) for sub in walk(const_by_name[item.name].value))
+                if key not in seen and item.scope == "derived" and item.name in derived_by_name:
+                    return any(numeric(sub, seen | {key}) for sub in walk(derived_by_name[item.name].expression))
+        return False
+
+    def has_numeric(value):
+        return frontend_numeric and any(numeric(item) for item in walk(value))
+
+    numeric_states = {
+        name for name, decl in states.items()
+        if frontend_numeric and (contains_float(decl.value_type) or has_numeric(decl.initial_value))
+    }
+    if frontend_numeric:
+        for node in walk(ir.root):
+            if isinstance(node, (IRNode, IRComponentInstance)):
+                handlers = node.events if isinstance(node, IRNode) else node.event_handlers
+                for handler in handlers.values():
+                    if has_numeric(handler):
+                        numeric_states.update(state_writes(handler))
+    domain_states = reducer_states | numeric_states
+
+    if frontend_numeric:
+        def float_model(t, seen=frozenset()):
+            if t.kind == "list":
+                return contains_float(t)
+            if t.kind == "nullable" and t.element_type is not None:
+                return float_model(t.element_type, seen)
+            if t.kind == "struct" and t.struct_name in schemas and t.struct_name not in seen:
+                return any(float_model(f.field_type, seen | {t.struct_name}) for f in schemas[t.struct_name].fields)
+            return False
+
+        if any(float_model(t) for t in (*typed_refs.values(), *(p.value_type for p in ir.props))):
+            fail("floating-point collection elements are outside the frontend Rust subset")
+        for pipeline in walk(ir):
+            if isinstance(pipeline, (IRCollectionExpr, IRCollectionDerivation)):
+                if has_numeric(pipeline.source) or any(
+                    contains_float(stage.input_type) or contains_float(stage.output_type) or has_numeric(stage)
+                    for stage in pipeline.stages
+                ):
+                    fail(
+                        "floating-point collection operations are outside the frontend Rust subset",
+                        pipeline.span if isinstance(pipeline, IRCollectionDerivation) else None,
+                    )
+
+    ui_fields: dict[str, IRDerivedDecl] = {}
+
+    def inactive_value(t):
+        if t.kind == "struct" and t.struct_name in schemas:
+            return IRStructLiteralExpr(t.struct_name, {
+                f.name: inactive_value(f.field_type) for f in schemas[t.struct_name].fields
+            })
+        if t.kind == "nullable":
+            return IRStructLiteralExpr("", {"tag": IRLiteralExpr(int("undefined" not in t.absence), IRType.int())})
+        defaults = {"bool": False, "int": 0, "float": 0.0, "string": ""}
+        if t.kind not in defaults:
+            fail(f"conditional floating-point UI projection has unsupported result type '{t}'")
+        return IRLiteralExpr(defaults[t.kind], t)
+
+    def project_ui(expr, t, active, *, text=False):
+        if not has_numeric(expr):
+            return expr
+        # A binding with loop or component-local inputs needs a distinct runtime
+        # invocation for each instance, so it cannot be a root snapshot field.
+        if any(isinstance(ref, IRVarRefExpr) and ref.scope not in {"state", "derived", "const"}
+               for ref in walk((expr, active))):
+            fail("floating-point UI computations require root state or closed inputs")
+        if text:
+            expr = IRCallExpr("str", [expr])
+        if active is not None:
+            expr = IRTernaryExpr(active, expr, inactive_value(t))
+        name = f"w2s-numeric-{len(ui_fields) + 1}"
+        while ("derived", name) in typed_refs or name in states:
+            name += "-generated"
+        typed_refs["derived", name] = t
+        ui_fields[name] = IRDerivedDecl(name, t, expr)
+        derived_by_name[name] = ui_fields[name]
+        return IRVarRefExpr("derived", name)
+
+    def project_style(key, expr, active):
+        if not has_numeric(expr):
+            return expr
+        if key in _LENGTH_PROPERTIES:
+            length = project_ui(expr, IRType.float(), active)
+            return IRBinaryExpr("*", length, IRLiteralExpr("1px", IRType.length()))
+        if key == "opacity":
+            return project_ui(expr, IRType.float(), active)
+        if key == "visible":
+            return project_ui(expr, IRType.bool(), active)
+        fail(f"floating-point UI projection is unsupported for style '{key}'")
+
+    def project_attribute(node, key, expr, active):
+        if not has_numeric(expr):
+            return expr
+        if key in ("checked", "checked_one_way", "disabled", "readonly"):
+            return project_ui(expr, IRType.bool(), active)
+        if key == "selected_index":
+            return project_ui(expr, IRType.int(), active)
+        if key == "value" and node.tag == "progress":
+            return project_ui(expr, IRType.float(), active)
+        if key == "src":
+            fail("floating-point UI projection cannot produce a native image source")
+        return project_ui(expr, IRType.string(), active, text=True)
+
+    def when_active(active, condition):
+        return condition if active is None else IRBinaryExpr("&&", active, condition)
+
+    def lower_ui(node, active=None):
+        if isinstance(node, IRNode):
+            return replace(
+                node, children=[lower_ui(child, active) for child in node.children],
+                dynamic_text=project_ui(node.dynamic_text, IRType.string(), active, text=True),
+                dynamic_classes=[(project_ui(test, IRType.bool(), active), names) for test, names in node.dynamic_classes],
+                conditional_styles=[(project_ui(test, IRType.bool(), active), rules) for test, rules in node.conditional_styles],
+                dynamic_styles={
+                    key: project_style(key, value, active)
+                    for key, value in node.dynamic_styles.items()
+                },
+                dynamic_attributes={
+                    key: project_attribute(node, key, value, active)
+                    for key, value in node.dynamic_attributes.items()
+                },
+            )
+        if isinstance(node, IRConditionalNode):
+            condition = project_ui(node.condition, IRType.bool(), active)
+            then = when_active(active, condition)
+            otherwise = when_active(active, IRUnaryExpr("!", condition))
+            return replace(node, condition=condition,
+                           then_children=[lower_ui(child, then) for child in node.then_children],
+                           else_children=[lower_ui(child, otherwise) for child in node.else_children])
+        if isinstance(node, IRRepeatNode):
+            if has_numeric((node.iterable, node.filter_condition, node.key_expr)):
+                fail("floating-point collection operations are outside the frontend Rust subset")
+            rows_present = IRBinaryExpr(">", IRCallExpr("len", [node.iterable]), IRLiteralExpr(0, IRType.int()))
+            nonempty = when_active(active, rows_present)
+            condition = project_ui(node.filter_condition, IRType.bool(), nonempty)
+            row_active = when_active(nonempty, condition) if condition is not None else nonempty
+            return replace(node, template=lower_ui(node.template, row_active), filter_condition=condition)
+        if isinstance(node, IRComponentInstance):
+            props = {p.name: p.value_type for comp in ir.components if comp.name == node.component_name for p in comp.props}
+            return replace(node, children=[lower_ui(child, active) for child in node.children],
+                           prop_bindings={key: project_ui(value, props[key], active) if key in props else value
+                                          for key, value in node.prop_bindings.items()})
+        return node
+
+    if frontend_numeric:
+        root = lower_ui(ir.root)
+        ir = replace(ir, root=root, derived=[*ir.derived, *ui_fields.values()])
+    if not collections and not reducers and not numeric_states and not has_numeric(ir.derived):
+        fail("slint-rust requires a materialized collection operation, useReducer, or hosted numeric computation in the exported root")
 
     def supported(t, seen=frozenset()):
         if t.kind in active_scalars:
@@ -299,8 +490,7 @@ def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
         fail("duplicate materialized collection declaration")
     dependencies: dict[str, CollectionDependencies] = {}
     criteria = set()
-    tracked_fields: dict[str, set[tuple[str, ...]]] = {name: set() for name in reducer_states}
-    fn_map = {fn.name: fn for fn in ir.functions}
+    tracked_fields: dict[str, set[tuple[str, ...]]] = {name: set() for name in domain_states}
 
     def collect_reads_in(items, location, *, allow_source=None):
         reads: set[tuple[str, str]] = set()
@@ -363,7 +553,7 @@ def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
                 fn = fn_map[val.callee]
                 sub_map = {}
                 for (pname, _), arg in zip(fn.params, val.args):
-                    if isinstance(arg, IRVarRefExpr) and arg.scope == "state" and arg.name in reducer_states and not arg.field_path:
+                    if isinstance(arg, IRVarRefExpr) and arg.scope == "state" and arg.name in domain_states and not arg.field_path:
                         uses = param_field_uses(fn.body, pname)
                         if uses:
                             sub_map[pname] = arg.name
@@ -389,14 +579,14 @@ def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
                 if allow_source is not None and ref == allow_source:
                     reads.add((ref.scope, ref.name))
                     if ref.scope == "state":
-                        if ref.name in reducer_states and ref.field_path and _valid_struct_field(ref.name, ref.field_path[0]):
+                        if ref.name in domain_states and ref.field_path and _valid_struct_field(ref.name, ref.field_path[0]):
                             prefix = ref.field_path[:1]
                             read_paths.add((ref.name, prefix))
                             tracked_fields[ref.name].add(prefix)
                         else:
                             read_paths.add((ref.name, ()))
                     return
-                if ref.scope == "state" and ref.name in reducer_states:
+                if ref.scope == "state" and ref.name in domain_states:
                     reads.add((ref.scope, ref.name))
                     if ref.field_path and _valid_struct_field(ref.name, ref.field_path[0]):
                         prefix = ref.field_path[:1]
@@ -519,21 +709,46 @@ def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
     # collection pipelines, exact JS trim, UTF-16 length, or reading derived lists).
     hosted_derived: list[HostedDerived] = []
     hosted_derived_names: set[str] = set()
-    derived_by_name = {d.name: d for d in ir.derived}
+    derived_by_name.update((d.name, d) for d in ir.derived)
+    hosting = set()
+    pending = set()
+
+    def host_derived(d):
+        if d.name in hosted_derived_names:
+            return
+        if d.name in hosting:
+            fail(f"circular Rust derived dependency involving '{d.name}'")
+        hosting.add(d.name)
+        if frontend_numeric:
+            for ref in walk(d.expression):
+                if isinstance(ref, IRVarRefExpr) and ref.scope == "derived" and ref.name in derived_by_name:
+                    host_derived(derived_by_name[ref.name])
+        if not supported(d.value_type):
+            fail(f"Rust derived value '{d.name}' uses unsupported type '{d.value_type}'")
+        reads, read_paths = collect_reads_in(d.expression, span)
+        deps_obj = CollectionDependencies(
+            tuple(name for name in states if ("state", name) in reads),
+            tuple(name for name in known if ("derived", name) in reads),
+            tuple(sorted(read_paths)),
+        )
+        hosted_derived.append(HostedDerived(d.name, d.value_type, d.expression, deps_obj, span))
+        hosted_derived_names.add(d.name)
+        known[d.name] = d.value_type
+        hosting.remove(d.name)
+
+    if frontend_numeric:
+        for ref in walk(ir.root):
+            if isinstance(ref, (IRSetStateAction, IRSetFieldAction)) and (
+                state_writes(ref) & numeric_states or has_numeric(ref)
+            ):
+                pending.update(item.name for item in walk(ref)
+                               if isinstance(item, IRVarRefExpr) and item.scope == "derived")
+
     for d in ir.derived:
         reject_int64_boundary(d.value_type, f"derived value '{d.name}'")
-        if _needs_rust_eval(d.expression, fn_map, set(known) | hosted_derived_names, set(), int64_states):
-            if not supported(d.value_type):
-                fail(f"Rust derived value '{d.name}' uses unsupported type '{d.value_type}'")
-            reads, read_paths = collect_reads_in(d.expression, span)
-            deps_obj = CollectionDependencies(
-                tuple(name for name in states if ("state", name) in reads),
-                tuple(name for name in [*known, *hosted_derived_names] if ("derived", name) in reads),
-                tuple(sorted(read_paths)),
-            )
-            hosted_derived.append(HostedDerived(d.name, d.value_type, d.expression, deps_obj, span))
-            hosted_derived_names.add(d.name)
-            known[d.name] = d.value_type
+        if d.name in pending or _needs_rust_eval(d.expression, fn_map, set(known), set(), int64_states,
+                                                 numeric if frontend_numeric else None):
+            host_derived(d)
 
     # Validate collection DAG order.
     by_name = {c.name: c for c in collections}
@@ -557,7 +772,7 @@ def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
     for collection in collections:
         visit(collection.name)
 
-    owned = sources | criteria | reducer_states
+    owned = sources | criteria | domain_states
     for name in states:
         if name not in owned:
             continue
@@ -614,8 +829,6 @@ def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
                 if t is not None and t.kind == "list":
                     return t.element_type, is_rust
         return None
-
-    const_by_name = {c.name: c for c in ir.constants}
 
     def _expr_reads_hosted_float(
         expr: Any,
@@ -736,6 +949,8 @@ def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
                 actions = raw_handler.actions if is_cb_handler else raw_handler
                 writes = state_writes(actions)
                 if not writes & owned:
+                    if has_numeric(actions):
+                        fail("floating-point action requires Rust-owned state", location)
                     continue
                 scratch = {name for name in writes - owned if name in states and states[name].visibility == "private"}
                 if writes - owned - scratch:
@@ -803,6 +1018,8 @@ def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
                             arguments[key] = (cap_ref, IRType.int(), item)
                             ref_rewrites[key] = cap_ref
                         continue
+                    if frontend_numeric and item.scope == "derived" and item.name in hosted_derived_names:
+                        continue
                     if item.scope in {"derived", "prop"}:
                         fail(f"Rust transaction cannot capture {item.scope} value '{item.name}'", location)
                     if item.scope == "event":
@@ -824,6 +1041,13 @@ def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
                                 reject_int64_boundary(ev_t, f"component '{node.component_name}' callback '{event}' parameter '{item.name}'", location)
                             if ev_t is None or not supported(ev_t):
                                 fail(f"unsupported callback event parameter '{item.name}'", location)
+                            if frontend_numeric and contains_float(ev_t):
+                                fail(
+                                    f"Rust transaction cannot receive Slint f32 callback parameter '{item.name}' "
+                                    f"from component '{node.component_name}'; pass a lossless integer, "
+                                    "string, or identifier instead",
+                                    location,
+                                )
                             if contains_float(ev_t) and any(_expr_reads_hosted_float(v, loop_env, tainted_slint_frozen) for v in node.prop_bindings.values()):
                                 fail(
                                     f"Rust transaction cannot receive lossy Slint f32 callback parameter '{item.name}' from component '{node.component_name}' fed by Rust f64 state",
@@ -872,7 +1096,7 @@ def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
     attachment_callback = fresh("w2s-bridge-attached")
     published_states = [
         s for s in ir.state
-        if (s.name in criteria or s.name in reducer_states) and not contains_int64(s.value_type)
+        if (s.name in criteria or s.name in domain_states) and not contains_int64(s.value_type)
     ]
     scalar_fields = {s.name: f"value-{i}" for i, s in enumerate(published_states)}
     collection_fields = {}
@@ -989,7 +1213,21 @@ def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
             reject_int64_boundary(pt, f"Slint function '{fn.name}' parameter")
         reject_int64_boundary(fn.return_type, f"Slint function '{fn.name}' return")
     slint_structs = [s for s in ir.structs if not contains_int64(IRType.struct_ref(s.name))]
-    slint_constants = [c for c in ir.constants if c.name not in int64_consts]
+    slint_constants = [c for c in ir.constants if c.name not in int64_consts and not has_numeric(c.value)]
+    if frontend_numeric:
+        for component in ir.components:
+            scope_types = {
+                **{("state", d.name): d.value_type for d in component.state},
+                **{("derived", d.name): d.value_type for d in component.derived},
+                **{("const", d.name): d.value_type for d in component.constants},
+                **{("prop", d.name): d.value_type for d in component.props},
+            }
+            if any(contains_float(t) for t in scope_types.values()) or has_numeric(
+                (component.root, component.state, component.derived, component.functions, component.constants)
+            ):
+                fail(f"floating-point logic inside component '{component.name}' requires a root Rust computation")
+        if has_numeric((props, state, derived, functions, lifecycle)):
+            fail("floating-point logic cannot execute on a Slint f32 projection")
     slint = replace(
         ir, root=root, state=state, functions=functions, collection_derivations=[], reducers=[],
         structs=[*slint_structs, snapshot],
