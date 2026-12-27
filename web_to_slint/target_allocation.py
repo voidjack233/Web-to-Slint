@@ -86,7 +86,14 @@ class TargetPlan:
         return self.collections[0]
 
 
-SCALARS = {"bool", "int", "string"}
+SCALARS = {"bool", "int", "float", "string"}
+
+_RUST_NUMERIC_BUILTINS = frozenset({
+    "int64.from_int", "int64.to_string", "int64.to_float", "int64.to_int",
+    "math.trunc", "math.pow", "math.sqrt", "math.sign",
+    "math.is_nan", "math.is_finite", "math.is_integer", "math.is_safe_integer",
+    "bool.from_float",
+})
 
 
 def walk(value):
@@ -129,16 +136,30 @@ def _resolve_field_path_type(base_type: IRType, path: tuple[str, ...], schemas: 
     return cur
 
 
-def _needs_rust_eval(expr, fn_map: dict[str, Any], rust_derived: set[str], seen_fns: set[str]) -> bool:
+def _needs_rust_eval(
+    expr,
+    fn_map: dict[str, Any],
+    rust_derived: set[str],
+    seen_fns: set[str],
+    int64_states: frozenset[str] = frozenset(),
+) -> bool:
     for item in walk(expr):
         if isinstance(item, (IRCollectionExpr, IRListConcatExpr)):
             return True
+        if isinstance(item, IRBinaryExpr) and item.op == "**":
+            return True
+        if isinstance(item, IRVarRefExpr) and item.scope == "state" and item.name in int64_states:
+            return True
         if isinstance(item, IRCallExpr):
-            if item.callee in ("str.trim", "str.utf16_len", "str.replace_all") or item.callee in BUILTIN_CAPABILITIES:
+            if (
+                item.callee in ("str.trim", "str.utf16_len", "str.replace_all")
+                or item.callee in _RUST_NUMERIC_BUILTINS
+                or item.callee in BUILTIN_CAPABILITIES
+            ):
                 return True
             if item.callee in fn_map and item.callee not in seen_fns:
                 seen_fns.add(item.callee)
-                if _needs_rust_eval(fn_map[item.callee].body, fn_map, rust_derived, seen_fns):
+                if _needs_rust_eval(fn_map[item.callee].body, fn_map, rust_derived, seen_fns, int64_states):
                     return True
         if isinstance(item, IRVarRefExpr) and item.scope == "derived" and item.name in rust_derived:
             return True
@@ -166,7 +187,8 @@ def _replace_refs(value: Any, mapping: dict[tuple[str, str, tuple[str, ...]], IR
     return value
 
 
-def allocate_targets(ir: IRDocument) -> TargetPlan:
+def allocate_targets(ir: IRDocument, *, allow_float: bool = True) -> TargetPlan:
+    active_scalars = SCALARS if allow_float else (SCALARS - {"float"})
     problems = [d for d in ir.diagnostics if d.level == "warning"]
     if problems:
         raise TargetError(problems)
@@ -194,8 +216,23 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
         if isinstance(c.source, IRVarRefExpr) and c.source.scope == "state" and c.source.name not in reducer_states
     )
 
+    def contains_kind(t, target_kind: str, seen=frozenset()):
+        if t.kind == target_kind:
+            return True
+        if t.kind in ("list", "nullable") and t.element_type is not None:
+            return contains_kind(t.element_type, target_kind, seen)
+        if t.kind == "struct" and t.struct_name in schemas and t.struct_name not in seen:
+            return any(contains_kind(f.field_type, target_kind, seen | {t.struct_name}) for f in schemas[t.struct_name].fields)
+        return False
+
+    def contains_int64(t):
+        return contains_kind(t, "int64")
+
+    def contains_float(t):
+        return contains_kind(t, "float")
+
     def supported(t, seen=frozenset()):
-        if t.kind in SCALARS:
+        if t.kind in active_scalars:
             return True
         if t.kind in ("list", "nullable") and t.element_type is not None:
             return supported(t.element_type, seen)
@@ -205,11 +242,57 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
             and all(supported(f.field_type, seen | {t.struct_name}) for f in schemas[t.struct_name].fields)
         )
 
+    def rust_supported(t, seen=frozenset()):
+        if t.kind in active_scalars or t.kind == "int64":
+            return True
+        if t.kind in ("list", "nullable") and t.element_type is not None:
+            return rust_supported(t.element_type, seen)
+        return (
+            t.kind == "struct" and t.struct_name in schemas and t.struct_name not in seen
+            and bool(schemas[t.struct_name].fields)
+            and all(rust_supported(f.field_type, seen | {t.struct_name}) for f in schemas[t.struct_name].fields)
+        )
+
+    def reject_int64_boundary(t, context_desc: str, location=None):
+        if contains_int64(t):
+            fail(f"internal int64 type cannot be exposed directly to Slint ({context_desc}); convert explicitly in Rust", location)
+
     for r_decl in reducers:
         if r_decl.state_name not in states:
             fail(f"reducer state '{r_decl.state_name}' is missing", r_decl.span)
-        if not supported(states[r_decl.state_name].value_type):
+        if not rust_supported(states[r_decl.state_name].value_type):
             fail(f"Rust reducer state '{r_decl.state_name}' uses unsupported type '{states[r_decl.state_name].value_type}'", r_decl.span)
+
+    int64_states = frozenset(name for name in reducer_states if contains_int64(states[name].value_type))
+    int64_consts = frozenset(c.name for c in ir.constants if contains_int64(c.value_type))
+    for st in ir.state:
+        if st.name not in reducer_states:
+            reject_int64_boundary(st.value_type, f"Slint state '{st.name}'")
+    for prop in ir.props:
+        reject_int64_boundary(prop.value_type, f"prop '{prop.name}'")
+    for cb in ir.callbacks:
+        for pt in cb.param_types:
+            reject_int64_boundary(pt, f"callback '{cb.name}' parameter")
+        if cb.return_type is not None:
+            reject_int64_boundary(cb.return_type, f"callback '{cb.name}' return")
+    for comp in ir.components:
+        for prop in comp.props:
+            reject_int64_boundary(prop.value_type, f"component '{comp.name}' prop '{prop.name}'")
+        for st in comp.state:
+            reject_int64_boundary(st.value_type, f"component '{comp.name}' state '{st.name}'")
+        for dv in comp.derived:
+            reject_int64_boundary(dv.value_type, f"component '{comp.name}' derived '{dv.name}'")
+        for cst in comp.constants:
+            reject_int64_boundary(cst.value_type, f"component '{comp.name}' constant '{cst.name}'")
+        for fn in comp.functions:
+            for _, pt in fn.params:
+                reject_int64_boundary(pt, f"component '{comp.name}' function '{fn.name}' parameter")
+            reject_int64_boundary(fn.return_type, f"component '{comp.name}' function '{fn.name}' return")
+        for cb in comp.callbacks:
+            for pt in cb.param_types:
+                reject_int64_boundary(pt, f"component '{comp.name}' callback '{cb.name}' parameter")
+            if cb.return_type is not None:
+                reject_int64_boundary(cb.return_type, f"component '{comp.name}' callback '{cb.name}' return")
 
     known = {c.name: c.value_type for c in collections}
     if len(known) != len(collections):
@@ -367,14 +450,16 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
         for stage in collection.stages:
             value_type = stage.output_type
             payload = value_type.element_type if value_type.kind in ("list", "nullable") else value_type
+            reject_int64_boundary(stage.input_type, f"collection '{collection.name}' input", location)
+            reject_int64_boundary(payload, f"collection '{collection.name}' output", location)
             if not supported(stage.input_type) or not supported(payload):
-                fail("Rust collections require dense bool, int, string, or supported structured values", location)
+                fail("Rust collections require dense bool, int, float, string, or supported structured values", location)
         reads, read_paths = collect_reads_in((source, collection.stages), location, allow_source=source)
         if collection.dependencies is not None:
             deps: set[tuple[str, str]] = set()
             dep_paths: set[tuple[str, tuple[str, ...]]] = set()
             for dependency in collection.dependencies:
-                if isinstance(dependency, IRLiteralExpr) and dependency.value_type.kind in SCALARS:
+                if isinstance(dependency, IRLiteralExpr) and dependency.value_type.kind in active_scalars:
                     continue
                 if isinstance(dependency, IRVarRefExpr):
                     if dependency.scope == "state" and dependency.name in states:
@@ -394,7 +479,7 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
                                 dep_paths.add((dependency.name, ()))
                             continue
                         if not dependency.field_path:
-                            if states[dependency.name].value_type.kind in SCALARS:
+                            if states[dependency.name].value_type.kind in active_scalars:
                                 criteria.add(dependency.name)
                             elif dependency.name not in sources:
                                 fail("collection useMemo cannot depend on an unrelated collection", location)
@@ -436,7 +521,8 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
     hosted_derived_names: set[str] = set()
     derived_by_name = {d.name: d for d in ir.derived}
     for d in ir.derived:
-        if _needs_rust_eval(d.expression, fn_map, set(known) | hosted_derived_names, set()):
+        reject_int64_boundary(d.value_type, f"derived value '{d.name}'")
+        if _needs_rust_eval(d.expression, fn_map, set(known) | hosted_derived_names, set(), int64_states):
             if not supported(d.value_type):
                 fail(f"Rust derived value '{d.name}' uses unsupported type '{d.value_type}'")
             reads, read_paths = collect_reads_in(d.expression, span)
@@ -508,30 +594,138 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
     event_nodes: list[tuple[dict, str, EventPort, bool]] = []
     hosted_scratch = set()
 
-    def _infer_iterable_elem_type(iterable: IRExpr, loop_env: dict[str, IRType]) -> IRType | None:
+    def _infer_iterable_elem_type(iterable: IRExpr, loop_env: dict[str, tuple[IRType, bool]]) -> tuple[IRType, bool] | None:
         if isinstance(iterable, IRVarRefExpr):
             if iterable.scope == "state" and iterable.name in states:
                 t = _resolve_field_path_type(states[iterable.name].value_type, iterable.field_path, schemas)
-                return t.element_type if t is not None and t.kind == "list" else None
+                if t is not None and t.kind == "list":
+                    return t.element_type, iterable.name in owned
             if iterable.scope == "derived" and iterable.name in known:
                 t = _resolve_field_path_type(known[iterable.name], iterable.field_path, schemas)
-                return t.element_type if t is not None and t.kind == "list" else None
+                if t is not None and t.kind == "list":
+                    return t.element_type, True
             if iterable.scope == "derived" and iterable.name in derived_by_name:
                 t = _resolve_field_path_type(derived_by_name[iterable.name].value_type, iterable.field_path, schemas)
-                return t.element_type if t is not None and t.kind == "list" else None
+                if t is not None and t.kind == "list":
+                    return t.element_type, reads_hosted(derived_by_name[iterable.name].expression, set())
             if iterable.scope == "loop_item" and iterable.name in loop_env:
-                t = _resolve_field_path_type(loop_env[iterable.name], iterable.field_path, schemas)
-                return t.element_type if t is not None and t.kind == "list" else None
+                base_t, is_rust = loop_env[iterable.name]
+                t = _resolve_field_path_type(base_t, iterable.field_path, schemas)
+                if t is not None and t.kind == "list":
+                    return t.element_type, is_rust
         return None
 
-    def _collect_event_sites(node: Any, loop_env: dict[str, IRType]):
+    const_by_name = {c.name: c for c in ir.constants}
+
+    def _expr_reads_hosted_float(
+        expr: Any,
+        loop_env: dict[str, tuple[IRType, bool]],
+        tainted_slint_states: frozenset[str] = frozenset(),
+        seen: frozenset[str] = frozenset(),
+    ) -> bool:
+        def _visit(node: Any, field_suffix: tuple[str, ...] = ()) -> bool:
+            if isinstance(node, IRFieldAccessExpr):
+                return _visit(node.target, (node.field, *field_suffix))
+            if isinstance(node, IRVarRefExpr):
+                full_path = (*node.field_path, *field_suffix)
+                if node.scope == "state" and (node.name in owned or node.name in tainted_slint_states):
+                    t = _resolve_field_path_type(states[node.name].value_type, full_path, schemas)
+                    return t is not None and contains_float(t)
+                if node.scope == "derived" and node.name in known:
+                    t = _resolve_field_path_type(known[node.name], full_path, schemas)
+                    return t is not None and contains_float(t)
+                if node.scope == "derived" and node.name in derived_by_name and node.name not in seen:
+                    d_decl = derived_by_name[node.name]
+                    t = _resolve_field_path_type(d_decl.value_type, full_path, schemas)
+                    if t is not None and contains_float(t):
+                        return _expr_reads_hosted_float(d_decl.expression, {}, tainted_slint_states, seen | {node.name})
+                    return False
+                if node.scope == "loop_item" and node.name in loop_env:
+                    base_t, is_rust = loop_env[node.name]
+                    if is_rust:
+                        t = _resolve_field_path_type(base_t, full_path, schemas)
+                        return t is not None and contains_float(t)
+                    return False
+                if node.scope == "const" and node.name in const_by_name and node.name not in seen:
+                    return _expr_reads_hosted_float(const_by_name[node.name].value, {}, tainted_slint_states, seen | {node.name})
+                return False
+            if isinstance(node, dict):
+                return any(_visit(ch) for ch in node.values())
+            if isinstance(node, (list, tuple)):
+                return any(_visit(ch) for ch in node)
+            if is_dataclass(node) and not isinstance(node, (IRType, Diagnostic, SourceSpan)):
+                return any(_visit(getattr(node, f.name)) for f in fields(node))
+            return False
+
+        return _visit(expr)
+
+    # Fixed-point taint pass for Slint-owned float states assigned from Rust f64 projections.
+    tainted_slint_states: set[str] = set()
+    _taint_changed = True
+    while _taint_changed:
+        _taint_changed = False
+        frozen_taint = frozenset(tainted_slint_states)
+        for st in ir.state:
+            if st.name not in owned and st.name not in tainted_slint_states and contains_float(st.value_type):
+                if _expr_reads_hosted_float(st.initial_value, {}, frozen_taint):
+                    tainted_slint_states.add(st.name)
+                    _taint_changed = True
+
+        def _scan_slint_writes(node: Any, loop_env: dict[str, tuple[IRType, bool]]) -> None:
+            nonlocal _taint_changed
+            if isinstance(node, IRRepeatNode):
+                info = _infer_iterable_elem_type(node.iterable, loop_env)
+                inner_env = dict(loop_env)
+                if info is not None:
+                    inner_env[node.item_name] = info
+                if node.index_name:
+                    inner_env[node.index_name] = (IRType.int(), False)
+                _scan_slint_writes(node.template, inner_env)
+                return
+            if isinstance(node, (IRNode, IRComponentInstance)):
+                handlers = node.events if isinstance(node, IRNode) else node.event_handlers
+                for raw_handler in handlers.values():
+                    actions = raw_handler.actions if isinstance(raw_handler, IRCallbackHandler) else raw_handler
+                    if state_writes(actions) & owned:
+                        continue
+                    for act in walk(actions):
+                        if isinstance(act, IRSetStateAction):
+                            target_nm = act.state_name
+                        elif isinstance(act, IRSetFieldAction):
+                            target_nm = _target_state(act.target)
+                        else:
+                            continue
+                        if (
+                            target_nm is not None
+                            and target_nm in states
+                            and target_nm not in owned
+                            and target_nm not in tainted_slint_states
+                            and contains_float(states[target_nm].value_type)
+                            and _expr_reads_hosted_float(act.value, loop_env, frozenset(tainted_slint_states))
+                        ):
+                            tainted_slint_states.add(target_nm)
+                            _taint_changed = True
+            if isinstance(node, dict):
+                for ch in node.values():
+                    _scan_slint_writes(ch, loop_env)
+            elif isinstance(node, (list, tuple)):
+                for ch in node:
+                    _scan_slint_writes(ch, loop_env)
+            elif is_dataclass(node) and not isinstance(node, (IRType, Diagnostic, SourceSpan)):
+                for f in fields(node):
+                    _scan_slint_writes(getattr(node, f.name), loop_env)
+
+        _scan_slint_writes(ir.root, {})
+    tainted_slint_frozen = frozenset(tainted_slint_states)
+
+    def _collect_event_sites(node: Any, loop_env: dict[str, tuple[IRType, bool]]):
         if isinstance(node, IRRepeatNode):
-            elem_t = _infer_iterable_elem_type(node.iterable, loop_env)
+            info = _infer_iterable_elem_type(node.iterable, loop_env)
             inner_env = dict(loop_env)
-            if elem_t is not None:
-                inner_env[node.item_name] = elem_t
+            if info is not None:
+                inner_env[node.item_name] = info
             if node.index_name:
-                inner_env[node.index_name] = IRType.int()
+                inner_env[node.index_name] = (IRType.int(), False)
             _collect_event_sites(node.template, inner_env)
             return
         if isinstance(node, (IRNode, IRComponentInstance)):
@@ -569,6 +763,11 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
                             fail(f"Rust transaction reads unresolved state '{item.name}'", location)
                         if not supported(states[item.name].value_type):
                             fail(f"Rust transaction reads independent Slint state '{item.name}'", location)
+                        if item.name in tainted_slint_frozen and contains_float(states[item.name].value_type):
+                            fail(
+                                f"Rust transaction cannot read Slint state '{item.name}' tainted by a lossy f32 projection of Rust f64 state",
+                                location,
+                            )
                         key = ("state", item.name, ())
                         if key not in arguments:
                             cap_name = f"cap_state_{len(arguments)}"
@@ -577,12 +776,18 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
                             ref_rewrites[key] = cap_ref
                         continue
                     if item.scope == "loop_item":
-                        elem_t = loop_env.get(item.name)
-                        if elem_t is None:
+                        entry = loop_env.get(item.name)
+                        if entry is None:
                             fail(f"Rust transaction cannot capture loop_item value '{item.name}'", location)
+                        elem_t, is_rust_backed = entry
                         field_t = _resolve_field_path_type(elem_t, item.field_path, schemas) if item.field_path else elem_t
                         if field_t is None or not supported(field_t):
                             fail(f"Rust transaction cannot capture loop_item value '{item.name}'", location)
+                        if is_rust_backed and contains_float(field_t):
+                            fail(
+                                f"Rust transaction cannot capture lossy Slint f32 projection of loop item '{item.name}' into authoritative Rust f64 state; pass an identifier or index instead",
+                                location,
+                            )
                         key = ("loop_item", item.name, item.field_path)
                         if key not in arguments:
                             cap_name = f"cap_item_{len(arguments)}"
@@ -615,8 +820,15 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
                             arguments[key] = (item, ev_t, item)
                         else:
                             ev_t = cb_param_map.get(item.name)
+                            if ev_t is not None:
+                                reject_int64_boundary(ev_t, f"component '{node.component_name}' callback '{event}' parameter '{item.name}'", location)
                             if ev_t is None or not supported(ev_t):
                                 fail(f"unsupported callback event parameter '{item.name}'", location)
+                            if contains_float(ev_t) and any(_expr_reads_hosted_float(v, loop_env, tainted_slint_frozen) for v in node.prop_bindings.values()):
+                                fail(
+                                    f"Rust transaction cannot receive lossy Slint f32 callback parameter '{item.name}' from component '{node.component_name}' fed by Rust f64 state",
+                                    location,
+                                )
                             key = ("event", item.name, ())
                             if key not in arguments:
                                 base_ref = IRVarRefExpr("event", item.name)
@@ -658,7 +870,10 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
     snapshot_name = fresh("W2sSnapshot")
     snapshot_property = fresh("w2s-snapshot")
     attachment_callback = fresh("w2s-bridge-attached")
-    published_states = [s for s in ir.state if s.name in criteria or s.name in reducer_states]
+    published_states = [
+        s for s in ir.state
+        if (s.name in criteria or s.name in reducer_states) and not contains_int64(s.value_type)
+    ]
     scalar_fields = {s.name: f"value-{i}" for i, s in enumerate(published_states)}
     collection_fields = {}
     model_index = scan_index = 0
@@ -739,6 +954,10 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
         if isinstance(value, IRVarRefExpr):
             if value.scope == "state" and value.name in scalar_fields:
                 return IRVarRefExpr("prop", snapshot_property, (scalar_fields[value.name], *value.field_path))
+            if value.scope == "state" and value.name in int64_states:
+                fail(f"internal int64 state '{value.name}' cannot be exposed directly to Slint; convert explicitly in Rust")
+            if value.scope == "const" and value.name in int64_consts:
+                fail(f"internal int64 constant '{value.name}' cannot be exposed directly to Slint; convert explicitly in Rust")
             if value.scope == "state" and value.name in sources | hosted_scratch:
                 fail(f"Rust state '{value.name}' escapes its owning transaction or projection")
             if value.scope == "derived" and value.name in collection_fields and known[value.name].kind == "list":
@@ -765,9 +984,16 @@ def allocate_targets(ir: IRDocument) -> TargetPlan:
     # Drop pure functions reachable only from Rust. The original declarations stay in
     # the semantic document and are emitted by the Rust generator when needed.
     functions = rewrite(reachable_functions(ir.functions, (props, state, derived, root, lifecycle)))
+    for fn in functions:
+        for _, pt in fn.params:
+            reject_int64_boundary(pt, f"Slint function '{fn.name}' parameter")
+        reject_int64_boundary(fn.return_type, f"Slint function '{fn.name}' return")
+    slint_structs = [s for s in ir.structs if not contains_int64(IRType.struct_ref(s.name))]
+    slint_constants = [c for c in ir.constants if c.name not in int64_consts]
     slint = replace(
         ir, root=root, state=state, functions=functions, collection_derivations=[], reducers=[],
-        structs=[*ir.structs, snapshot],
+        structs=[*slint_structs, snapshot],
+        constants=slint_constants,
         props=[*props, IRPropDecl(snapshot_property, IRType.struct_ref(snapshot_name),
                                  IRStructLiteralExpr(snapshot_name, {
                                      "ready": ready,

@@ -19,7 +19,12 @@ class Name:
 
 @dataclass(frozen=True)
 class Literal:
-    value: str | int | bool
+    value: str | int | float | bool
+
+
+@dataclass(frozen=True)
+class Int64Literal:
+    value: int
 
 
 @dataclass(frozen=True)
@@ -51,6 +56,12 @@ class Method:
 class Unary:
     operator: str
     operand: Expr
+
+
+@dataclass(frozen=True)
+class Cast:
+    value: Expr
+    target: Type
 
 
 @dataclass(frozen=True)
@@ -101,7 +112,7 @@ class Block:
     tail: Expr | None = None
 
 
-Expr = Name | Literal | Field | Index | Call | Method | Unary | Binary | Choose | StructValue | Vector | TupleValue | Try | Closure | Block
+Expr = Name | Literal | Int64Literal | Field | Index | Call | Method | Unary | Cast | Binary | Choose | StructValue | Vector | TupleValue | Try | Closure | Block
 
 
 @dataclass(frozen=True)
@@ -216,6 +227,13 @@ class Enum:
 
 
 @dataclass(frozen=True)
+class Trait:
+    name: str
+    signatures: tuple[str, ...]
+    visibility: str = ""
+
+
+@dataclass(frozen=True)
 class Module:
-    items: tuple[Function | Struct | Enum | Impl | TypeAlias | Constant, ...]
+    items: tuple[Function | Struct | Enum | Trait | Impl | TypeAlias | Constant, ...]
     imports: tuple[str, ...] = ()

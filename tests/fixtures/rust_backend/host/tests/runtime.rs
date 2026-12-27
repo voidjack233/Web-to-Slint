@@ -989,3 +989,268 @@ mod cap_env {
         }
     }
 }
+
+mod num_backend {
+    use super::*;
+
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/num_backend.rs"));
+    }
+
+    #[path = "../../num_backend/rust/mod.rs"]
+    mod generated;
+
+    fn click(app: &ui::App, label: &str) {
+        ElementHandle::find_by_accessible_label(app, label)
+            .next()
+            .unwrap_or_else(|| panic!("no native element labelled {label:?}"))
+            .mock_single_click(PointerEventButton::Left);
+        mock_elapsed_time(Duration::ZERO);
+    }
+
+    #[test]
+    fn numeric_backend_runtime_semantics_rollbacks_and_bridge() {
+        i_slint_backend_testing::init_no_event_loop();
+        let app = ui::App::new().unwrap();
+        generated::attach(&app).unwrap();
+        app.window().set_size(PhysicalSize::new(800, 600));
+        app.show().unwrap();
+
+        let s0 = app.get_w2s_snapshot();
+        assert!(s0.ready);
+        assert_eq!(s0.value_0.tag, "init");
+        assert_eq!(s0.derived_1, "1700000000000");
+        assert_eq!(s0.derived_2, 1_700_000_000_000.0_f64 as f32);
+
+        // Backward numeric promotion: (2_000_000_000 + 2_000_000_000) / 2 == 2_000_000_000.0 (no i32 overflow).
+        click(&app, "Avg big");
+        let s1 = app.get_w2s_snapshot();
+        assert_eq!(s1.value_0.tag, "2000000000");
+        assert_eq!(s1.value_0.score, 2_000_000_000.0_f32);
+
+        // Pure i32 overflow still rejects and rolls back the entire draft.
+        click(&app, "I32 overflow");
+        let s_err = app.get_w2s_snapshot();
+        assert_eq!(s_err.value_0.tag, "2000000000");
+        assert_eq!(s_err.value_0.count, 0);
+
+        // Precision: 0.1 + 0.2 formatted in Rust f64 matches JS, while Slint receives f32 projection.
+        click(&app, "Sum 0.1+0.2");
+        let s_sum = app.get_w2s_snapshot();
+        assert_eq!(s_sum.value_0.tag, "0.30000000000000004");
+        assert_eq!(s_sum.value_0.score, (0.1_f64 + 0.2_f64) as f32);
+
+        // 0.0 / 0.0 => NaN formatted as "NaN".
+        click(&app, "Set NaN");
+        let s_nan = app.get_w2s_snapshot();
+        assert_eq!(s_nan.value_0.tag, "NaN");
+        assert!(s_nan.value_0.score.is_nan());
+
+        // 1.0 / -0.0 => -Infinity formatted as "-Infinity".
+        click(&app, "Neg zero div");
+        let s_ninf = app.get_w2s_snapshot();
+        assert_eq!(s_ninf.value_0.tag, "-Infinity");
+        assert_eq!(s_ninf.value_0.score, f32::NEG_INFINITY);
+
+        // Rounding, remainder, pow, min(NaN), max(+0,-0), sign(-0), bool.from_float(NaN), isSafeInteger.
+        click(&app, "Math edge");
+        let s_math = app.get_w2s_snapshot();
+        assert_eq!(s_math.value_0.tag, "-1|0|-1.5|NaN|1|NaN|0|0|false|true");
+        assert_eq!(s_math.value_0.score, 0.0_f32);
+
+        // Internal int64 timestamp updates cleanly and projects exact string into Slint.
+        click(&app, "Add day");
+        assert_eq!(app.get_w2s_snapshot().derived_1, "1700086400000");
+
+        // int64.to_float rejects values above MAX_SAFE_INTEGER and rolls back cleanly.
+        click(&app, "Ts unsafe");
+        assert_eq!(app.get_w2s_snapshot().derived_1, "1700086400000");
+
+        // int64.to_int rejects timestamp exceeding i32 range and rolls back cleanly.
+        click(&app, "Ts to i32");
+        assert_eq!(app.get_w2s_snapshot().value_0.count, 0);
+
+        // Independent Slint UI float state crosses ingress via lossless f64::from.
+        click(&app, "Add ui step");
+        assert_eq!(app.get_w2s_snapshot().value_0.tag, "0.5");
+        assert_eq!(app.get_w2s_snapshot().value_0.score, 0.5_f32);
+
+        // Local float binding and function boundary backward promotion (no i32 overflow).
+        click(&app, "Fn promote");
+        assert_eq!(app.get_w2s_snapshot().value_0.tag, "4000000000");
+        assert_eq!(app.get_w2s_snapshot().value_0.score, 8_000_000_000.0_f32);
+        // Strictly Rust-internal Audit struct timestamp is projected cleanly as string.
+        assert_eq!(app.get_w2s_snapshot().derived_3, "1700000000000");
+    }
+
+    #[allow(dead_code)]
+    mod logic_check {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/num_backend/rust/logic.rs"));
+
+        #[test]
+        fn float_to_string_matches_node_v22_oracle() {
+            let values: Vec<(&str, f64)> = vec![
+                ("0", 0.0),
+                ("-0", -0.0),
+                ("NaN", f64::NAN),
+                ("Infinity", f64::INFINITY),
+                ("-Infinity", f64::NEG_INFINITY),
+                ("1", 1.0),
+                ("-1", -1.0),
+                ("0.1", 0.1),
+                ("0.2", 0.2),
+                ("0.1+0.2", 0.1 + 0.2),
+                ("0.5", 0.5),
+                ("-0.5", -0.5),
+                ("1.5", 1.5),
+                ("-1.5", -1.5),
+                ("1e-5", 1e-5),
+                ("1e-6", 1e-6),
+                ("below-1e-6", 9.999999999999997e-7),
+                ("1e-7", 1e-7),
+                ("1.23e-7", 1.23e-7),
+                ("5e-324", 5e-324),
+                ("1e20", 1e20),
+                ("below-1e21", 9.999999999999999e20),
+                ("1e21", 1e21),
+                ("1.5e21", 1.5e21),
+                ("max_safe", 9_007_199_254_740_991.0),
+                ("min_safe", -9_007_199_254_740_991.0),
+                ("max_val", f64::MAX),
+                ("ts", 1_700_000_000_000.0),
+            ];
+            let mut oracle = include_str!("num_float_oracle.txt").lines();
+            for (label, v) in values {
+                let line = oracle.next().expect("oracle line");
+                let (olabel, expected) = line.split_once('\t').expect("tab separated oracle");
+                assert_eq!(label, olabel);
+                assert_eq!(js_float_to_string(v), expected, "mismatch for {label}");
+            }
+            assert_eq!(oracle.next(), None);
+        }
+
+        #[test]
+        fn same_value_and_cache_eq_distinguish_nan_and_neg_zero() {
+            assert!(js_same_value_f64(f64::NAN, f64::NAN));
+            assert!(!js_same_value_f64(0.0, -0.0));
+            assert!(js_same_value_f64(-0.0, -0.0));
+            assert!(js_math_round(-0.5).is_sign_negative() && js_math_round(-0.5) == 0.0);
+            assert!(js_math_min(0.0, -0.0).is_sign_negative());
+            assert!(js_math_max(0.0, -0.0).is_sign_positive());
+            assert!(js_math_sign(-0.0).is_sign_negative() && js_math_sign(-0.0) == 0.0);
+
+            // NaN -> NaN is a no-op (Ok(None)); +0.0 -> -0.0 IS detected (Ok(Some(_))).
+            let mut state = State::new().unwrap();
+            let first_nan = state.dispatch_2().unwrap();
+            assert!(first_nan.is_some());
+            let second_nan = state.dispatch_2().unwrap();
+            assert!(second_nan.is_none(), "NaN -> NaN must not perpetually dirty state");
+
+            let mut zstate = State::new().unwrap();
+            assert!(zstate.dispatch_4().unwrap().is_some(), "+0.0 -> -0.0 must be detected");
+            assert!(zstate.dispatch_4().unwrap().is_none(), "-0.0 -> -0.0 must be a no-op");
+            assert!(zstate.dispatch_11().unwrap().is_some(), "-0.0 -> +0.0 must be detected");
+
+            // Nested W2sCacheEq across inner struct (Record4), Option<f64>, Nullable<f64>, and Vec<f64>.
+            let mk = |v: f64| Record3 {
+                field_0: Record4 { field_0: v },
+                field_1: Some(v),
+                field_2: Nullable::Value(v),
+                field_3: vec![v],
+            };
+            assert!(mk(f64::NAN).w2s_cache_eq(&mk(f64::NAN)));
+            assert!(!mk(0.0).w2s_cache_eq(&mk(-0.0)));
+            assert!(mk(-0.0).w2s_cache_eq(&mk(-0.0)));
+            assert!(!mk(0.0).w2s_cache_eq(&Record3 {
+                field_0: Record4 { field_0: 0.0 },
+                field_1: Some(0.0),
+                field_2: Nullable::Value(0.0),
+                field_3: vec![-0.0],
+            }));
+            assert!(!mk(0.0).w2s_cache_eq(&Record3 {
+                field_0: Record4 { field_0: 0.0 },
+                field_1: Some(-0.0),
+                field_2: Nullable::Value(0.0),
+                field_3: vec![0.0],
+            }));
+            assert!(!mk(0.0).w2s_cache_eq(&Record3 {
+                field_0: Record4 { field_0: 0.0 },
+                field_1: Some(0.0),
+                field_2: Nullable::Value(-0.0),
+                field_3: vec![0.0],
+            }));
+        }
+
+        #[test]
+        fn numeric_helpers_match_10k_node_v22_binary64_oracle() {
+            let canonical = |x: f64| -> u64 {
+                if x.is_nan() { 0x7ff8_0000_0000_0000 } else { x.to_bits() }
+            };
+            let rows: Vec<(u64, &str, u64, u64, u64, u64, u64, u64)> = include_str!("num_10k_oracle.txt")
+                .lines()
+                .map(|line| {
+                    let parts: Vec<&str> = line.split('|').collect();
+                    assert_eq!(parts.len(), 8);
+                    (
+                        u64::from_str_radix(parts[0], 16).unwrap(),
+                        parts[1],
+                        u64::from_str_radix(parts[2], 16).unwrap(),
+                        u64::from_str_radix(parts[3], 16).unwrap(),
+                        u64::from_str_radix(parts[4], 16).unwrap(),
+                        u64::from_str_radix(parts[5], 16).unwrap(),
+                        u64::from_str_radix(parts[6], 16).unwrap(),
+                        u64::from_str_radix(parts[7], 16).unwrap(),
+                    )
+                })
+                .collect();
+            assert_eq!(rows.len(), 10_000);
+
+            let mut str_diffs = 0usize;
+            let mut pow_ulp_diffs = 0usize;
+            for i in 0..rows.len() {
+                let (xb, n_str, n_round, n_sign, n_min, n_max, n_rem, n_pow) = rows[i];
+                let yb = rows[(i + 1) % rows.len()].0;
+                let x = f64::from_bits(xb);
+                let y = f64::from_bits(yb);
+
+                assert_eq!(canonical(js_math_round(x)), n_round, "round mismatch at 0x{xb:016x}");
+                assert_eq!(canonical(js_math_sign(x)), n_sign, "sign mismatch at 0x{xb:016x}");
+                assert_eq!(canonical(js_math_min(x, y)), n_min, "min mismatch at 0x{xb:016x}, 0x{yb:016x}");
+                assert_eq!(canonical(js_math_max(x, y)), n_max, "max mismatch at 0x{xb:016x}, 0x{yb:016x}");
+                assert_eq!(canonical(x % y), n_rem, "rem mismatch at 0x{xb:016x}, 0x{yb:016x}");
+
+                let r_pow = canonical(js_pow(x, y));
+                if r_pow != n_pow {
+                    let rf = f64::from_bits(r_pow);
+                    let nf = f64::from_bits(n_pow);
+                    assert!(
+                        rf.is_finite() && nf.is_finite() && rf.is_sign_negative() == nf.is_sign_negative(),
+                        "pow special/sign mismatch at 0x{xb:016x}, 0x{yb:016x}: rust=0x{r_pow:016x} node=0x{n_pow:016x}"
+                    );
+                    let ulp = r_pow.abs_diff(n_pow);
+                    assert!(ulp <= 1, "pow >1 ULP ({ulp}) at 0x{xb:016x}, 0x{yb:016x}");
+                    pow_ulp_diffs += 1;
+                }
+
+                let r_str = js_float_to_string(x);
+                if r_str != n_str {
+                    assert!(x.is_finite(), "non-finite str mismatch at 0x{xb:016x}: {r_str} vs {n_str}");
+                    assert_eq!(
+                        r_str.contains('e'),
+                        n_str.contains('e'),
+                        "sci-notation threshold mismatch at 0x{xb:016x}: {r_str} vs {n_str}"
+                    );
+                    assert_eq!(
+                        r_str.parse::<f64>().unwrap().to_bits(),
+                        x.to_bits(),
+                        "str did not round-trip at 0x{xb:016x}: {r_str}"
+                    );
+                    str_diffs += 1;
+                }
+            }
+            // Documented exact-midpoint tie-breaking differences (std::fmt vs ES262) and libm 1-ULP powf.
+            assert!(str_diffs <= 50, "unexpectedly high str midpoint diffs: {str_diffs}");
+            assert!(pow_ulp_diffs <= 100, "unexpectedly high pow 1-ULP diffs: {pow_ulp_diffs}");
+        }
+    }
+}

@@ -52,6 +52,10 @@ class BridgeLowerer:
         if t.kind == "struct":
             arg = value if borrowed else r.Unary("&", value)
             return r.Call("publish_" + self.domain[t.struct_name].lower(), (arg,))
+        if t.kind == "float":
+            return r.Cast(r.Unary("*", value) if borrowed else value, r.Type("f32"))
+        if t.kind == "int64":
+            raise ValueError("internal int64 type cannot cross the Slint boundary")
         if t.kind == "string":
             return r.Call("slint::SharedString::from", (r.Method(value, "as_str"),))
         return r.Unary("*", value) if borrowed else value
@@ -79,6 +83,10 @@ class BridgeLowerer:
         if t.kind == "struct":
             arg = value if borrowed else r.Unary("&", value)
             return r.Call("ingest_" + self.domain[t.struct_name].lower(), (arg,))
+        if t.kind == "float":
+            return r.Call("f64::from", (r.Unary("*", value) if borrowed else value,))
+        if t.kind == "int64":
+            raise ValueError("internal int64 type cannot cross the Slint boundary")
         if t.kind == "string":
             return r.Method(value, "to_string")
         return r.Unary("*", value) if borrowed else value

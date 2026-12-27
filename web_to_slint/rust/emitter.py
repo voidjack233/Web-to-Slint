@@ -1,5 +1,7 @@
 """Deterministic Rust formatting and literal escaping."""
 
+import math
+
 from . import ast as r
 
 
@@ -21,6 +23,17 @@ def _literal(value):
         return "true" if value else "false"
     if isinstance(value, int):
         return str(value)
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "f64::NAN"
+        if math.isinf(value):
+            return "f64::INFINITY" if value > 0 else "f64::NEG_INFINITY"
+        if value == 0.0 and math.copysign(1.0, value) < 0:
+            return "-0.0_f64"
+        text = repr(value)
+        if "." not in text and "e" not in text and "E" not in text:
+            text += ".0"
+        return f"{text}_f64"
     escapes = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\0": "\\0"}
     return '"' + "".join(
         escapes.get(char, f"\\u{{{ord(char):x}}}" if ord(char) < 32 or char in "\x7f\x85\u2028\u2029" else char)
@@ -39,6 +52,14 @@ def expr_code(value: r.Expr, parent: int = 0) -> str:
         case r.Literal(literal):
             code = _literal(literal)
             return f"({code})" if parent >= 6 and code.startswith("-") else code
+        case r.Int64Literal(val):
+            if val == -(2**63):
+                return "i64::MIN"
+            code = f"{val}_i64"
+            return f"({code})" if parent >= 6 and code.startswith("-") else code
+        case r.Cast(operand, target):
+            code = f"{expr_code(operand, 7)} as {type_code(target)}"
+            return f"({code})" if parent >= 6 else code
         case r.Field(target, name):
             return f"{expr_code(target, 7)}.{name}"
         case r.Index(target, index):
@@ -117,6 +138,8 @@ def _item(item) -> str:
             arguments = "<" + ", ".join(generics) + ">" if generics else ""
             lines = [f"{v}({type_code(t)})," if t is not None else f"{v}," for v, t in variants]
             return f"{attributes}{visibility}enum {name}{arguments} " + _block(lines)
+        case r.Trait(name, signatures, visibility):
+            return f"{visibility}trait {name} " + _block(signatures)
         case r.Impl(target, functions, trait, associated, generics):
             args = "<" + ", ".join(generics) + ">" if generics else ""
             head = f"impl{args} {trait} for {target}" if trait else f"impl{args} {target}"

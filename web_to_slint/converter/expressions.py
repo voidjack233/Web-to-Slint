@@ -25,6 +25,14 @@ from .symbols import _to_kebab_ident
 
 
 def ir_type_to_slint( ir_type: IRType, ctx: _ConvertContext) -> str:
+    if ir_type.kind == "int64":
+        ctx.diagnostics.append(
+            Diagnostic(
+                level="warning",
+                message="internal int64 type cannot be exposed directly to Slint; convert explicitly in Rust",
+            )
+        )
+        return "string"
     if ir_type.kind in ("int", "float", "string", "bool", "color", "length", "image"):
         return ir_type.kind
     if ir_type.kind == "list":

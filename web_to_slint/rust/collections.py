@@ -43,7 +43,14 @@ def lower_collections(lowerer, scope):
 
         steps, result = _lower_chain(lowerer, scope, collection)
         store = r.Assign(slot, r.Call("Some", (r.Call("Rc::new", (result,)),)))
-        if collection.value_type.kind in ("bool", "int", "string"):
+        if collection.value_type.kind == "float":
+            lowerer.uses_js_same_value = True
+            unequal = r.Method(
+                r.Method(slot, "as_deref"), "map_or",
+                (r.Literal(True), r.Closure(("prev",), (r.Return(r.Unary("!", r.Call("js_same_value_f64", (r.Unary("*", r.Name("prev")), result)))),))),
+            )
+            steps.extend((r.Assign(changed, unequal), r.If(changed, (store,))))
+        elif collection.value_type.kind in ("bool", "int", "string"):
             # Scalar consumers observe value equality, even after a list revision.
             unequal = r.Binary(r.Method(slot, "as_deref"), "!=", r.Call("Some", (r.Unary("&", result),)))
             steps.extend((r.Assign(changed, unequal), r.If(changed, (store,))))
@@ -66,7 +73,14 @@ def lower_collections(lowerer, scope):
         local = lowerer.new_local()
         store = r.Assign(slot, r.Call("Some", (r.Call("Rc::new", (r.Name(local),)),)))
         steps = [r.Let(local, value, lowerer.ty(item.value_type))]
-        if item.value_type.kind in ("bool", "int", "string"):
+        if item.value_type.kind == "float":
+            lowerer.uses_js_same_value = True
+            unequal = r.Method(
+                r.Method(slot, "as_deref"), "map_or",
+                (r.Literal(True), r.Closure(("prev",), (r.Return(r.Unary("!", r.Call("js_same_value_f64", (r.Unary("*", r.Name("prev")), r.Name(local))))),))),
+            )
+            steps.extend((r.Assign(changed, unequal), r.If(changed, (store,))))
+        elif item.value_type.kind in ("bool", "int", "string"):
             unequal = r.Binary(r.Method(slot, "as_deref"), "!=", r.Call("Some", (r.Unary("&", r.Name(local)),)))
             steps.extend((r.Assign(changed, unequal), r.If(changed, (store,))))
         else:

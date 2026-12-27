@@ -37,6 +37,7 @@ class Diagnostic:
 
 IRTypeKind = Literal[
     "int",
+    "int64",
     "float",
     "string",
     "bool",
@@ -82,6 +83,10 @@ class IRType:
     @classmethod
     def int(cls) -> IRType:
         return cls("int")
+
+    @classmethod
+    def int64(cls) -> IRType:
+        return cls("int64")
 
     @classmethod
     def float(cls) -> IRType:

@@ -3,7 +3,7 @@ use std::{env, path::PathBuf};
 fn main() {
     slint_build::compile("host.slint").unwrap();
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    for mode in ["source", "bundle", "ops_source", "ops_bundle", "reducer_source", "reducer_bundle", "sem_source", "sem_bundle", "cap_env"] {
+    for mode in ["source", "bundle", "ops_source", "ops_bundle", "reducer_source", "reducer_bundle", "sem_source", "sem_bundle", "cap_env", "num_backend"] {
         let dependencies = slint_build::compile_with_output_path(
             format!("{mode}/ui.slint"),
             out.join(format!("{mode}.rs")),

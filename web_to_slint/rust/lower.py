@@ -58,6 +58,19 @@ class RustLowerer:
         self.uses_js_trim = False
         self.uses_js_rem = False
         self.uses_js_replace_all = False
+        self.uses_js_math_round = False
+        self.uses_js_math_min = False
+        self.uses_js_math_max = False
+        self.uses_js_math_sign = False
+        self.uses_js_pow = False
+        self.uses_js_is_integer = False
+        self.uses_js_is_safe_integer = False
+        self.uses_js_float_to_string = False
+        self.uses_js_float_truthy = False
+        self.uses_js_same_value = False
+        self.uses_cache_eq = False
+        self.uses_i64_to_f64 = False
+        self.uses_i64_to_i32 = False
         self.uses_max_rows = False
         self.caps = plan.capabilities
         self.uses_env = plan.capabilities.uses_environment
@@ -86,6 +99,10 @@ class RustLowerer:
         match it.kind:
             case "int":
                 return r.Type("i32")
+            case "int64":
+                return r.Type("i64")
+            case "float":
+                return r.Type("f64")
             case "bool":
                 return r.Type("bool")
             case "string":
@@ -171,8 +188,125 @@ class RustLowerer:
             return r.Index(array, r.Call("index_to_usize", (index,))), t.element_type
         self.fail(f"unsupported assignment target '{type(expr).__name__}'")
 
+    def _type_contains_float(self, t, seen=frozenset()):
+        if t.kind == "float":
+            return True
+        if t.kind in ("list", "nullable") and t.element_type is not None:
+            return self._type_contains_float(t.element_type, seen)
+        if t.kind == "struct" and t.struct_name in self.fields and t.struct_name not in seen:
+            return any(self._type_contains_float(ft, seen | {t.struct_name}) for _, ft in self.fields[t.struct_name].values())
+        return False
+
+    def _type_contains_int64(self, t, seen=frozenset()):
+        if t.kind == "int64":
+            return True
+        if t.kind in ("list", "nullable") and t.element_type is not None:
+            return self._type_contains_int64(t.element_type, seen)
+        if t.kind == "struct" and t.struct_name in self.fields and t.struct_name not in seen:
+            return any(self._type_contains_int64(ft, seen | {t.struct_name}) for _, ft in self.fields[t.struct_name].values())
+        return False
+
+    def _expr_prefers_float(self, expr, scope, _seen_consts=frozenset()):
+        match expr:
+            case IRLiteralExpr(_, t):
+                return t.kind == "float"
+            case IRVarRefExpr("const", name, path) if not path and name in self.constants and name not in _seen_consts:
+                return self._expr_prefers_float(self.constants[name].value, Scope({}), _seen_consts | {name})
+            case IRVarRefExpr() | IRIndexExpr():
+                t = self._infer_simple_type(expr, scope, _seen_consts)
+                return t is not None and t.kind == "float"
+            case IRCollectionExpr():
+                return expr.value_type.kind == "float"
+            case IRFieldAccessExpr(target, field):
+                t = self._infer_simple_type(target, scope, _seen_consts)
+                if t is not None and t.kind == "nullable":
+                    return field == "value" and t.element_type is not None and t.element_type.kind == "float"
+                if t is not None and t.kind == "struct" and t.struct_name in self.fields and field in self.fields[t.struct_name]:
+                    return self.fields[t.struct_name][field][1].kind == "float"
+                return False
+            case IRUnaryExpr(op, operand) if op in ("-", "+"):
+                return self._expr_prefers_float(operand, scope, _seen_consts)
+            case IRBinaryExpr(op, left, right):
+                if op in ("/", "**"):
+                    return True
+                if op in ("+", "-", "*", "%"):
+                    return (
+                        self._expr_prefers_float(left, scope, _seen_consts)
+                        or self._expr_prefers_float(right, scope, _seen_consts)
+                    )
+                return False
+            case IRTernaryExpr(_, yes, no):
+                return (
+                    self._expr_prefers_float(yes, scope, _seen_consts)
+                    or self._expr_prefers_float(no, scope, _seen_consts)
+                )
+            case IRCallExpr(callee, args):
+                if callee in (
+                    "math.floor", "math.ceil", "math.round", "math.trunc",
+                    "math.sqrt", "math.pow", "math.sign", "int64.to_float",
+                ):
+                    return True
+                if callee in ("math.abs", "math.min", "math.max"):
+                    return any(self._expr_prefers_float(a, scope, _seen_consts) for a in args)
+                if callee in self.functions:
+                    return self.functions[callee][1].return_type.kind == "float"
+                return False
+            case _:
+                return False
+
+    def _infer_simple_type(self, expr, scope, _seen_consts=frozenset()):
+        if isinstance(expr, IRLiteralExpr):
+            return expr.value_type
+        if isinstance(expr, IRVarRefExpr):
+            if expr.scope == "const" and not expr.field_path and expr.name in self.constants and expr.name not in _seen_consts:
+                return self._infer_simple_type(self.constants[expr.name].value, Scope({}), _seen_consts | {expr.name})
+            entry = scope.values.get((expr.scope, expr.name))
+            if entry is None:
+                return None
+            _, t = entry
+            for field in expr.field_path:
+                if t.kind == "nullable":
+                    t = IRType.int() if field == "tag" else t.element_type
+                elif t.kind == "struct" and t.struct_name in self.fields and field in self.fields[t.struct_name]:
+                    _, t = self.fields[t.struct_name][field]
+                else:
+                    return None
+            return t
+        if isinstance(expr, IRFieldAccessExpr):
+            t = self._infer_simple_type(expr.target, scope, _seen_consts)
+            if t is None:
+                return None
+            if t.kind == "nullable":
+                return IRType.int() if expr.field == "tag" else t.element_type
+            if t.kind == "struct" and t.struct_name in self.fields and expr.field in self.fields[t.struct_name]:
+                return self.fields[t.struct_name][expr.field][1]
+        if isinstance(expr, IRIndexExpr):
+            target_t = self._infer_simple_type(expr.target, scope, _seen_consts)
+            return target_t.element_type if target_t is not None and target_t.kind == "list" else None
+        if isinstance(expr, IRCollectionExpr):
+            return expr.value_type
+        if isinstance(expr, IRStructLiteralExpr) and expr.struct_name:
+            return IRType.struct_ref(expr.struct_name)
+        if isinstance(expr, IRListLiteralExpr) and expr.element_type is not None:
+            return IRType.list_of(expr.element_type)
+        if isinstance(expr, IRCallExpr) and expr.callee in self.functions:
+            return self.functions[expr.callee][1].return_type
+        return None
+
+    def _cache_unequal(self, old_expr, new_expr, t):
+        if t.kind == "float":
+            self.uses_js_same_value = True
+            return r.Unary("!", r.Call("js_same_value_f64", (old_expr, new_expr)))
+        if self._type_contains_float(t):
+            self.uses_js_same_value = True
+            self.uses_cache_eq = True
+            return r.Unary("!", r.Method(old_expr, "w2s_cache_eq", (r.Unary("&", new_expr),)))
+        return r.Binary(old_expr, "!=", new_expr)
+
     def value(self, expr, scope, expected=None):
         value, t = self.expression(expr, scope, expected=expected)
+        if expected is not None and t == IRType.int() and expected == IRType.float():
+            return r.Call("f64::from", (value,))
         if expected is not None and t != expected:
             self.fail(f"expected '{expected}', got '{t}'")
         self.ty(t)
@@ -214,8 +348,17 @@ class RustLowerer:
         match expr:
             case IRLiteralExpr(value, t):
                 self.ty(t)
-                if t.kind == "int" and not -(2**31) <= value < 2**31:
-                    self.fail(f"integer {value} exceeds the Slint int range")
+                if t.kind == "int":
+                    if expected == IRType.float():
+                        return r.Literal(float(value)), IRType.float()
+                    if not -(2**31) <= value < 2**31:
+                        self.fail(f"integer {value} exceeds the Slint int range")
+                if t.kind == "int64":
+                    if not -(2**63) <= value < 2**63:
+                        self.fail(f"integer {value} exceeds the i64 range")
+                    return r.Int64Literal(int(value)), t
+                if t.kind == "float":
+                    return r.Literal(float(value)), t
                 literal = r.Literal(value)
                 return (r.Call("String::from", (literal,)) if t.kind == "string" else literal), t
             case IRVarRefExpr("const", name, path) if not path and name in self.constants:
@@ -261,17 +404,50 @@ class RustLowerer:
             case IRUnaryExpr("!", operand):
                 return r.Unary("!", self.value(operand, scope, IRType.bool())), IRType.bool()
             case IRUnaryExpr("-", IRLiteralExpr(value, t)) if t.kind == "int":
+                if expected == IRType.float():
+                    return r.Literal(float(-value)), IRType.float()
                 return self.expression(IRLiteralExpr(-value, t), scope)
+            case IRUnaryExpr("-", IRLiteralExpr(value, t)) if t.kind == "float":
+                return r.Literal(-float(value)), t
+            case IRUnaryExpr("-", IRLiteralExpr(value, t)) if t.kind == "int64":
+                return self.expression(IRLiteralExpr(-value, t), scope)
+            case IRUnaryExpr("+", operand):
+                if expected == IRType.float() or self._expr_prefers_float(operand, scope):
+                    return self.value(operand, scope, IRType.float()), IRType.float()
+                return self.expression(operand, scope, expected=expected)
             case IRUnaryExpr("-", operand):
-                val = self.value(operand, scope, IRType.int())
+                if expected == IRType.float() or self._expr_prefers_float(operand, scope):
+                    return r.Unary("-", self.value(operand, scope, IRType.float())), IRType.float()
+                val, ot = self.expression(operand, scope)
+                if ot.kind == "int64":
+                    checked = r.Call("i64::checked_neg", (val,))
+                    return r.Try(r.Method(checked, "ok_or", (r.Literal("timestamp arithmetic exceeds the supported i64 range"),))), IRType.int64()
+                if ot.kind != "int":
+                    self.fail(f"expected 'int', got '{ot}'")
                 checked = r.Call("i32::checked_neg", (val,))
                 return r.Try(r.Method(checked, "ok_or", (r.Literal("collection arithmetic exceeds the supported i32 range"),))), IRType.int()
             case IRBinaryExpr(op, left, right):
+                if op in ("/", "**") or (
+                    op in ("+", "-", "*", "%")
+                    and (expected == IRType.float() or self._expr_prefers_float(left, scope) or self._expr_prefers_float(right, scope))
+                ):
+                    lhs = self.value(left, scope, IRType.float())
+                    rhs = self.value(right, scope, IRType.float())
+                    if op == "**":
+                        self.uses_js_pow = True
+                        return r.Call("js_pow", (lhs, rhs)), IRType.float()
+                    return r.Binary(lhs, op, rhs), IRType.float()
+                if op in ("==", "!=", "<", "<=", ">", ">=") and (
+                    self._expr_prefers_float(left, scope) or self._expr_prefers_float(right, scope)
+                ):
+                    lhs = self.value(left, scope, IRType.float())
+                    rhs = self.value(right, scope, IRType.float())
+                    return r.Binary(lhs, op, rhs), IRType.bool()
                 lhs, lt = self.expression(left, scope)
                 rhs, rt = self.expression(right, scope)
-                if op in ("==", "!=") and lt == rt and lt.kind in {"bool", "int", "string"}:
+                if op in ("==", "!=") and lt == rt and lt.kind in {"bool", "int", "int64", "string"}:
                     return r.Binary(lhs, op, rhs), IRType.bool()
-                if op in ("<", "<=", ">", ">=") and lt == rt == IRType.int():
+                if op in ("<", "<=", ">", ">=") and lt == rt and lt.kind in {"int", "int64"}:
                     return r.Binary(lhs, op, rhs), IRType.bool()
                 if op in ("<", "<=", ">", ">=") and lt == rt == IRType.string():
                     cmp = r.Method(r.Method(lhs, "encode_utf16"), "cmp", (r.Method(rhs, "encode_utf16"),))
@@ -279,8 +455,20 @@ class RustLowerer:
                     return r.Method(cmp, relation), IRType.bool()
                 if op in ("+", "-", "*") and lt == rt == IRType.int():
                     method = {"+": "checked_add", "-": "checked_sub", "*": "checked_mul"}[op]
-                    checked = r.Method(lhs, method, (rhs,))
+                    checked = (
+                        r.Call(f"i32::{method}", (lhs, rhs))
+                        if isinstance(lhs, r.Literal)
+                        else r.Method(lhs, method, (rhs,))
+                    )
                     return r.Try(r.Method(checked, "ok_or", (r.Literal("collection arithmetic exceeds the supported i32 range"),))), IRType.int()
+                if op in ("+", "-", "*") and lt == rt == IRType.int64():
+                    method = {"+": "checked_add", "-": "checked_sub", "*": "checked_mul"}[op]
+                    checked = (
+                        r.Call(f"i64::{method}", (lhs, rhs))
+                        if isinstance(lhs, r.Int64Literal)
+                        else r.Method(lhs, method, (rhs,))
+                    )
+                    return r.Try(r.Method(checked, "ok_or", (r.Literal("timestamp arithmetic exceeds the supported i64 range"),))), IRType.int64()
                 if op == "%" and lt == rt == IRType.int():
                     self.uses_js_rem = True
                     return r.Try(r.Call("js_rem", (lhs, rhs))), IRType.int()
@@ -292,19 +480,29 @@ class RustLowerer:
             case IRTernaryExpr(condition, yes, no):
                 cond = self.value(condition, scope, IRType.bool())
                 yes_scope = Scope(dict(scope.values), scope.indices | self._index_guard(condition))
-                then, t = self.expression(yes, yes_scope, expected=expected)
+                branch_expected = expected
+                if branch_expected is None and (self._expr_prefers_float(yes, yes_scope) or self._expr_prefers_float(no, scope)):
+                    branch_expected = IRType.float()
+                then, t = self.expression(yes, yes_scope, expected=branch_expected)
                 target_t = expected if (expected is not None and expected.kind == "nullable") else t
                 if expected is not None and expected.kind == "nullable" and t != expected:
                     then, t = self.expression(yes, yes_scope, expected=target_t)
+                if t == IRType.int() and branch_expected == IRType.float():
+                    then = r.Call("f64::from", (then,))
+                    t = IRType.float()
                 return r.Choose(cond, then, self.value(no, scope, t)), t
             case IRTemplateExpr(parts):
                 result = r.Call("String::new")
                 for part in parts:
                     text, t = (r.Literal(part), IRType.string()) if isinstance(part, str) else self.expression(part, scope)
                     if not isinstance(part, str):
-                        if t.kind not in {"int", "bool", "string"}:
+                        if t.kind == "float":
+                            self.uses_js_float_to_string = True
+                            text = r.Method(r.Call("js_float_to_string", (text,)), "as_str")
+                        elif t.kind in {"int", "int64", "bool", "string"}:
+                            text = r.Method(text if t.kind == "string" else r.Method(text, "to_string"), "as_str")
+                        else:
                             self.fail("template interpolation requires a primitive")
-                        text = r.Method(text if t.kind == "string" else r.Method(text, "to_string"), "as_str")
                     result = r.Binary(result, "+", text)
                 return result, IRType.string()
             case IRCallExpr(callee, args) if callee in self.functions:
@@ -345,9 +543,25 @@ class RustLowerer:
                 return r.Call("count_as_int", (r.Method(r.Method(val, "encode_utf16"), "count"),)), IRType.int()
             case IRCallExpr("str", [arg]):
                 val, t = self.expression(arg, scope)
-                if t.kind in ("int", "bool", "string"):
+                if t.kind == "float":
+                    self.uses_js_float_to_string = True
+                    return r.Call("js_float_to_string", (val,)), IRType.string()
+                if t.kind in ("int", "int64", "bool", "string"):
                     return (val if t.kind == "string" else r.Method(val, "to_string")), IRType.string()
                 self.fail(f"cannot stringify '{t}' in Rust")
+            case IRCallExpr("bool.from_float", [arg]):
+                self.uses_js_float_truthy = True
+                return r.Call("js_float_truthy", (self.value(arg, scope, IRType.float()),)), IRType.bool()
+            case IRCallExpr("int64.from_int", [arg]):
+                return r.Call("i64::from", (self.value(arg, scope, IRType.int()),)), IRType.int64()
+            case IRCallExpr("int64.to_string", [arg]):
+                return r.Method(self.value(arg, scope, IRType.int64()), "to_string"), IRType.string()
+            case IRCallExpr("int64.to_float", [arg]):
+                self.uses_i64_to_f64 = True
+                return r.Try(r.Call("js_i64_to_f64_exact", (self.value(arg, scope, IRType.int64()),))), IRType.float()
+            case IRCallExpr("int64.to_int", [arg]):
+                self.uses_i64_to_i32 = True
+                return r.Try(r.Call("js_i64_to_i32", (self.value(arg, scope, IRType.int64()),))), IRType.int()
             case IRCallExpr("str.replace_all", [target, pat, rep]):
                 self.uses_js_replace_all = True
                 s = self.value(target, scope, IRType.string())
@@ -360,9 +574,48 @@ class RustLowerer:
                 rhs = self.value(right, scope, IRType.string())
                 return r.Method(lhs, method, (r.Method(rhs, "as_str"),)), IRType.bool()
             case IRCallExpr("math.abs", [arg]):
+                if expected == IRType.float() or self._expr_prefers_float(arg, scope):
+                    return r.Method(self.value(arg, scope, IRType.float()), "abs"), IRType.float()
                 val = self.value(arg, scope, IRType.int())
                 return r.Try(r.Method(r.Call("i32::checked_abs", (val,)), "ok_or", (r.Literal("collection arithmetic exceeds the supported i32 range"),))), IRType.int()
+            case IRCallExpr("math.floor", [arg]):
+                return r.Method(self.value(arg, scope, IRType.float()), "floor"), IRType.float()
+            case IRCallExpr("math.ceil", [arg]):
+                return r.Method(self.value(arg, scope, IRType.float()), "ceil"), IRType.float()
+            case IRCallExpr("math.trunc", [arg]):
+                return r.Method(self.value(arg, scope, IRType.float()), "trunc"), IRType.float()
+            case IRCallExpr("math.sqrt", [arg]):
+                return r.Method(self.value(arg, scope, IRType.float()), "sqrt"), IRType.float()
+            case IRCallExpr("math.round", [arg]):
+                self.uses_js_math_round = True
+                return r.Call("js_math_round", (self.value(arg, scope, IRType.float()),)), IRType.float()
+            case IRCallExpr("math.sign", [arg]):
+                self.uses_js_math_sign = True
+                return r.Call("js_math_sign", (self.value(arg, scope, IRType.float()),)), IRType.float()
+            case IRCallExpr("math.pow", [base, exp]):
+                self.uses_js_pow = True
+                return r.Call("js_pow", (self.value(base, scope, IRType.float()), self.value(exp, scope, IRType.float()))), IRType.float()
+            case IRCallExpr("math.is_nan", [arg]):
+                return r.Method(self.value(arg, scope, IRType.float()), "is_nan"), IRType.bool()
+            case IRCallExpr("math.is_finite", [arg]):
+                return r.Method(self.value(arg, scope, IRType.float()), "is_finite"), IRType.bool()
+            case IRCallExpr("math.is_integer", [arg]):
+                self.uses_js_is_integer = True
+                return r.Call("js_is_integer", (self.value(arg, scope, IRType.float()),)), IRType.bool()
+            case IRCallExpr("math.is_safe_integer", [arg]):
+                self.uses_js_is_safe_integer = True
+                return r.Call("js_is_safe_integer", (self.value(arg, scope, IRType.float()),)), IRType.bool()
             case IRCallExpr(callee, args) if callee in ("math.min", "math.max") and len(args) >= 1:
+                if expected == IRType.float() or any(self._expr_prefers_float(a, scope) for a in args):
+                    helper = "js_math_min" if callee == "math.min" else "js_math_max"
+                    if callee == "math.min":
+                        self.uses_js_math_min = True
+                    else:
+                        self.uses_js_math_max = True
+                    acc = self.value(args[0], scope, IRType.float())
+                    for arg in args[1:]:
+                        acc = r.Call(helper, (acc, self.value(arg, scope, IRType.float())))
+                    return acc, IRType.float()
                 fn_name = "min" if callee == "math.min" else "max"
                 acc = self.value(args[0], scope, IRType.int())
                 for arg in args[1:]:
@@ -512,21 +765,23 @@ class RustLowerer:
             self.event_span = None
         written = state_writes(port.actions)
         touched = [s.name for s in self.plan.hosted_state if s.name in written and
-                   (s.name in self.plan.scalar_fields or s.name in self.sources)]
+                   (s.name in self.plan.scalar_fields or s.name in self.sources or self._type_contains_int64(s.value_type))]
+        state_by_name = {s.name: s for s in self.plan.hosted_state}
         before = []
         comparisons = []
         dirty = None
         for name in touched:
             state_field = self.states[name]
             flag = _field("changes", state_field)
-            if name in self.plan.scalar_fields:
+            if name in self.plan.scalar_fields or self._type_contains_int64(state_by_name[name].value_type):
+                st_t = state_by_name[name].value_type
                 old = "old_" + state_field
                 before.append(r.Let(old, self.value(IRVarRefExpr("state", name), scope)))
-                comparisons.append(r.Assign(flag, r.Binary(r.Name(old), "!=", _field("self", state_field))))
+                comparisons.append(r.Assign(flag, self._cache_unequal(r.Name(old), _field("self", state_field), st_t)))
                 for path in self.plan.tracked_state_fields.get(name, ()):
-                    field_key, _ = self.fields[self.plan.hosted_state[[s.name for s in self.plan.hosted_state].index(name)].value_type.struct_name][path[0]]
+                    field_key, field_t = self.fields[st_t.struct_name][path[0]]
                     f_flag = _field("changes", self.tracked_flag(name, path[0]))
-                    comparisons.append(r.Assign(f_flag, r.Binary(r.Field(r.Name(old), field_key), "!=", r.Field(_field("self", state_field), field_key))))
+                    comparisons.append(r.Assign(f_flag, self._cache_unequal(r.Field(r.Name(old), field_key), r.Field(_field("self", state_field), field_key), field_t)))
             dirty = flag if dirty is None else r.Binary(dirty, "||", flag)
         view = r.Try(r.Method(r.Name("self"), "refresh", (r.Name("changes"),)))
         return r.Function(
@@ -558,7 +813,7 @@ class RustLowerer:
         )
         change_fields_list = []
         for s in self.plan.hosted_state:
-            if s.name in self.sources or s.name in self.plan.scalar_fields:
+            if s.name in self.sources or s.name in self.plan.scalar_fields or self._type_contains_int64(s.value_type):
                 change_fields_list.append((self.states[s.name], r.Type("bool")))
                 for path in self.plan.tracked_state_fields.get(s.name, ()):
                     change_fields_list.append((self.tracked_flag(s.name, path[0]), r.Type("bool")))
@@ -603,13 +858,17 @@ class RustLowerer:
         ), r.Type("usize"))
 
         records = []
+        record_sources = []
         # Field types register nested domain structs as they are reached.
         while len(records) < len(self.domain):
             source_name = list(self.domain)[len(records)]
+            record_sources.append(source_name)
+            struct_has_float = self._type_contains_float(IRType.struct_ref(source_name))
+            derives = ("Clone",) if struct_has_float else ("Clone", "PartialEq")
             records.append(r.Struct(
                 self.domain[source_name],
                 tuple((f"pub(super) {n}", self.ty(t)) for n, t in self.fields[source_name].values()),
-                ("Clone", "PartialEq"), "pub(super) ",
+                derives, "pub(super) ",
             ))
         extra_helpers = []
         if self.uses_nullable_enum:
@@ -746,6 +1005,136 @@ class RustLowerer:
                 _result(r.Type("i32")),
                 generics=("E: super::env::Environment",),
             ))
+        if self.uses_js_same_value:
+            extra_helpers.append(r.Function(
+                "js_same_value_f64",
+                (("a", r.Type("f64")), ("b", r.Type("f64"))),
+                (r.Return(r.Name("(a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()")),),
+                r.Type("bool"),
+            ))
+        if self.uses_cache_eq:
+            # Structural cache equality (Object.is semantics for f64) kept separate from Rust PartialEq.
+            extra_helpers.extend((
+                r.Trait("W2sCacheEq", ("fn w2s_cache_eq(&self, other: &Self) -> bool;",)),
+                r.Impl("f64", (
+                    r.Function("w2s_cache_eq", (("&self", None), ("other", r.Type("Self", reference="&"))), (
+                        r.Return(r.Call("js_same_value_f64", (r.Name("*self"), r.Name("*other")))),
+                    ), r.Type("bool")),
+                ), "W2sCacheEq"),
+                *(
+                    r.Impl(prim, (
+                        r.Function("w2s_cache_eq", (("&self", None), ("other", r.Type("Self", reference="&"))), (
+                            r.Return(r.Name("self == other")),
+                        ), r.Type("bool")),
+                    ), "W2sCacheEq")
+                    for prim in ("i32", "i64", "bool", "String")
+                ),
+                r.Impl("Option<T>", (
+                    r.Function("w2s_cache_eq", (("&self", None), ("other", r.Type("Self", reference="&"))), (
+                        r.Return(r.Name("match (self, other) { (None, None) => true, (Some(a), Some(b)) => a.w2s_cache_eq(b), _ => false }")),
+                    ), r.Type("bool")),
+                ), "W2sCacheEq", generics=("T: W2sCacheEq",)),
+                r.Impl("Vec<T>", (
+                    r.Function("w2s_cache_eq", (("&self", None), ("other", r.Type("Self", reference="&"))), (
+                        r.Return(r.Name("self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a.w2s_cache_eq(b))")),
+                    ), r.Type("bool")),
+                ), "W2sCacheEq", generics=("T: W2sCacheEq",)),
+            ))
+            if self.uses_nullable_enum:
+                extra_helpers.append(r.Impl("Nullable<T>", (
+                    r.Function("w2s_cache_eq", (("&self", None), ("other", r.Type("Self", reference="&"))), (
+                        r.Return(r.Name("match (self, other) { (Nullable::Undefined, Nullable::Undefined) | (Nullable::Null, Nullable::Null) => true, (Nullable::Value(a), Nullable::Value(b)) => a.w2s_cache_eq(b), _ => false }")),
+                    ), r.Type("bool")),
+                ), "W2sCacheEq", generics=("T: W2sCacheEq",)))
+            for source_name in record_sources:
+                rname = self.domain[source_name]
+                if self._type_contains_float(IRType.struct_ref(source_name)):
+                    conj = " && ".join(f"self.{fn}.w2s_cache_eq(&other.{fn})" for fn, _ in self.fields[source_name].values())
+                    extra_helpers.append(r.Impl(rname, (
+                        r.Function("w2s_cache_eq", (("&self", None), ("other", r.Type("Self", reference="&"))), (
+                            r.Return(r.Name(conj)),
+                        ), r.Type("bool")),
+                    ), "W2sCacheEq"))
+                else:
+                    extra_helpers.append(r.Impl(rname, (
+                        r.Function("w2s_cache_eq", (("&self", None), ("other", r.Type("Self", reference="&"))), (
+                            r.Return(r.Name("self == other")),
+                        ), r.Type("bool")),
+                    ), "W2sCacheEq"))
+        if self.uses_js_math_round:
+            extra_helpers.append(r.Function("js_math_round", (("x", r.Type("f64")),), (
+                r.If(r.Name("!x.is_finite() || x == 0.0"), (r.Return(r.Name("x")),)),
+                r.If(r.Name("x >= -0.5 && x < 0.0"), (r.Return(r.Literal(-0.0)),)),
+                r.If(r.Name("x.abs() >= 4_503_599_627_370_496.0"), (r.Return(r.Name("x")),)),
+                r.Let("f", r.Name("x.floor()")),
+                r.Return(r.Name("if x - f >= 0.5 { f + 1.0 } else { f }")),
+            ), r.Type("f64")))
+        if self.uses_js_math_min:
+            extra_helpers.append(r.Function("js_math_min", (("a", r.Type("f64")), ("b", r.Type("f64"))), (
+                r.If(r.Name("a.is_nan() || b.is_nan()"), (r.Return(r.Literal(float("nan"))),)),
+                r.If(r.Name("a == 0.0 && b == 0.0"), (r.Return(r.Name("if a.is_sign_negative() || b.is_sign_negative() { -0.0 } else { 0.0 }")),)),
+                r.Return(r.Name("if a < b { a } else { b }")),
+            ), r.Type("f64")))
+        if self.uses_js_math_max:
+            extra_helpers.append(r.Function("js_math_max", (("a", r.Type("f64")), ("b", r.Type("f64"))), (
+                r.If(r.Name("a.is_nan() || b.is_nan()"), (r.Return(r.Literal(float("nan"))),)),
+                r.If(r.Name("a == 0.0 && b == 0.0"), (r.Return(r.Name("if a.is_sign_positive() || b.is_sign_positive() { 0.0 } else { -0.0 }")),)),
+                r.Return(r.Name("if a > b { a } else { b }")),
+            ), r.Type("f64")))
+        if self.uses_js_math_sign:
+            extra_helpers.append(r.Function("js_math_sign", (("x", r.Type("f64")),), (
+                r.If(r.Name("x.is_nan() || x == 0.0"), (r.Return(r.Name("x")),)),
+                r.Return(r.Name("if x > 0.0 { 1.0 } else { -1.0 }")),
+            ), r.Type("f64")))
+        if self.uses_js_pow:
+            extra_helpers.append(r.Function("js_pow", (("base", r.Type("f64")), ("exp", r.Type("f64"))), (
+                r.If(r.Name("exp.is_nan()"), (r.Return(r.Literal(float("nan"))),)),
+                r.If(r.Name("exp == 0.0"), (r.Return(r.Literal(1.0)),)),
+                r.If(r.Name("base.abs() == 1.0 && exp.is_infinite()"), (r.Return(r.Literal(float("nan"))),)),
+                r.Return(r.Name("base.powf(exp)")),
+            ), r.Type("f64")))
+        if self.uses_js_is_integer:
+            extra_helpers.append(r.Function("js_is_integer", (("x", r.Type("f64")),), (
+                r.Return(r.Name("x.is_finite() && x.trunc() == x")),
+            ), r.Type("bool")))
+        if self.uses_js_is_safe_integer:
+            extra_helpers.append(r.Function("js_is_safe_integer", (("x", r.Type("f64")),), (
+                r.Return(r.Name("x.is_finite() && x.trunc() == x && x.abs() <= 9_007_199_254_740_991.0")),
+            ), r.Type("bool")))
+        if self.uses_js_float_truthy:
+            extra_helpers.append(r.Function("js_float_truthy", (("x", r.Type("f64")),), (
+                r.Return(r.Name("x != 0.0 && !x.is_nan()")),
+            ), r.Type("bool")))
+        if self.uses_js_float_to_string:
+            extra_helpers.append(r.Function("js_float_to_string", (("value", r.Type("f64")),), (
+                r.If(r.Name("value.is_nan()"), (r.Return(r.Call("String::from", (r.Literal("NaN"),))),)),
+                r.If(r.Name("value == f64::INFINITY"), (r.Return(r.Call("String::from", (r.Literal("Infinity"),))),)),
+                r.If(r.Name("value == f64::NEG_INFINITY"), (r.Return(r.Call("String::from", (r.Literal("-Infinity"),))),)),
+                r.If(r.Name("value == 0.0"), (r.Return(r.Call("String::from", (r.Literal("0"),))),)),
+                r.Let("abs", r.Name("value.abs()")),
+                r.If(r.Name("abs >= 1e21 || abs < 1e-6"), (
+                    r.Let("raw", r.Name("format!(\"{:e}\", value)")),
+                    r.IfLet("Some((mant, exp))", r.Name("raw.split_once('e')"), (
+                        r.If(r.Name("exp.starts_with('-')"), (
+                            r.Return(r.Name("raw")),
+                        )),
+                        r.Return(r.Name("format!(\"{}e+{}\", mant, exp)")),
+                    )),
+                    r.Return(r.Name("raw")),
+                )),
+                r.Return(r.Name("value.to_string()")),
+            ), r.Type("String")))
+        if self.uses_i64_to_f64:
+            extra_helpers.append(r.Function("js_i64_to_f64_exact", (("value", r.Type("i64")),), (
+                r.If(r.Name("!(-9_007_199_254_740_991_i64..=9_007_199_254_740_991_i64).contains(&value)"), (
+                    r.Return(r.Call("Err", (r.Literal("int64 value exceeds exact f64 safe integer range"),))),
+                )),
+                r.Return(r.Call("Ok", (r.Name("value as f64"),))),
+            ), _result(r.Type("f64"))))
+        if self.uses_i64_to_i32:
+            extra_helpers.append(r.Function("js_i64_to_i32", (("value", r.Type("i64")),), (
+                r.Return(r.Name("i32::try_from(value).map_err(|_| \"int64 value exceeds the supported i32 range\")")),
+            ), _result(r.Type("i32"))))
         needs_bound = self.uses_max_rows or any(
             isinstance(item, IRSetStateAction) and item.state_name in self.sources
             or isinstance(item, IRCollectionMutateAction) and item.op == "push"
