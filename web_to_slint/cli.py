@@ -101,6 +101,13 @@ def main():
         default=True,
         help="Treat @media (hover: hover) as false instead of assuming a desktop hover target",
     )
+    parser.add_argument(
+        "--extract-interface",
+        dest="extract_interface",
+        action="store_true",
+        default=False,
+        help="Extract typed external inputs and action callbacks on the root Slint component (opt-in)",
+    )
     args = parser.parse_args()
 
     html_path: Path = args.input
@@ -128,6 +135,7 @@ def main():
         extra_css=args.extra_css,
         base_url=args.base_url,
         assume_hover=args.assume_hover,
+        extract_interface=args.extract_interface,
     )
     print(f"Translated {html_path.name} -> {output_path}")
 

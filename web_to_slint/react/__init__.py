@@ -80,6 +80,7 @@ def lower_react_into_ir(
     extra_css: list[str | Path] | None = None,
     base_url: str = "/",
     assume_hover: bool = True,
+    extract_interface: bool = False,
 ) -> IRDocument:
     """Parse a React HTML entry (source TSX/JSX or production bundle) into IRDocument."""
     model = parse_react_from_html(html, base_dir, base_url=base_url)
@@ -90,6 +91,7 @@ def lower_react_into_ir(
         extra_css=extra_css,
         assume_hover=assume_hover,
         base_url=base_url,
+        extract_interface=extract_interface,
     )
 
 
@@ -101,6 +103,7 @@ def lower_react_file_into_ir(
     extra_css: list[str | Path] | None = None,
     base_url: str = "/",
     assume_hover: bool = True,
+    extract_interface: bool = False,
 ) -> IRDocument:
     """Parse a .tsx/.jsx/.ts/.js React entry file directly into IRDocument."""
     model = parse_react_entry_file(entry_path, base_url=base_url)
@@ -111,6 +114,7 @@ def lower_react_file_into_ir(
         extra_css=extra_css,
         assume_hover=assume_hover,
         base_url=base_url,
+        extract_interface=extract_interface,
     )
 
 

@@ -358,6 +358,7 @@ class IRPropDecl:
     value_type: IRType
     default_value: IRExpr | None = None
     visibility: Literal["in", "in-out", "out"] = "in"
+    origin: Literal["source", "interface"] = "source"
 
 
 @dataclass
@@ -373,6 +374,7 @@ class IRCallbackDecl:
     name: str
     param_types: list[IRType] = field(default_factory=list)
     return_type: IRType | None = None
+    origin: Literal["source", "interface"] = "source"
 
 
 @dataclass
@@ -487,3 +489,4 @@ class IRDocument:
     functions: list[IRFunctionDecl] = field(default_factory=list)
     property_changes: list[IRPropertyChange] = field(default_factory=list)
     deferred_init_actions: list[IRAction] = field(default_factory=list)
+    interface_summary: str | None = None

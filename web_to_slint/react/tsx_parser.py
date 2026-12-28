@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -1927,11 +1929,34 @@ def _load_react_module_graph(
         elif export.default and isinstance(decl, JSArrowFunc):
             scope.functions["#default"] = decl
             scope.exports["default"] = (module_id, "#default")
+        elif isinstance(decl, JSUnsupportedStmt) and "async function" in decl.reason:
+            m = re.match(r"async\s+function\s+([A-Za-z_$][\w$]*)", decl.source)
+            if m:
+                fn_nm = m.group(1)
+                scope.opaque_exports.add("default" if export.default else fn_nm)
+    for statement in mod.statements:
+        if isinstance(statement, JSExportDecl) and isinstance(statement.declaration, JSVarDecl):
+            vd = statement.declaration
+            if isinstance(vd.init, JSUnsupportedExpr) and "async" in vd.init.reason:
+                scope.opaque_exports.add("default" if statement.default else vd.name)
 
+    _react_pkgs = {
+        "react",
+        "react-dom",
+        "react-dom/client",
+        "react/jsx-runtime",
+        "react/jsx-dev-runtime",
+    }
     for imp in mod.imports:
         src = imp.source.strip()
         if not src.startswith(("./", "../", "/")):
-            # External package import (e.g. 'react', 'react-dom/client'): skip silently.
+            # External package import (e.g. 'react', 'react-dom/client'): skip silently,
+            # while recording non-React packages for opt-in interface extraction.
+            if src not in _react_pkgs:
+                if imp.default_local:
+                    scope.external_imports[imp.default_local] = src
+                for original, local in imp.specifiers:
+                    scope.external_imports[local] = src
             continue
         ext = Path(src.split("?", 1)[0].split("#", 1)[0]).suffix.lower()
         if ext in _CSS_EXTS:

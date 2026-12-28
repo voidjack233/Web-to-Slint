@@ -410,3 +410,25 @@ Phase 5 extends the shared IR, JavaScript/React frontends, and Slint 1.19.1 back
 
 **Upstream Slint 1.19.1 Limitations**
 - **`[float]` model `push`/`insert` Rust-codegen bug:** In Slint 1.19.1 (`i-slint-compiler-1.19.1/generator/rust.rs:5211-5249`), Rust code generation for `ArrayPush`/`ArrayInsert` emits `model.push_row(value)` / `model.insert_row(index, value)` without `as f32`, failing `rustc` (`E0308`) on raw `[float]` models when passed `int` or `f64` literals. The compiler emits an explicit `warning` diagnostic when lowering `.push()`/`.insert()` on a `[float]` model; `[int]` models, indexed `[float]` writes, and `[Struct]` models containing `float` fields compile cleanly in Rust.
+
+## Interface extraction (opt-in, `--extract-interface`)
+
+When `--extract-interface` is passed on React inputs (default off; standalone output and diagnostics are unchanged without it), Web-to-Slint classifies the root component boundary into:
+
+- **UI-local behavior:** Supported `useState`/`useReducer` hooks, pure helpers, and UI-local interactions (tabs, menus, dialogs, selection, input bindings), lowered into Slint as usual.
+- **External inputs:** Root component props (and typed models for lists) whose types resolve completely in `StructRegistry` become `in property` declarations on the exported root component. Unresolved or `any` types are omitted with a diagnostic.
+- **External actions & failure-semantics contract:**
+  - Root callback props with resolved parameter types and `void` return become `callback` declarations on the root component (preserving optional callback `#connected-*` → `connected-*` presence properties). Root callback prop behavior predates this feature and remains unchanged.
+  - Statement-level calls inside root event handlers to local imported functions with **application-boundary impurity** (`fetch`, `XMLHttpRequest`, `WebSocket`, `localStorage`/`sessionStorage`, `crypto`, `Date`, `Math.random`, `console`, mutable module state, or `async` exports), outside `try`/`catch` and loops, become typed `callback` declarations using call-site / annotation argument types.
+  - **Host callback contract:** Extracted callbacks are **non-throwing integration points** (Slint callbacks cannot propagate exceptions; host code must handle errors internally).
+  - **Mixed-handler ordering:** Each handler may contain **at most one** external action call, and it must be the handler's **final effect**. UI-local updates may precede it (arguments read React's render snapshot, and updates queued before a call remain equivalent). Any statement after an external action — UI updates, a second external call, or statements following an `if` branch that ends with an external call — rejects the whole handler without partial state mutations (`interface: effects after external action '<label>()' cannot preserve failure semantics`).
+- **Unsupported / diagnosed:**
+  - Bare package imports (no source evidence) are **never** extracted (`interface: package import '<label>' has no source evidence; not extracted`).
+  - Local imports or bundle functions that transitively reference browser UI APIs (`window`, `document`, `alert`, `confirm`, `prompt`, `history`, `location`, timers, `navigator`) are **never** extracted (`interface: '<label>()' uses browser UI APIs; not extracted`).
+  - Direct browser/DOM APIs and missing imports stay unsupported and are not converted into callbacks.
+  - Asynchronous or result-dependent handlers (`await`, value-position calls such as `const r = saveTask(x)` or `saveTask(x).then(...)`, and callbacks with non-`void` return types) are rejected as a whole handler without partial state mutations.
+  - `null`, `undefined`, `void`, `unknown`, or `unknown`-element nullable parameter types are rejected (`interface: unresolved type for external action '<label>'`).
+  - Conflicting call-site argument types and collisions against state, reducer state, props, prop callbacks, optional callback `connected-*` presence names, component locals/destructured bindings, helpers, module constants, or Slint keywords / built-in properties emit diagnostics and omit the binding (never silently renaming).
+- **Terminal summary only:** The extracted interface summary and diagnostics print to the terminal; no JSON, Markdown, Rust, or extra files are generated (`app.slint` remains the sole output artifact).
+- **Minified production bundles:** Root input properties, models, and optional callbacks extract cleanly from Vite production bundles (with inferred struct names where TypeScript names are erased). Because bundlers inline imports, minify function names, and rewrite sequential calls into comma/arrow expressions, exact external-action callback extraction is guaranteed on source TSX rather than minified bundles.
+- **Deferred:** Automatic asynchronous result-property generation and returning callbacks.

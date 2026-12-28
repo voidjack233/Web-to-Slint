@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable, Literal
 
 from bs4 import BeautifulSoup
 
 from ..ir import Diagnostic
-from .module_scope import ModuleScope
+from .module_scope import Function, ModuleScope, resolve_binding
+
+ImportKind = Literal["pure", "opaque", "missing"]
 from .script_ast import (
     JSArrowFunc,
     JSIdent,
@@ -334,3 +337,44 @@ def function_scopes(graph: ModuleGraph, base_dir: Path | None) -> dict[str, Modu
                 scope.functions["#default"] = decl
                 scope.exports["default"] = (key, "#default")
     return scopes
+
+
+def classify_import_binding(
+    modules: dict[str, ModuleScope],
+    module_id: str | None,
+    local_name: str,
+    member: str | None = None,
+    *,
+    pure_check: Callable[[str, Function], bool] | None = None,
+) -> ImportKind:
+    """Classify an imported binding as pure, opaque, or missing."""
+    if module_id is None:
+        return "missing"
+    scope = modules.get(module_id)
+    if scope is None:
+        return "missing"
+    if member is None and local_name in scope.external_imports:
+        return "opaque"
+    link = scope.imports.get(local_name)
+    if link is not None and (link[1] == "*") == (member is not None):
+        link_mod, link_sym = link[0], member or link[1]
+        link_scope = modules.get(link_mod)
+        if link_scope is not None and link_sym in link_scope.opaque_exports:
+            return "opaque"
+    target = resolve_binding(modules, module_id, local_name, member)
+    if target is None:
+        return "missing"
+    target_mod, target_sym = target
+    target_scope = modules.get(target_mod)
+    if target_scope is None:
+        return "missing"
+    if target_sym in target_scope.opaque_exports or target_sym in target_scope.mutable:
+        return "opaque"
+    if target_sym in target_scope.constants:
+        return "pure"
+    fn = target_scope.functions.get(target_sym)
+    if fn is not None:
+        if pure_check is not None:
+            return "pure" if pure_check(target_mod, fn) else "opaque"
+        return "pure"
+    return "missing"

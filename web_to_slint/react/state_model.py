@@ -524,6 +524,8 @@ class HandlerStateEnv:
     tainted_states: set[str] = field(default_factory=set)
     tainted_collection_states: set[str] = field(default_factory=set)
     local_counter: int = 0
+    external_actions: dict[tuple[str, str | None], str] = field(default_factory=dict)
+    rejected_handlers: dict[SourceSpan, str] = field(default_factory=dict)
 
     def init_snapshot(self) -> None:
         self.snapshot = {s: IRVarRefExpr("state", s) for s in self.state_order}
@@ -2180,6 +2182,26 @@ def _lower_stmts(
                     cur_effects.append(_lower_callback_call(expr, key, state_env, cur_locals, js_env))
                     continue
 
+                if state_env.external_actions:
+                    ext_key: tuple[str, str | None] | None = None
+                    if isinstance(expr.callee, JSIdent) and expr.callee.name not in cur_locals and expr.callee.name not in cur_helpers:
+                        ext_key = (expr.callee.name, None)
+                    elif (
+                        isinstance(expr.callee, JSMemberExpr)
+                        and isinstance(expr.callee.obj, JSIdent)
+                        and expr.callee.prop is not None
+                        and not expr.callee.computed
+                        and expr.callee.obj.name not in cur_locals
+                        and expr.callee.obj.name not in cur_helpers
+                        and expr.callee.obj.name != state_env.props_object_name
+                    ):
+                        ext_key = (expr.callee.obj.name, expr.callee.prop)
+                    if ext_key is not None and ext_key in state_env.external_actions:
+                        cur_effects.append(
+                            _lower_callback_call(expr, state_env.external_actions[ext_key], state_env, cur_locals, js_env)
+                        )
+                        continue
+
                 if (
                     js_env.pure_functions is not None
                     and not (isinstance(expr.callee, JSIdent) and expr.callee.name in cur_locals)
@@ -2477,13 +2499,23 @@ def lower_react_event_handler(
     state_env.init_snapshot()
     state_env.extra_locals = dict(event_param_override or {})
     state_env.event_param_names = set()
-    state_env.last_summary.span = getattr(handler_expr, "span", None)
+    h_span = getattr(handler_expr, "span", None)
+    state_env.last_summary.span = h_span
+    if h_span is not None and h_span in state_env.rejected_handlers:
+        return [], [IRUnsupportedAction("handler", state_env.rejected_handlers[h_span], reported=True)]
 
     if isinstance(handler_expr, JSIdent):
         if handler_expr.name in state_env.helpers:
             handler_expr = state_env.helpers[handler_expr.name]
+            resolved_span = getattr(handler_expr, "span", None)
+            if resolved_span is not None and resolved_span in state_env.rejected_handlers:
+                return [], [IRUnsupportedAction("handler", state_env.rejected_handlers[resolved_span], reported=True)]
         elif handler_expr.name in state_env.callback_aliases:
             name = state_env.callback_aliases[handler_expr.name]
+            call = JSCallExpr(handler_expr, [], handler_expr.span)
+            return [], [_lower_callback_call(call, name, state_env, {}, js_env)]
+        elif (handler_expr.name, None) in state_env.external_actions:
+            name = state_env.external_actions[(handler_expr.name, None)]
             call = JSCallExpr(handler_expr, [], handler_expr.span)
             return [], [_lower_callback_call(call, name, state_env, {}, js_env)]
         else:

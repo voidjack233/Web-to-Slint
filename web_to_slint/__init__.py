@@ -90,6 +90,7 @@ def compile_html(
     extra_css: list[str | Path] | None = None,
     base_url: str | None = None,
     assume_hover: bool = True,
+    extract_interface: bool = False,
 ) -> CompileResult:
     reg = registry or Registry()
     resolved_base = base_url
@@ -113,6 +114,7 @@ def compile_html(
             extra_css=extra_css,
             base_url=eff_base,
             assume_hover=assume_hover,
+            extract_interface=extract_interface,
         )
         if vite_diags:
             ir_doc.diagnostics[:0] = vite_diags
@@ -156,6 +158,7 @@ def compile_file(
     extra_css: list[str | Path] | None = None,
     base_url: str | None = None,
     assume_hover: bool = True,
+    extract_interface: bool = False,
 ) -> CompileResult:
     reg = registry or Registry()
     path = Path(html_path).resolve()
@@ -170,6 +173,7 @@ def compile_file(
                 extra_css=extra_css,
                 base_url=base_url or "/",
                 assume_hover=assume_hover,
+                extract_interface=extract_interface,
             )
             return compile_ir(
                 ir_doc, registry=reg, window_constraints=window_constraints
@@ -185,6 +189,7 @@ def compile_file(
             extra_css=extra_css,
             base_url=base_url,
             assume_hover=assume_hover,
+            extract_interface=extract_interface,
         )
     if enable_js:
         html = path.read_text(encoding="utf-8")
@@ -231,6 +236,7 @@ def translate(
     extra_css: list[str | Path] | None = None,
     base_url: str | None = None,
     assume_hover: bool = True,
+    extract_interface: bool = False,
 ) -> str:
     out_dir = Path(output_path).resolve().parent if output_path is not None else None
     result = compile_file(
@@ -242,9 +248,14 @@ def translate(
         extra_css=extra_css,
         base_url=base_url,
         assume_hover=assume_hover,
+        extract_interface=extract_interface,
     )
     for diag in result.diagnostics:
         print(f"{diag.level.capitalize()}: {diag.message}")
+    if extract_interface and result.ir.interface_summary is not None:
+        from .react.boundary_model import format_slint_interface_summary
+
+        print(format_slint_interface_summary(result.slint_doc, result.ir))
 
     if output_path is not None:
         Path(output_path).write_text(result.code, encoding="utf-8")

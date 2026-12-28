@@ -3,8 +3,9 @@ from __future__ import annotations
 import re
 from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
+from .boundary_model import BoundaryPlan, classify_boundary, format_interface_summary
 from ..assets import format_slint_asset_path, is_remote_url, resolve_web_asset
 from ..ir import (
     ConversionStrategy,
@@ -872,6 +873,7 @@ class _ComponentLowerer:
         types: ReactTypes,
         params: dict[str, list[ReactPropParam]],
         diagnostics: list[Diagnostic],
+        boundary_plan: BoundaryPlan | None = None,
     ):
         self.model = model
         self.registry = registry
@@ -880,6 +882,7 @@ class _ComponentLowerer:
         self.const_decls = const_decls
         self.types = types
         self.params = params
+        self.boundary_plan = boundary_plan
         self.component_inits: dict[str, list[IRAction]] = {}
         self.component_changes: dict[str, list[IRPropertyChange]] = {}
         self.component_deferred_inits: dict[str, list[IRAction]] = {}
@@ -1017,13 +1020,16 @@ class _ComponentLowerer:
                     self.diag("warning", f"unresolved type in callback '{pp.name}' on '<{comp.name}>'", pp.span)
                     continue
                 callback_types[pp.name] = sig.params
-                callback_decls.append(IRCallbackDecl(pp.name, list(sig.params), sig.result))
-                if pp.name in root_props:
+                cb_origin: Literal["source", "interface"] = (
+                    "interface" if (is_root and self.boundary_plan is not None) else "source"
+                )
+                callback_decls.append(IRCallbackDecl(pp.name, list(sig.params), sig.result, origin=cb_origin))
+                if pp.name in root_props and not (is_root and self.boundary_plan is not None):
                     self.diag("warning", f"JS callback '{pp.name}' passed to the React root requires a native connection", pp.span)
                 if key in self.types.optional_callbacks:
                     presence = _presence_prop(pp.name)
                     optional_callback_props[pp.name] = presence
-                    prop_decls.append(IRPropDecl(presence, IRType.bool(), visibility="in"))
+                    prop_decls.append(IRPropDecl(presence, IRType.bool(), visibility="in", origin=cb_origin))
                     snapshot_props[presence] = (IRVarRefExpr("prop", presence), IRType.bool())
                 continue
             p_type = self.types.props.get(key, IRType.unknown())
@@ -1059,7 +1065,10 @@ class _ComponentLowerer:
                     def_ir = entry_value
                 else:
                     self.diag("warning", f"incompatible binding for root prop '{pp.name}' of type '{p_type}'", pp.span)
-            prop_decls.append(IRPropDecl(pp.name, p_type, def_ir, visibility="in"))
+            prop_origin: Literal["source", "interface"] = (
+                "interface" if (is_root and self.boundary_plan is not None) else "source"
+            )
+            prop_decls.append(IRPropDecl(pp.name, p_type, def_ir, visibility="in", origin=prop_origin))
             snapshot_props[pp.name] = (ref, p_type)
             if comp.props_object_name:
                 init_env.object_bindings[(comp.props_object_name, pp.name)] = (ref, p_type)
@@ -1291,6 +1300,19 @@ class _ComponentLowerer:
             model=self.model,
             struct_registry=self.struct_registry,
         )
+        external_actions_map: dict[tuple[str, str | None], str] = {}
+        rejected_handlers_map: dict[SourceSpan, str] = {}
+        if is_root and self.boundary_plan is not None:
+            for parts, ext_act in self.boundary_plan.action_by_callee.items():
+                if not ext_act.from_prop:
+                    callback_names.add(ext_act.name)
+                    callback_types[ext_act.name] = ext_act.param_types
+                    callback_decls.append(
+                        IRCallbackDecl(ext_act.name, list(ext_act.param_types), None, origin="interface")
+                    )
+                    external_actions_map[parts] = ext_act.name
+            rejected_handlers_map = dict(self.boundary_plan.rejected_handlers)
+
         state_env = HandlerStateEnv(
             state_order=state_order,
             state_types=state_types,
@@ -1307,6 +1329,8 @@ class _ComponentLowerer:
             alloc_scratch=_alloc_scratch,
             props_object_name=comp.props_object_name,
             ownership=ownership_report,
+            external_actions=external_actions_map,
+            rejected_handlers=rejected_handlers_map,
         )
 
         # Determine component-local constants referenced directly.
@@ -2185,6 +2209,7 @@ def lower_react_app_to_ir(
     assume_hover: bool = True,
     base_url: str = "/",
     asset_path: Callable[[Path], str] | None = None,
+    extract_interface: bool = False,
 ) -> IRDocument:
     """Lower a shared ReactAppModel into a framework-agnostic Reactive IRDocument."""
     reg = registry or Registry()
@@ -2234,6 +2259,9 @@ def lower_react_app_to_ir(
     bindings = {k: (IRVarRefExpr("const", k), t) for k, (_, _, t) in const_decls.items()}
     bindings.update({k: (IRAssetExpr(asset_path(v)), IRType.image()) for k, v in model.asset_bindings.items()})
     types = infer_react_types(model, params, struct_registry, bindings, warn)
+    boundary_plan = (
+        classify_boundary(model, types, struct_registry) if extract_interface else None
+    )
     lowerer = _ComponentLowerer(
         model=model,
         registry=reg,
@@ -2243,6 +2271,7 @@ def lower_react_app_to_ir(
         types=types,
         params=params,
         diagnostics=diagnostics,
+        boundary_plan=boundary_plan,
     )
 
     ir_components: list[IRComponent] = []
@@ -2321,6 +2350,10 @@ def lower_react_app_to_ir(
     if aliases:
         ir_doc.structs = [st for st in ir_doc.structs if st.name not in aliases]
         ir_doc = _rename_structs(ir_doc, aliases)
+
+    if boundary_plan is not None:
+        ir_doc.diagnostics.extend(boundary_plan.diagnostics)
+        ir_doc.interface_summary = format_interface_summary(ir_doc, boundary_plan)
 
     # Combine CSS from HTML links, inline <style>, JS/TS CSS imports, explicit --css,
     # and auto-discovered compiled Tailwind CSS when @import "tailwindcss" is present.

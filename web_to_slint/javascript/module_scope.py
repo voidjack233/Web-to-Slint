@@ -20,6 +20,10 @@ class ModuleScope:
 
     # A mutable binding still shadows a same-named import or built-in.
     mutable: set[str] = field(default_factory=set)
+    # Non-local package imports (local name -> module specifier), excluding React runtime packages.
+    external_imports: dict[str, str] = field(default_factory=dict)
+    # Exported symbols in this module whose declarations are opaque (e.g. async functions).
+    opaque_exports: set[str] = field(default_factory=set)
 
 
 def resolve_binding(
