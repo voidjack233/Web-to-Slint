@@ -8,7 +8,6 @@ from ..ir import (
     IRAction,
     IRBinaryExpr,
     IRCallExpr,
-    IRCollectionExpr,
     IRCollectionMutateAction,
     IREmitCallbackAction,
     IRExpr,
@@ -16,7 +15,6 @@ from ..ir import (
     IRIfAction,
     IRIndexExpr,
     IRLetAction,
-    IRListConcatExpr,
     IRListLiteralExpr,
     IRLiteralExpr,
     IRSetFieldAction,
@@ -54,9 +52,7 @@ from ..javascript.script_ast import (
     JSSpreadElement,
     JSStmt,
     JSTernaryExpr,
-    JSUnsupportedExpr,
     JSUnsupportedStmt,
-    JSUpdateExpr,
     JSVarDecl,
     SourceSpan,
     normalize_handler_statements,
@@ -137,24 +133,6 @@ def _substitute_state_ref(expr: IRExpr, old_name: str, new_expr: IRExpr) -> IREx
             [_substitute_state_ref(it, old_name, new_expr) for it in expr.items],
             expr.element_type,
         )
-    if isinstance(expr, IRListConcatExpr):
-        return IRListConcatExpr(
-            [(_substitute_state_ref(it, old_name, new_expr), is_sp) for it, is_sp in expr.parts],
-            expr.element_type,
-        )
-    if isinstance(expr, IRCollectionExpr):
-        from dataclasses import replace as _replace
-        stages = tuple(
-            _replace(
-                st,
-                expression=_substitute_state_ref(st.expression, old_name, new_expr) if st.expression is not None else None,
-                initial=_substitute_state_ref(st.initial, old_name, new_expr) if st.initial is not None else None,
-                order=_replace(st.order, descending=_substitute_state_ref(st.order.descending, old_name, new_expr))
-                if st.order is not None else None,
-            )
-            for st in expr.stages
-        )
-        return IRCollectionExpr(_substitute_state_ref(expr.source, old_name, new_expr), expr.source_type, expr.fresh_source, stages)
     if isinstance(expr, IRStructLiteralExpr):
         return IRStructLiteralExpr(
             expr.struct_name,
@@ -191,18 +169,6 @@ def _collect_state_refs(expr: IRExpr, out: set[str]) -> None:
     elif isinstance(expr, IRListLiteralExpr):
         for it in expr.items:
             _collect_state_refs(it, out)
-    elif isinstance(expr, IRListConcatExpr):
-        for it, _ in expr.parts:
-            _collect_state_refs(it, out)
-    elif isinstance(expr, IRCollectionExpr):
-        _collect_state_refs(expr.source, out)
-        for st in expr.stages:
-            if st.expression is not None:
-                _collect_state_refs(st.expression, out)
-            if st.initial is not None:
-                _collect_state_refs(st.initial, out)
-            if st.order is not None:
-                _collect_state_refs(st.order.descending, out)
     elif isinstance(expr, IRStructLiteralExpr):
         for v in expr.fields.values():
             _collect_state_refs(v, out)
@@ -254,24 +220,6 @@ def _substitute_prop_ref(expr: IRExpr, prop_name: str, new_expr: IRExpr) -> IREx
             [_substitute_prop_ref(it, prop_name, new_expr) for it in expr.items],
             expr.element_type,
         )
-    if isinstance(expr, IRListConcatExpr):
-        return IRListConcatExpr(
-            [(_substitute_prop_ref(it, prop_name, new_expr), is_sp) for it, is_sp in expr.parts],
-            expr.element_type,
-        )
-    if isinstance(expr, IRCollectionExpr):
-        from dataclasses import replace as _replace
-        stages = tuple(
-            _replace(
-                st,
-                expression=_substitute_prop_ref(st.expression, prop_name, new_expr) if st.expression is not None else None,
-                initial=_substitute_prop_ref(st.initial, prop_name, new_expr) if st.initial is not None else None,
-                order=_replace(st.order, descending=_substitute_prop_ref(st.order.descending, prop_name, new_expr))
-                if st.order is not None else None,
-            )
-            for st in expr.stages
-        )
-        return IRCollectionExpr(_substitute_prop_ref(expr.source, prop_name, new_expr), expr.source_type, expr.fresh_source, stages)
     if isinstance(expr, IRStructLiteralExpr):
         return IRStructLiteralExpr(
             expr.struct_name,
@@ -308,18 +256,6 @@ def _collect_prop_refs(expr: IRExpr, out: set[str]) -> None:
     elif isinstance(expr, IRListLiteralExpr):
         for it in expr.items:
             _collect_prop_refs(it, out)
-    elif isinstance(expr, IRListConcatExpr):
-        for it, _ in expr.parts:
-            _collect_prop_refs(it, out)
-    elif isinstance(expr, IRCollectionExpr):
-        _collect_prop_refs(expr.source, out)
-        for st in expr.stages:
-            if st.expression is not None:
-                _collect_prop_refs(st.expression, out)
-            if st.initial is not None:
-                _collect_prop_refs(st.initial, out)
-            if st.order is not None:
-                _collect_prop_refs(st.order.descending, out)
     elif isinstance(expr, IRStructLiteralExpr):
         for v in expr.fields.values():
             _collect_prop_refs(v, out)
@@ -560,16 +496,6 @@ def _is_prevent_default_or_stop(expr: JSCallExpr, ev_params: set[str]) -> str | 
     return None
 
 
-@dataclass(frozen=True)
-class ReducerBinding:
-    state_name: str
-    reducer_name: str
-    fn: JSArrowFunc | JSFuncDecl
-    owner_file: str | None
-    is_local: bool
-    span: SourceSpan | None = None
-
-
 @dataclass
 class HandlerStateEnv:
     state_order: list[str]
@@ -580,8 +506,6 @@ class HandlerStateEnv:
     derived_bindings: dict[str, tuple[IRExpr, IRType]]
     helpers: dict[str, JSFuncDecl | JSArrowFunc]
     alloc_scratch: Callable[[str, IRType, IRExpr], str]
-    reducers: dict[str, ReducerBinding] = field(default_factory=dict)
-    reducer_states: frozenset[str] = frozenset()
     memo_types: dict[str, IRType] = field(default_factory=dict)
     callback_types: dict[str, tuple[IRType, ...]] = field(default_factory=dict)
     callback_aliases: dict[str, str] = field(default_factory=dict)
@@ -608,7 +532,6 @@ class HandlerStateEnv:
             s: CollectionPlan(base="snapshot", ops=())
             for s in self.state_order
             if self.state_types.get(s, IRType.unknown()).kind == "list"
-            and s not in self.reducer_states
         }
         self.last_summary = HandlerBatchSummary()
         self.tainted_states = set()
@@ -2065,89 +1988,6 @@ def _lower_stmts(
                             state_env.event_param_names = prev_ev
                         continue
 
-                    # Rust-owned useReducer dispatch call (unless shadowed by local var).
-                    if callee_name in state_env.reducers and callee_name not in cur_locals:
-                        r_bind = state_env.reducers[callee_name]
-                        target_state = r_bind.state_name
-                        s_type = state_env.state_types[target_state]
-                        if len(expr.args) != 1:
-                            js_env.diag(
-                                "warning",
-                                f"useReducer dispatch '{callee_name}' must be called directly with one action",
-                                expr.span,
-                            )
-                            state_env.tainted_states.add(target_state)
-                            cur_effects.append(
-                                IRUnsupportedAction(f"{callee_name}(...)", "invalid dispatch arity", reported=True)
-                            )
-                            continue
-                        if js_env.pure_functions is None:
-                            state_env.tainted_states.add(target_state)
-                            continue
-                        prev_locals = dict(js_env.local_exprs)
-                        prev_ev = js_env.active_event_param
-                        prev_render = js_env.render_bindings
-                        try:
-                            js_env.render_bindings = {
-                                **{name: (ref, state_env.state_types[name]) for name, ref in state_env.snapshot.items()},
-                                **state_env.prop_bindings,
-                                **state_env.derived_bindings,
-                            }
-                            js_env.local_exprs = dict(cur_locals)
-                            for s_name, snap_e in state_env.snapshot.items():
-                                if s_name not in js_env.local_exprs:
-                                    js_env.local_exprs[s_name] = (snap_e, state_env.state_types[s_name])
-                            for p_name, (p_e, p_t) in state_env.prop_bindings.items():
-                                if p_name not in js_env.local_exprs:
-                                    js_env.local_exprs[p_name] = (p_e, p_t)
-                            for d_name, (d_e, d_t) in state_env.derived_bindings.items():
-                                if d_name not in js_env.local_exprs:
-                                    js_env.local_exprs[d_name] = (d_e, d_t)
-                            for ev_nm in state_env.event_param_names:
-                                js_env.active_event_param = ev_nm
-                                break
-                            closure_frame = (
-                                js_env.pure_functions._render_frame(js_env) if r_bind.is_local else None
-                            )
-                            next_ir, next_t = js_env.pure_functions.call_reducer(
-                                r_bind.reducer_name,
-                                r_bind.fn,
-                                r_bind.owner_file,
-                                cur_pending[target_state],
-                                s_type,
-                                expr.args[0],
-                                js_env,
-                                expr.span,
-                                closure=closure_frame,
-                                expected=s_type,
-                            )
-                        finally:
-                            js_env.local_exprs = prev_locals
-                            js_env.active_event_param = prev_ev
-                            js_env.render_bindings = prev_render
-                        if contains_unsupported(next_ir):
-                            state_env.tainted_states.add(target_state)
-                            cur_effects.append(
-                                IRUnsupportedAction(f"{callee_name}(...)", "unsupported reducer dispatch", reported=True)
-                            )
-                        else:
-                            converted = coerce_value(next_ir, next_t, s_type, js_env.struct_registry)
-                            if converted is None:
-                                js_env.diag(
-                                    "warning",
-                                    f"reducer '{r_bind.reducer_name}' returned incompatible type '{next_t}' for state '{target_state}' ('{s_type}')",
-                                    expr.span,
-                                )
-                                state_env.tainted_states.add(target_state)
-                                cur_effects.append(
-                                    IRUnsupportedAction(f"{callee_name}(...)", "incompatible reducer return type", reported=True)
-                                )
-                            else:
-                                cur_pending[target_state] = converted
-                                state_env.last_summary.written_states.add(target_state)
-                        continue
-
-                    # React useState setter call (unless shadowed by local var).
                     if callee_name in state_env.setter_to_state and callee_name not in cur_locals:
                         target_state = state_env.setter_to_state[callee_name]
                         s_type = state_env.state_types[target_state]
@@ -2461,7 +2301,6 @@ def _flush_pending_states(
             if s not in state_env.tainted_states
             and (
                 state_env.state_types.get(s, IRType.unknown()).kind != "list"
-                or s in state_env.reducer_states
             )
             and not _ir_expr_equal(final_pending[s], state_env.snapshot[s])
         ]
@@ -2471,7 +2310,6 @@ def _flush_pending_states(
         for s in state_env.state_order
         if s not in state_env.tainted_states
         and state_env.state_types.get(s, IRType.unknown()).kind == "list"
-        and s not in state_env.reducer_states
         and not col_map.get(s, CollectionPlan()).is_noop
     ]
     dirty = [s for s in state_env.state_order if s in dirty_scalars or s in dirty_cols]
@@ -2644,13 +2482,6 @@ def lower_react_event_handler(
     if isinstance(handler_expr, JSIdent):
         if handler_expr.name in state_env.helpers:
             handler_expr = state_env.helpers[handler_expr.name]
-        elif handler_expr.name in state_env.reducers:
-            js_env.diag(
-                "warning",
-                f"useReducer dispatch '{handler_expr.name}' must be called directly with one action",
-                handler_expr.span,
-            )
-            return [], [IRUnsupportedAction(handler_expr.name, "bare dispatch used as event handler", reported=True)]
         elif handler_expr.name in state_env.callback_aliases:
             name = state_env.callback_aliases[handler_expr.name]
             call = JSCallExpr(handler_expr, [], handler_expr.span)

@@ -71,10 +71,32 @@ def statement_names(stmt):
     return set()
 
 
-def memo_issues(comp: ReactComponentDef, collection_initializers=()):
-    """Validate memo calls and selected materialized collection declarations."""
-    checked_spans = set(comp.memo_calls) | set(collection_initializers)
-    if not checked_spans:
+def is_materialized_filter_map(stmt: JSVarDecl, memos) -> bool:
+    """Recognize materialized chains so they receive a specific diagnostic."""
+    expr = stmt.init
+    if isinstance(expr, JSCallExpr) and expr.span in memos and expr.args:
+        calculation = expr.args[0]
+        if not isinstance(calculation, JSArrowFunc) or calculation.params:
+            return False
+        expr = calculation.body
+        if isinstance(expr, list):
+            if len(expr) != 1 or not isinstance(expr[0], JSReturnStmt):
+                return False
+            expr = expr[0].value
+
+    def method(expr, name):
+        return (
+            isinstance(expr, JSCallExpr) and not expr.optional
+            and isinstance(expr.callee, JSMemberExpr) and not expr.callee.optional
+            and not expr.callee.computed and expr.callee.prop == name
+        )
+
+    return method(expr, "map") and method(expr.callee.obj, "filter")
+
+
+def memo_issues(comp: ReactComponentDef):
+    """Validate render-local memo dependencies."""
+    if not comp.memo_calls:
         return {}
     declarations = dict(comp.helpers)
     positions = {name: fn.span for name, fn in comp.helpers.items() if isinstance(fn, JSArrowFunc)}
@@ -114,7 +136,7 @@ def memo_issues(comp: ReactComponentDef, collection_initializers=()):
     issues = {}
     for stmt in comp.local_stmts:
         call = getattr(stmt, "init", None)
-        if call is None or call.span not in checked_spans:
+        if call is None or call.span not in comp.memo_calls:
             continue
         names = statement_names(stmt)
         refs = set().union(*(reachable(name) for name in names))
@@ -130,10 +152,7 @@ def memo_issues(comp: ReactComponentDef, collection_initializers=()):
             continue
         mutable = sorted(writes & (names | refs))
         if mutable:
-            if call.span in comp.memo_calls:
-                issues[call.span] = f"render-time mutation of '{mutable[0]}' makes memoization observable"
-            else:
-                issues[call.span] = f"render-time mutation of '{mutable[0]}' prevents collection materialization"
+            issues[call.span] = f"render-time mutation of '{mutable[0]}' makes memoization observable"
     return issues
 
 

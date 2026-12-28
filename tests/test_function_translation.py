@@ -27,6 +27,24 @@ class TestFunctionTranslation(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_date_annotation_and_unsupported_application_operations_are_diagnosed(self):
+        result = self.compile({"App.tsx": """
+import {useState} from 'react';
+function format(date: Date) { return date.toISOString(); }
+export default function App() {
+    const [date] = useState<Date>(new Date());
+    const [random] = useState(Math.random());
+    const [parsed] = useState(JSON.parse('{"label":"example"}'));
+    return <main><p>Interface</p><p>{format(date)} {random} {parsed.label}</p></main>;
+}
+"""})
+        warnings = [d.message for d in result.diagnostics if d.level == "warning"]
+        for operation in ("Date construction", "Math.random()", "JSON.parse()"):
+            self.assertTrue(any(operation in message for message in warnings), warnings)
+        self.assertFalse(result.ir.state)
+        self.assertIn("Interface", result.code)
+        self.check_native(result.code)
+
     def test_module_aliases_typed_returns_defaults_and_nested_capture(self):
         result = self.compile({
             "first.ts": """

@@ -12,20 +12,17 @@ from .converter import (
     WindowConstraints,
 )
 from .emitter import emit_slint
-from .bundle import BundleResult, compile_bundle
 from .ir import Diagnostic, IRDocument
 from .parser import parse_file, parse_html
 from .registry import Registry
 
 __all__ = [
-    "BundleResult",
     "CompileResult",
     "DEFAULT_MIN_WINDOW_HEIGHT",
     "DEFAULT_MIN_WINDOW_WIDTH",
     "UNSET",
     "WindowConstraints",
     "compile_file",
-    "compile_bundle",
     "compile_html",
     "compile_ir",
     "translate",

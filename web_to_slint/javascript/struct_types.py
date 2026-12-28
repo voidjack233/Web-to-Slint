@@ -282,36 +282,6 @@ def select_present(expr: IRExpr, present: Callable[[IRExpr], IRExpr], absent: IR
     return IRTernaryExpr(has_value(expr), present(field_expr(expr, "value")), absent)
 
 
-def narrow_ts_number_hint(hint: IRType, concrete: IRType, reg: StructRegistry) -> IRType:
-    """Narrow TypeScript ``number`` (float) hints to ``int`` where concrete evidence is int."""
-    if hint.kind == "float" and concrete.kind == "int":
-        return IRType.int()
-    if hint.kind == "list" and concrete.kind == "list" and hint.element_type and concrete.element_type:
-        elem = narrow_ts_number_hint(hint.element_type, concrete.element_type, reg)
-        return IRType.list_of(elem) if elem != hint.element_type else hint
-    if hint.kind == "nullable" and hint.element_type:
-        c_elem = concrete.element_type if concrete.kind == "nullable" else concrete
-        if c_elem is not None and c_elem.kind not in ("null", "undefined", "unknown"):
-            elem = narrow_ts_number_hint(hint.element_type, c_elem, reg)
-            if elem != hint.element_type:
-                return IRType.nullable(elem, *hint.absence)
-        return hint
-    if hint.kind == concrete.kind == "struct":
-        h_st, c_st = reg.get(hint.struct_name), reg.get(concrete.struct_name)
-        if h_st is not None and c_st is not None:
-            c_map = {f.name: f.field_type for f in c_st.fields}
-            new_fields = {}
-            changed = False
-            for f in h_st.fields:
-                nf = narrow_ts_number_hint(f.field_type, c_map[f.name], reg) if f.name in c_map else f.field_type
-                new_fields[f.name] = nf
-                if nf != f.field_type:
-                    changed = True
-            if changed:
-                return IRType.struct_ref(reg.register_inferred(h_st.name, new_fields))
-    return hint
-
-
 def coerce_value(
     expr: IRExpr, actual: IRType, expected: IRType, reg: StructRegistry | None
 ) -> IRExpr | None:

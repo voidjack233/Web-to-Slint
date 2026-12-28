@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import math
-import re
-import sys
 
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable
@@ -11,17 +9,12 @@ if TYPE_CHECKING:
     from .function_lowerer import FunctionCompiler, FunctionFrame
 
 from ..ir import (
-    COLLECTION_ITEM,
     Diagnostic,
     IRBinaryExpr,
     IRCallExpr,
-    IRCollectionExpr,
-    IRCollectionStage,
     IRExpr,
     IRFieldAccessExpr,
     IRIndexExpr,
-    IRJsonParseExpr,
-    IRListConcatExpr,
     IRListLiteralExpr,
     IRLiteralExpr,
     IRNode,
@@ -37,7 +30,6 @@ from .registry import JSMappingRegistry, get_js_mapping_registry
 from .script_ast import (
     JS_UNDEFINED,
     JSArrayLiteral,
-    JSArrayPattern,
     JSArrowFunc,
     JSAssignExpr,
     JSBinaryExpr,
@@ -51,7 +43,6 @@ from .script_ast import (
     JSMemberExpr,
     JSNewExpr,
     JSObjectLiteral,
-    JSObjectPattern,
     JSReturnStmt,
     JSSpreadElement,
     JSTemplateLiteral,
@@ -123,7 +114,6 @@ class JSLoweringEnv:
     function_frame: FunctionFrame | None = None
     module_id: str | None = None
     strict_pure: bool = False
-    collection_target: bool = False
     virtual_objects: set[str] = field(default_factory=set)
     # Track excluded nullish tags for chained narrowing (e.g. x === undefined ? ... : x === null ? ... : x).
     narrowed_absences: dict[tuple[str, ...], frozenset[str]] = field(default_factory=dict)
@@ -205,19 +195,6 @@ def contains_unsupported(expr: IRExpr) -> bool:
         return contains_unsupported(expr.target)
     if isinstance(expr, IRListLiteralExpr):
         return any(contains_unsupported(item) for item in expr.items)
-    if isinstance(expr, IRListConcatExpr):
-        return any(contains_unsupported(item) for item, _ in expr.parts)
-    if isinstance(expr, IRCollectionExpr):
-        if contains_unsupported(expr.source):
-            return True
-        for stage in expr.stages:
-            if stage.expression is not None and contains_unsupported(stage.expression):
-                return True
-            if stage.initial is not None and contains_unsupported(stage.initial):
-                return True
-            if stage.order is not None and contains_unsupported(stage.order.descending):
-                return True
-        return False
     if isinstance(expr, IRStructLiteralExpr):
         return any(contains_unsupported(v) for v in expr.fields.values())
     return False
@@ -615,22 +592,6 @@ def _lift_static_list_to_ir(
     return IRListLiteralExpr(items_sc, et), IRType.list_of(et)
 
 
-# JavaScript Number constants have IEEE 754 binary64 values.
-_NUMERIC_CONSTANTS = {
-    "Math": {
-        "E": math.e, "PI": math.pi, "LN2": math.log(2), "LN10": math.log(10),
-        "LOG2E": math.log2(math.e), "LOG10E": math.log10(math.e),
-        "SQRT1_2": float.fromhex("0x1.6a09e667f3bcdp-1"), "SQRT2": math.sqrt(2),
-    },
-    "Number": {
-        "EPSILON": sys.float_info.epsilon, "MAX_VALUE": sys.float_info.max,
-        "MIN_VALUE": float.fromhex("0x0.0000000000001p-1022"),
-        "MAX_SAFE_INTEGER": 9007199254740991.0, "MIN_SAFE_INTEGER": -9007199254740991.0,
-        "POSITIVE_INFINITY": math.inf, "NEGATIVE_INFINITY": -math.inf, "NaN": math.nan,
-    },
-}
-
-
 def _unshadowed(name: str, env: JSLoweringEnv) -> bool:
     return not (
         name in env.local_exprs or name in env.unsupported_locals or name in env.virtual_objects
@@ -639,410 +600,10 @@ def _unshadowed(name: str, env: JSLoweringEnv) -> bool:
     )
 
 
-def _number_literal(value: int | float) -> int | float:
-    if isinstance(value, float) and -(2**31) <= value < 2**31 and value.is_integer():
-        if value != 0 or math.copysign(1.0, value) > 0:
-            return int(value)
-    if isinstance(value, int) and not -(2**31) <= value < 2**31:
-        try:
-            return float(value)
-        except OverflowError:
-            return math.inf if value > 0 else -math.inf
-    return value
-
-
-def _native_numeric_literal(expr: JSExpr, env: JSLoweringEnv):
-    if isinstance(expr, JSLiteral) and expr.kind in ("int", "float"):
-        return _number_literal(expr.value)
-    if isinstance(expr, JSUnaryExpr) and expr.op == "-" and isinstance(expr.arg, JSLiteral):
-        if expr.arg.kind in ("int", "float"):
-            return -0.0 if expr.arg.value == 0 else _number_literal(-expr.arg.value)
-    if isinstance(expr, JSIdent) and expr.name in ("NaN", "Infinity") and _unshadowed(expr.name, env):
-        return math.nan if expr.name == "NaN" else math.inf
-    if isinstance(expr, JSMemberExpr) and isinstance(expr.obj, JSIdent):
-        namespace = _NUMERIC_CONSTANTS.get(expr.obj.name)
-        if namespace is not None and _unshadowed(expr.obj.name, env):
-            return namespace.get(static_member_key(expr), _UNSET)
-    return _UNSET
-
-
-_STATIC_UTC_ISO_RE = re.compile(
-    r"^(?:[+-]\d{6}|\d{4})(?:-\d{2}(?:-\d{2})?)?(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:\d{2}))?$"
-)
-
-
-def _is_static_utc_iso(raw: str) -> bool:
-    """Return True when an ISO string is strictly UTC (date-only or explicit Z/±HH:MM offset)."""
-    if "T" not in raw:
-        return True
-    return bool(_STATIC_UTC_ISO_RE.match(raw))
-
-
-_DATE_UTC_GETTERS = {
-    "getUTCFullYear": "date.get_utc_full_year",
-    "getUTCMonth": "date.get_utc_month",
-    "getUTCDate": "date.get_utc_date",
-    "getUTCDay": "date.get_utc_day",
-    "getUTCHours": "date.get_utc_hours",
-    "getUTCMinutes": "date.get_utc_minutes",
-    "getUTCSeconds": "date.get_utc_seconds",
-    "getUTCMilliseconds": "date.get_utc_milliseconds",
-}
-
-_DATE_LOCAL_GETTERS = {
-    "getFullYear": "date.get_local_full_year",
-    "getMonth": "date.get_local_month",
-    "getDate": "date.get_local_date",
-    "getDay": "date.get_local_day",
-    "getHours": "date.get_local_hours",
-    "getMinutes": "date.get_local_minutes",
-    "getSeconds": "date.get_local_seconds",
-    "getMilliseconds": "date.get_local_milliseconds",
-    "getTimezoneOffset": "date.get_timezone_offset",
-}
-
-DATE_MUTATOR_BUILTINS: dict[str, tuple[str, int, int]] = {
-    "setTime": ("date.set_time", 1, 1),
-    "setUTCFullYear": ("date.set_utc_full_year", 1, 3),
-    "setUTCMonth": ("date.set_utc_month", 1, 2),
-    "setUTCDate": ("date.set_utc_date", 1, 1),
-    "setUTCHours": ("date.set_utc_hours", 1, 4),
-    "setUTCMinutes": ("date.set_utc_minutes", 1, 3),
-    "setUTCSeconds": ("date.set_utc_seconds", 1, 2),
-    "setUTCMilliseconds": ("date.set_utc_milliseconds", 1, 1),
-    "setFullYear": ("date.set_local_full_year", 1, 3),
-    "setMonth": ("date.set_local_month", 1, 2),
-    "setDate": ("date.set_local_date", 1, 1),
-    "setHours": ("date.set_local_hours", 1, 4),
-    "setMinutes": ("date.set_local_minutes", 1, 3),
-    "setSeconds": ("date.set_local_seconds", 1, 2),
-    "setMilliseconds": ("date.set_local_milliseconds", 1, 1),
-}
-
-
-def _is_local_storage_ref(expr: JSExpr, env: JSLoweringEnv) -> bool:
-    if isinstance(expr, JSIdent) and expr.name == "localStorage" and _unshadowed("localStorage", env):
-        return True
-    if (
-        isinstance(expr, JSMemberExpr)
-        and not expr.optional
-        and static_member_key(expr) == "localStorage"
-        and isinstance(expr.obj, JSIdent)
-        and expr.obj.name == "window"
-        and _unshadowed("window", env)
-    ):
-        return True
-    return False
-
-
-def _lower_env_api_call(
-    expr: JSCallExpr,
-    env: JSLoweringEnv,
-    expected_type: IRType | None,
-) -> tuple[IRExpr, IRType] | None:
-    """Lower dual-target Rust environment APIs (Date, Math.random, JSON, localStorage, radix/string)."""
-    callee = expr.callee
-    if not isinstance(callee, JSMemberExpr) or callee.optional:
-        return None
-    method = static_member_key(callee)
-    if method is None:
-        return None
-
-    # Math.random()
-    if isinstance(callee.obj, JSIdent) and callee.obj.name == "Math" and method == "random" and _unshadowed("Math", env):
-        if expr.args:
-            return _type_error(expr, env, "Math.random() takes no arguments")
-        return IRCallExpr("env.random.next_f64", []), IRType.float()
-
-    # Date.now() / Date.UTC(...) / Date.parse(...)
-    if isinstance(callee.obj, JSIdent) and callee.obj.name == "Date" and _unshadowed("Date", env):
-        if method == "now":
-            if expr.args:
-                return _type_error(expr, env, "Date.now() takes no arguments")
-            return IRCallExpr("date.now", []), IRType.float()
-        if method == "UTC":
-            if not (1 <= len(expr.args) <= 7):
-                return _type_error(expr, env, "Date.UTC() requires 1 to 7 numeric arguments")
-            lowered = [lower_js_expr(a, env) for a in expr.args]
-            if any(contains_unsupported(a) for a, _ in lowered):
-                return next((a, t) for a, t in lowered if contains_unsupported(a))
-            if any(t.kind not in ("int", "float") for _, t in lowered):
-                return _type_error(expr, env, "Date.UTC() requires numeric arguments")
-            return IRCallExpr("date.utc", [a for a, _ in lowered]), IRType.float()
-        if method == "parse":
-            if len(expr.args) != 1:
-                return _type_error(expr, env, "Date.parse() requires exactly 1 string argument")
-            arg_ir, arg_t = lower_js_expr(expr.args[0], env)
-            if contains_unsupported(arg_ir):
-                return arg_ir, IRType.float()
-            if arg_t.kind != "string":
-                return _type_error(expr, env, "Date.parse() requires a string argument")
-            if isinstance(arg_ir, IRLiteralExpr) and isinstance(arg_ir.value, str) and _is_static_utc_iso(arg_ir.value):
-                return IRCallExpr("date.parse_utc", [arg_ir]), IRType.float()
-            return IRCallExpr("date.parse_local", [arg_ir]), IRType.float()
-        return _type_error(expr, env, f"unsupported Date static method 'Date.{method}()'")
-
-    # JSON.stringify(...) / JSON.parse(...)
-    if isinstance(callee.obj, JSIdent) and callee.obj.name == "JSON" and _unshadowed("JSON", env):
-        if method == "stringify":
-            if len(expr.args) != 1:
-                return _type_error(expr, env, "JSON.stringify() supports a single value argument (replacer and space arguments are unsupported)")
-            val_ir, val_t = lower_js_expr(expr.args[0], env)
-            if contains_unsupported(val_ir):
-                return val_ir, IRType.string()
-            if val_t.kind == "undefined" or (val_t.kind == "nullable" and "undefined" in val_t.absence):
-                return _type_error(expr, env, "top-level JSON.stringify() of undefined or a potentially undefined value may return undefined rather than a string")
-            if val_t.kind != "null" and (env.struct_registry is None or not env.struct_registry.is_resolved(val_t)):
-                return _type_error(expr, env, f"JSON.stringify() requires a statically resolved value type, got '{val_t}'")
-            return IRCallExpr("env.json.stringify", [val_ir]), IRType.string()
-        if method == "parse":
-            if len(expr.args) != 1:
-                return _type_error(expr, env, "JSON.parse() supports a single JSON string argument (reviver is unsupported)")
-            raw_ir, raw_t = lower_js_expr(expr.args[0], env)
-            if contains_unsupported(raw_ir):
-                return raw_ir, IRType.unknown()
-            if raw_t.kind != "string":
-                return _type_error(expr, env, "JSON.parse() requires a string argument")
-            target_t = expr.type_hint or expected_type
-            if target_t is None or env.struct_registry is None or not env.struct_registry.is_resolved(target_t):
-                return _type_error(
-                    expr,
-                    env,
-                    "JSON.parse() requires a statically known target type (add a TypeScript type annotation or 'as Type' assertion)",
-                )
-            env.struct_registry.materialize_type(target_t)
-            return IRJsonParseExpr(raw_ir, target_t), target_t
-        return _type_error(expr, env, f"unsupported JSON method 'JSON.{method}()'")
-
-    # localStorage.getItem(...) / window.localStorage.getItem(...)
-    if _is_local_storage_ref(callee.obj, env):
-        if method == "getItem":
-            if len(expr.args) != 1:
-                return _type_error(expr, env, "localStorage.getItem() requires 1 string key argument")
-            key_ir, key_t = lower_js_expr(expr.args[0], env)
-            if contains_unsupported(key_ir):
-                return key_ir, IRType.nullable(IRType.string(), "null")
-            if key_t.kind != "string":
-                return _type_error(expr, env, "localStorage.getItem() requires a string key")
-            return IRCallExpr("env.storage.get", [key_ir]), IRType.nullable(IRType.string(), "null")
-        if method in ("setItem", "removeItem", "clear"):
-            return _type_error(
-                expr,
-                env,
-                f"localStorage.{method}() is a post-commit persistence side effect and is only supported as a statement in a hosted useEffect",
-            )
-        return _type_error(expr, env, f"unsupported localStorage method 'localStorage.{method}()'")
-
-    # Receiver-typed methods: Date instance, Number.toString(radix), String.slice/padStart/padEnd/split
-    if method in (
-        *_DATE_UTC_GETTERS,
-        *_DATE_LOCAL_GETTERS,
-        *DATE_MUTATOR_BUILTINS,
-        "getTime", "valueOf", "toISOString", "toUTCString", "toDateString",
-        "toLocaleDateString", "toLocaleString", "toLocaleTimeString",
-        "toString", "slice", "padStart", "padEnd", "split", "join",
-    ):
-        prev_len = len(env.diagnostics)
-        prev_seen = set(env.seen_diagnostics)
-        recv_ir, recv_t = lower_js_expr(callee.obj, env)
-        if contains_unsupported(recv_ir):
-            if recv_t.kind == "date" or isinstance(callee.obj, JSNewExpr):
-                return recv_ir, IRType.unknown()
-            del env.diagnostics[prev_len:]
-            env.seen_diagnostics = prev_seen
-            return None
-
-        if recv_t.kind == "date":
-            if method in ("getTime", "valueOf"):
-                if expr.args:
-                    return _type_error(expr, env, f"Date.{method}() takes no arguments")
-                return IRCallExpr("date.get_time", [recv_ir]), IRType.float()
-            if method in _DATE_UTC_GETTERS:
-                if expr.args:
-                    return _type_error(expr, env, f"Date.{method}() takes no arguments")
-                return IRCallExpr(_DATE_UTC_GETTERS[method], [recv_ir]), IRType.float()
-            if method in _DATE_LOCAL_GETTERS:
-                if expr.args:
-                    return _type_error(expr, env, f"Date.{method}() takes no arguments")
-                return IRCallExpr(_DATE_LOCAL_GETTERS[method], [recv_ir]), IRType.float()
-            if method == "toISOString":
-                if expr.args:
-                    return _type_error(expr, env, "Date.toISOString() takes no arguments")
-                return IRCallExpr("date.to_iso_string", [recv_ir]), IRType.string()
-            if method == "toUTCString":
-                if expr.args:
-                    return _type_error(expr, env, "Date.toUTCString() takes no arguments")
-                return IRCallExpr("date.to_utc_string", [recv_ir]), IRType.string()
-            if method == "toDateString":
-                if expr.args:
-                    return _type_error(expr, env, "Date.toDateString() takes no arguments")
-                return IRCallExpr("date.to_date_string", [recv_ir]), IRType.string()
-            if method in ("toLocaleDateString", "toLocaleString", "toLocaleTimeString"):
-                return _type_error(
-                    expr,
-                    env,
-                    f"Date.{method}() depends on Intl locale data and is unsupported; format explicitly with calendar getters or toISOString()",
-                )
-            if method in DATE_MUTATOR_BUILTINS:
-                return _type_error(
-                    expr,
-                    env,
-                    f"Date mutation '.{method}()' is only supported as a statement on an unaliased local Date variable",
-                )
-            return _type_error(expr, env, f"unsupported Date method '.{method}()'")
-
-        if recv_t.kind in ("int", "float") and method == "toString":
-            if not expr.args:
-                return IRCallExpr("str", [recv_ir]), IRType.string()
-            if len(expr.args) != 1:
-                return _type_error(expr, env, "Number.toString() takes at most 1 radix argument")
-            rad_ir, rad_t = lower_js_expr(expr.args[0], env)
-            if contains_unsupported(rad_ir):
-                return rad_ir, IRType.string()
-            if rad_t.kind == "undefined":
-                return IRCallExpr("str", [recv_ir]), IRType.string()
-            if rad_t.kind not in ("int", "float"):
-                return _type_error(expr, env, "Number.toString() radix must be numeric")
-            if isinstance(rad_ir, IRLiteralExpr) and rad_ir.value == 10:
-                return IRCallExpr("str", [recv_ir]), IRType.string()
-            return IRCallExpr("num.to_radix_string", [recv_ir, rad_ir]), IRType.string()
-
-        if recv_t.kind == "string":
-            if method == "slice":
-                if not (1 <= len(expr.args) <= 2):
-                    return _type_error(expr, env, "String.slice() requires 1 or 2 numeric arguments")
-                a0, t0 = lower_js_expr(expr.args[0], env)
-                if contains_unsupported(a0):
-                    return a0, IRType.string()
-                if t0.kind not in ("int", "float"):
-                    return _type_error(expr, env, "String.slice() indices must be numeric")
-                if len(expr.args) == 2:
-                    a1, t1 = lower_js_expr(expr.args[1], env)
-                    if contains_unsupported(a1):
-                        return a1, IRType.string()
-                    if t1.kind == "undefined":
-                        return IRCallExpr("str.slice", [recv_ir, a0]), IRType.string()
-                    if t1.kind not in ("int", "float"):
-                        return _type_error(expr, env, "String.slice() end index must be numeric")
-                    return IRCallExpr("str.slice", [recv_ir, a0, a1]), IRType.string()
-                return IRCallExpr("str.slice", [recv_ir, a0]), IRType.string()
-            if method in ("padStart", "padEnd"):
-                if not (1 <= len(expr.args) <= 2):
-                    return _type_error(expr, env, f"String.{method}() requires 1 or 2 arguments")
-                len_ir, len_t = lower_js_expr(expr.args[0], env)
-                if contains_unsupported(len_ir):
-                    return len_ir, IRType.string()
-                if len_t.kind not in ("int", "float"):
-                    return _type_error(expr, env, f"String.{method}() targetLength must be numeric")
-                ir_fn = "str.pad_start" if method == "padStart" else "str.pad_end"
-                if len(expr.args) == 2:
-                    pad_ir, pad_t = lower_js_expr(expr.args[1], env)
-                    if contains_unsupported(pad_ir):
-                        return pad_ir, IRType.string()
-                    if pad_t.kind == "undefined":
-                        return IRCallExpr(ir_fn, [recv_ir, len_ir]), IRType.string()
-                    if pad_t.kind != "string":
-                        return _type_error(expr, env, f"String.{method}() padString must be a string")
-                    return IRCallExpr(ir_fn, [recv_ir, len_ir, pad_ir]), IRType.string()
-                return IRCallExpr(ir_fn, [recv_ir, len_ir]), IRType.string()
-            if method == "split":
-                if len(expr.args) != 1:
-                    return _type_error(expr, env, "String.split() requires 1 string separator argument")
-                sep_ir, sep_t = lower_js_expr(expr.args[0], env)
-                if contains_unsupported(sep_ir):
-                    return sep_ir, IRType.list_of(IRType.string())
-                if sep_t.kind != "string":
-                    return _type_error(expr, env, "String.split() only supports string separators (regex unsupported)")
-                return IRCallExpr("str.split", [recv_ir, sep_ir]), IRType.list_of(IRType.string())
-
-        if recv_t.kind == "list" and recv_t.element_type == IRType.string() and method == "join":
-            if len(expr.args) > 1:
-                return _type_error(expr, env, "Array.join() accepts at most 1 separator argument")
-            if len(expr.args) == 1:
-                sep_ir, sep_t = lower_js_expr(expr.args[0], env)
-                if contains_unsupported(sep_ir):
-                    return sep_ir, IRType.string()
-                if sep_t.kind == "undefined":
-                    sep_ir = IRLiteralExpr(",", IRType.string())
-                elif sep_t.kind != "string":
-                    return _type_error(expr, env, "Array.join() separator must be a string")
-            else:
-                sep_ir = IRLiteralExpr(",", IRType.string())
-            return IRCallExpr("list.join", [recv_ir, sep_ir]), IRType.string()
-
-        del env.diagnostics[prev_len:]
-        env.seen_diagnostics = prev_seen
-    return None
-
-
-def _lower_numeric_call(expr: JSCallExpr, env: JSLoweringEnv):
-    callee = expr.callee
-    if isinstance(callee, JSIdent) and callee.name == "Boolean" and _unshadowed("Boolean", env):
-        if not expr.args:
-            return IRLiteralExpr(False, IRType.bool()), IRType.bool()
-        if len(expr.args) != 1:
-            return _type_error(expr, env, "Boolean() supports at most one argument")
-        arg, t = lower_js_expr(expr.args[0], env)
-        truth, _ = to_bool_expr(arg, t, env, expr.span)
-        return truth, IRType.bool()
-    if not isinstance(callee, JSMemberExpr) or not isinstance(callee.obj, JSIdent):
-        return None
-    receiver, method = callee.obj.name, static_member_key(callee)
-    if receiver not in ("Math", "Number") or not _unshadowed(receiver, env):
-        return None
-    predicates = {
-        "isNaN": "is_nan", "isFinite": "is_finite",
-        "isInteger": "is_integer", "isSafeInteger": "is_safe_integer",
-    }
-    if receiver == "Number" and method in predicates:
-        if len(expr.args) != 1:
-            return _type_error(expr, env, f"Number.{method}() requires one argument")
-        arg, t = lower_js_expr(expr.args[0], env)
-        if contains_unsupported(arg):
-            return arg, IRType.bool()
-
-        def predicate(value, value_type):
-            if value_type.kind in ("int", "float"):
-                return IRCallExpr("math." + predicates[method], [value])
-            return IRLiteralExpr(False, IRType.bool())
-
-        def test(value):
-            if t.kind == "nullable" and t.element_type is not None:
-                return IRBinaryExpr(
-                    "&&", has_value(value), predicate(field_expr(value, "value"), t.element_type)
-                ), IRType.bool()
-            return predicate(value, t), IRType.bool()
-
-        if t.kind in ("int", "float", "null", "undefined") or isinstance(arg, (IRLiteralExpr, IRVarRefExpr)):
-            return test(arg)
-        if env.pure_functions is not None:
-            return env.pure_functions.once(arg, t, env, expr.span, test, force=True)
-        return _type_error(expr, env, f"cannot preserve argument evaluation for Number.{method}()")
-    fixed_arity = {"abs": 1, "floor": 1, "ceil": 1, "round": 1, "trunc": 1,
-                   "sqrt": 1, "sign": 1, "pow": 2}
-    if receiver != "Math" or (method not in fixed_arity and method not in ("min", "max")):
-        return None
-    if method in fixed_arity and len(expr.args) != fixed_arity[method]:
-        return _type_error(expr, env, f"Math.{method}() requires {fixed_arity[method]} argument(s)")
-    if not expr.args:
-        return IRLiteralExpr(math.inf if method == "min" else -math.inf, IRType.float()), IRType.float()
-    args = [lower_js_expr(arg, env) for arg in expr.args]
-    if any(contains_unsupported(arg) for arg, _ in args):
-        return next((arg, t) for arg, t in args if contains_unsupported(arg))
-    if any(t.kind not in ("int", "float") for _, t in args):
-        return _type_error(expr, env, f"Math.{method}() requires numeric arguments")
-    result = IRType.int() if method in ("abs", "min", "max") and all(t.kind == "int" for _, t in args) else IRType.float()
-    return IRCallExpr(f"math.{method}", [arg for arg, _ in args]), result
-
-
 def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
     """Attempt side-effect-free compile-time evaluation of a JSExpr."""
     if _has_optional_segment(expr):
         return False, None
-    if env.collection_target:
-        number = _native_numeric_literal(expr, env)
-        if number is not _UNSET:
-            return True, number
     if isinstance(expr, JSLiteral):
         if expr.kind == "undefined":
             return True, JS_UNDEFINED
@@ -1087,8 +648,6 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
         return True, obj
 
     if isinstance(expr, JSArrayLiteral):
-        if env.collection_target and expr.sparse:
-            return False, None
         arr: list[Any] = []
         for el_expr in expr.elements:
             if isinstance(el_expr, JSSpreadElement):
@@ -1112,8 +671,6 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
                 ok, v = try_eval_static(p, env)
                 if not ok:
                     return False, None
-                if env.collection_target and isinstance(v, float):
-                    return False, None
                 out_parts.append(_js_str(v))
         return True, "".join(out_parts)
 
@@ -1126,7 +683,7 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
         if expr.op == "!":
             return True, not is_static_truthy(v)
         if expr.op == "-" and isinstance(v, (int, float)) and not isinstance(v, bool):
-            return True, -0.0 if env.collection_target and type(v) is int and v == 0 else -v
+            return True, -v
         if expr.op == "+" and isinstance(v, (int, float)) and not isinstance(v, bool):
             return True, +v
         return False, None
@@ -1182,17 +739,6 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
             if _is_static_nullish(lv) or _is_static_nullish(rv):
                 return True, True
             return True, lv != rv
-        if env.collection_target and op in ("+", "-", "*", "/", "%", "**"):
-            if isinstance(lv, float) or isinstance(rv, float) or op in ("/", "**"):
-                return False, None
-            if type(lv) is int and type(rv) is int:
-                # Folding these into an integer would lose the sign of zero.
-                if op == "*" and ((lv == 0 and rv < 0) or (rv == 0 and lv < 0)):
-                    return False, None
-                if op == "%" and lv < 0 and rv != 0 and lv % rv == 0:
-                    return False, None
-                if op == "*" and abs(lv * rv) > 2**53:
-                    return False, None
         if op == "+":
             if isinstance(lv, str) or isinstance(rv, str):
                 return True, _js_str(lv) + _js_str(rv)
@@ -1262,7 +808,7 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
             if isinstance(obj_val, dict):
                 return True, obj_val.get(expr.prop, JS_UNDEFINED)
             if isinstance(obj_val, (str, list)) and expr.prop == "length":
-                if isinstance(obj_val, str) and (env.strict_pure or env.collection_target):
+                if isinstance(obj_val, str) and env.strict_pure:
                     return True, len(obj_val.encode("utf-16-le", errors="surrogatepass")) // 2
                 return True, len(obj_val)
             if isinstance(obj_val, IRNode):
@@ -1324,7 +870,7 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
                         a_ok, a_val = try_eval_static(expr.args[0], env)
                         b_ok, b_val = try_eval_static(expr.args[1], env)
                         if a_ok and b_ok and isinstance(a_val, str) and isinstance(b_val, str):
-                            if env.strict_pure or env.collection_target:
+                            if env.strict_pure:
                                 res = _js_replace_all(recv_val, a_val, b_val)
                                 return (True, res) if res is not None else (False, None)
                             return True, recv_val.replace(a_val, b_val)
@@ -1479,7 +1025,7 @@ def try_eval_static(expr: JSExpr, env: JSLoweringEnv) -> tuple[bool, Any]:
                         return True, acc
         if isinstance(callee, JSIdent) and callee.name == "String" and len(expr.args) == 1:
             a_ok, a_val = try_eval_static(expr.args[0], env)
-            if a_ok and _is_static_scalar(a_val) and not (env.collection_target and isinstance(a_val, float)):
+            if a_ok and _is_static_scalar(a_val):
                 return True, _js_str(a_val)
         return False, None
 
@@ -1506,8 +1052,6 @@ def to_bool_expr(
     if ir_type.kind == "float":
         if isinstance(ir_expr, IRLiteralExpr) and isinstance(ir_expr.value, (int, float)):
             return IRLiteralExpr(is_static_truthy(ir_expr.value), IRType.bool()), True
-        if env.collection_target:
-            return IRCallExpr("bool.from_float", [ir_expr]), True
         return IRBinaryExpr("!=", ir_expr, IRLiteralExpr(0.0, IRType.float())), True
     if ir_type.kind == "string":
         if isinstance(ir_expr, IRLiteralExpr) and isinstance(ir_expr.value, str):
@@ -1557,7 +1101,7 @@ def lower_js_condition(expr: JSExpr, env: JSLoweringEnv) -> tuple[IRExpr, bool]:
     if st_ok:
         return IRLiteralExpr(is_static_truthy(st_val), IRType.bool()), True
 
-    if not env.collection_target and env.pure_functions is not None and (receiver := _trim_receiver(expr)) is not None:
+    if env.pure_functions is not None and (receiver := _trim_receiver(expr)) is not None:
         result, _ = _nonblank_string(receiver, env)
         return result, not contains_unsupported(result)
 
@@ -1655,17 +1199,16 @@ def _lower_string_method(
 
     handler = entry.handler
     if handler == "string_trim":
-        if env.strict_pure and not env.collection_target:
+        if env.strict_pure:
             env.diag("warning", "Slint 1.19.1 has no exact runtime String.trim()", span)
             return IRUnsupportedExpr("trim()", "runtime trimming requires native string slicing", IRType.string(), reported=True), IRType.string()
         if len(args) != 0:
             env.diag("warning", "String.trim() takes no arguments", span)
-        if not env.collection_target:
-            env.diag(
-                "info",
-                "dynamic String.trim() approximated (collapses whitespace-only strings to \"\"; leading/trailing spaces on non-empty text are preserved in Slint 1.19.1)",
-                span,
-            )
+        env.diag(
+            "info",
+            "dynamic String.trim() approximated (collapses whitespace-only strings to \"\"; leading/trailing spaces on non-empty text are preserved in Slint 1.19.1)",
+            span,
+        )
         return IRCallExpr("str.trim", [recv_ir]), IRType.string()
 
     if handler == "string_to_lower":
@@ -1953,33 +1496,6 @@ def _ternary_scopes(test: JSExpr, env: JSLoweringEnv) -> tuple[JSLoweringEnv, JS
                 return (candidate.obj.name, key), (candidate.obj.name, key)
         return None, None
 
-    def _narrow_present(candidate: JSExpr) -> JSLoweringEnv | None:
-        ckey, obj_key = _candidate_key(candidate)
-        if ckey is None:
-            return None
-        probe = replace(env, diagnostics=[], seen_diagnostics=set())
-        ref, t = lower_js_expr(candidate, probe)
-        if contains_unsupported(ref) or t.kind != "nullable" or t.element_type is None:
-            return None
-        narrowed = (field_expr(ref, "value"), t.element_type)
-        if isinstance(candidate, JSIdent):
-            return replace(env, local_exprs={**env.local_exprs, candidate.name: narrowed})
-        assert obj_key is not None
-        return replace(env, object_bindings={**env.object_bindings, obj_key: narrowed})
-
-    # Truthy / negated-truthy narrowing: `if (raw)` or `if (!raw)` (dual-target Rust backend).
-    if env.collection_target:
-        if isinstance(test, (JSIdent, JSMemberExpr)):
-            scoped = _narrow_present(test)
-            if scoped is not None:
-                return scoped, env
-            return env, env
-        if isinstance(test, JSUnaryExpr) and test.op == "!" and isinstance(test.arg, (JSIdent, JSMemberExpr)):
-            scoped = _narrow_present(test.arg)
-            if scoped is not None:
-                return env, scoped
-            return env, env
-
     if not isinstance(test, JSBinaryExpr) or test.op not in ("==", "===", "!=", "!=="):
         return env, env
     for candidate, sentinel in ((test.left, test.right), (test.right, test.left)):
@@ -2005,27 +1521,6 @@ def _ternary_scopes(test: JSExpr, env: JSLoweringEnv) -> tuple[JSLoweringEnv, JS
             scoped = replace(env, narrowed_absences={**env.narrowed_absences, ckey: combined})
         return (scoped, env) if test.op in ("!=", "!==") else (env, scoped)
     return env, env
-
-
-def _coerce_collection_parts(parts, element_type, env, expr, operation):
-    """Build a fresh list, widening spread items through the existing map stage."""
-    registry = env.struct_registry
-    output = []
-    for part, actual, spread in parts:
-        if spread:
-            if registry.shape(actual) != registry.shape(element_type):
-                item = coerce_value(IRVarRefExpr("local", COLLECTION_ITEM), actual, element_type, registry)
-                if item is None:
-                    return _type_error(expr, env, f"incompatible {operation} list element type '{actual}' for '{element_type}'")
-                part = IRCollectionExpr(part, IRType.list_of(actual), False, (
-                    IRCollectionStage("map", actual, IRType.list_of(element_type), item),
-                ))
-        else:
-            part = coerce_value(part, actual, element_type, registry)
-            if part is None:
-                return _type_error(expr, env, f"incompatible {operation} element type '{actual}' for '{element_type}'")
-        output.append((part, spread))
-    return IRListConcatExpr(output, element_type), IRType.list_of(element_type)
 
 
 def lower_js_expr(
@@ -2090,14 +1585,6 @@ def _lower_js_expr(
             resolved = env.pure_functions.constant(expr, env)
             if resolved is not None:
                 return resolved
-    if env.collection_target:
-        number = _native_numeric_literal(expr, env)
-        if number is not _UNSET:
-            return _static_to_ir(number)
-        if isinstance(expr, JSCallExpr):
-            numeric = _lower_numeric_call(expr, env)
-            if numeric is not None:
-                return numeric
     if isinstance(expr, JSLiteral):
         if expr.kind == "int":
             return IRLiteralExpr(int(expr.value), IRType.int()), IRType.int()
@@ -2357,59 +1844,9 @@ def _lower_js_expr(
         )
 
     if isinstance(expr, JSArrayLiteral):
-        if env.collection_target and expr.sparse:
-            return _type_error(expr, env, "sparse arrays are unsupported by the Rust collection target")
         if any(isinstance(el, JSSpreadElement) for el in expr.elements):
             st_ok, st_val = try_eval_static(expr, env)
             if not (st_ok and isinstance(st_val, list)):
-                if env.collection_target and env.struct_registry is not None:
-                    reg = env.struct_registry
-                    elem_exp = (
-                        expected_type.element_type
-                        if (
-                            expected_type is not None
-                            and expected_type.kind == "list"
-                            and expected_type.element_type is not None
-                            and expected_type.element_type.kind != "unknown"
-                        )
-                        else None
-                    )
-                    if elem_exp is not None:
-                        reg.materialize_type(elem_exp)
-                    raw_parts: list[tuple[IRExpr, IRType, bool]] = []
-                    elem_t = elem_exp
-                    for el in expr.elements:
-                        if isinstance(el, JSSpreadElement):
-                            part_ir, part_t = lower_js_expr(
-                                el.argument, env, expected_type=expected_type, struct_hint=struct_hint
-                            )
-                            if contains_unsupported(part_ir):
-                                return part_ir, IRType.unknown()
-                            if part_t.kind != "list" or part_t.element_type is None:
-                                return _type_error(el, env, "array spread requires a typed list")
-                            raw_parts.append((part_ir, part_t.element_type, True))
-                            if elem_exp is None and part_t.element_type.kind != "unknown":
-                                next_t = part_t.element_type if elem_t is None else unify_types(elem_t, part_t.element_type, registry=reg)
-                                if next_t.kind == "unknown":
-                                    return _type_error(expr, env, "incompatible element types in array spread")
-                                elem_t = next_t
-                        else:
-                            part_ir, part_t = lower_js_expr(
-                                el, env, expected_type=elem_exp, struct_hint=f"{struct_hint}Item"
-                            )
-                            if contains_unsupported(part_ir):
-                                return part_ir, IRType.unknown()
-                            raw_parts.append((part_ir, part_t, False))
-                            if elem_exp is None and part_t.kind != "unknown":
-                                next_t = part_t if elem_t is None else unify_types(elem_t, part_t, registry=reg)
-                                if next_t.kind == "unknown":
-                                    return _type_error(expr, env, "incompatible element types in array spread")
-                                elem_t = next_t
-                    if elem_t is None or not reg.is_resolved(elem_t):
-                        return _type_error(expr, env, "array spread requires a resolved element type")
-                    if any(actual.kind == "unknown" for _, actual, _ in raw_parts):
-                        return IRListConcatExpr([(p, sp) for p, _, sp in raw_parts], elem_t), IRType.list_of(elem_t)
-                    return _coerce_collection_parts(raw_parts, elem_t, env, expr, "spread")
                 env.diag(
                     "warning",
                     "runtime array spread is only supported in recognized collection update idioms (append/prepend/splice)",
@@ -2487,10 +1924,6 @@ def _lower_js_expr(
                             for f in sp_st.fields:
                                 row_map[f.name] = (_extract_struct_field_ir(sp_ir, f.name), f.field_type)
                         elif k is not None:
-                            if env.collection_target and isinstance(v, JSArrayLiteral) and not v.elements:
-                                row_map[k] = (IRListLiteralExpr([], IRType.unknown()), IRType.list_of(IRType.unknown()))
-                                deferred_empty.append((row_idx, k, v))
-                                continue
                             sub_ir, sub_t = lower_js_expr(v, env, struct_hint=f"{struct_hint}_{k}")
                             if contains_unsupported(sub_ir) or sub_t.kind == "unknown":
                                 return IRUnsupportedExpr("[...]", f"unsupported field '{k}' in array element", IRType.unknown(), reported=True), IRType.unknown()
@@ -2618,8 +2051,7 @@ def _lower_js_expr(
             return IRUnaryExpr("-", arg_ir), arg_t
         if expr.op == "+":
             arg, t = lower_js_expr(expr.arg, env)
-            if not env.collection_target or contains_unsupported(arg) or t.kind in ("int", "float"):
-                return arg, t
+            return arg, t
             if t.kind == "bool":
                 return IRTernaryExpr(arg, IRLiteralExpr(1, IRType.int()), IRLiteralExpr(0, IRType.int())), IRType.int()
             return _type_error(expr, env, "unsupported coercion in unary '+'; expected a number or boolean")
@@ -2752,7 +2184,7 @@ def _lower_js_expr(
                 IRType.unknown(),
             )
 
-        mapped_op = "**" if env.collection_target and expr.op == "**" else _BINARY_OP_MAP.get(expr.op)
+        mapped_op = _BINARY_OP_MAP.get(expr.op)
         if mapped_op is None:
             env.diag("warning", f"unsupported binary operator '{expr.op}'", expr.span)
             return (
@@ -2852,7 +2284,7 @@ def _lower_js_expr(
                 if a is not None and b is not None:
                     return IRBinaryExpr("+", a, b), IRType.string()
             return _type_error(expr, env, f"operator '{expr.op}' on nullable operands is unsupported; use '??' or a nullish comparison")
-        if env.strict_pure or (env.collection_target and "float" in (left_t.kind, right_t.kind)):
+        if env.strict_pure:
             kinds = {left_t.kind, right_t.kind}
             numeric = kinds <= {"int", "float"}
             if mapped_op == "+" and "string" in kinds:
@@ -3136,8 +2568,6 @@ def _lower_js_expr(
             obj_ir, obj_t = lower_js_expr(expr.obj, env)
             if contains_unsupported(obj_ir):
                 return obj_ir, IRType.int()
-            if env.collection_target and obj_t.kind == "string":
-                return IRCallExpr("str.utf16_len", [obj_ir]), IRType.int()
             if env.strict_pure:
                 if obj_t.kind == "string":
                     return _type_error(expr, env, "runtime String.length counts UTF-16 units; Slint 1.19.1 only counts graphemes")
@@ -3239,77 +2669,8 @@ def _lower_js_expr(
                     return _type_error(expr, env, f"dynamic dispatch through shadowed '{receiver.name}' is unsupported")
         if env.strict_pure and isinstance(callee, JSMemberExpr) and isinstance(callee.obj, JSUnsupportedExpr):
             return lower_js_expr(callee.obj, env)
-        if not env.collection_target and env.strict_pure and isinstance(callee, JSMemberExpr) and isinstance(callee.obj, JSNewExpr):
+        if env.strict_pure and isinstance(callee, JSMemberExpr) and isinstance(callee.obj, JSNewExpr):
             return lower_js_expr(callee.obj, env)
-        if (
-            env.collection_target
-            and env.pure_functions is not None
-            and env.struct_registry is not None
-            and isinstance(callee, JSMemberExpr)
-            and not callee.optional
-            and not callee.computed
-        ):
-            method = callee.prop
-            if method == "concat":
-                prev_len = len(env.diagnostics)
-                prev_seen = set(env.seen_diagnostics)
-                recv_ir, recv_t = lower_js_expr(callee.obj, env, expected_type=expected_type)
-                if not contains_unsupported(recv_ir) and recv_t.kind == "list" and recv_t.element_type is not None:
-                    reg = env.struct_registry
-                    target = expected_type if expected_type is not None and expected_type.kind == "list" else None
-                    elem_t = target.element_type if target is not None else recv_t.element_type
-                    parts = [(recv_ir, recv_t.element_type, True)]
-                    for arg in expr.args:
-                        context = target
-                        if context is None and isinstance(arg, JSArrayLiteral) and not arg.elements:
-                            context = recv_t
-                        if not isinstance(arg, JSArrayLiteral):
-                            context = target.element_type if target is not None else None
-                        arg_ir, arg_t = lower_js_expr(arg, env, expected_type=context)
-                        if contains_unsupported(arg_ir):
-                            return arg_ir, IRType.unknown()
-                        spread = arg_t.kind == "list" and arg_t.element_type is not None
-                        part_type = arg_t.element_type if spread else arg_t
-                        parts.append((arg_ir, part_type, spread))
-                        if target is None:
-                            elem_t = unify_types(elem_t, part_type, registry=reg)
-                    if not reg.is_resolved(elem_t):
-                        return _type_error(expr, env, "concat requires compatible, resolved element types")
-                    return _coerce_collection_parts(parts, elem_t, env, expr, "concat")
-                del env.diagnostics[prev_len:]
-                env.seen_diagnostics = prev_seen
-            _col_methods = {"filter", "map", "sort", "toSorted", "slice", "find", "findIndex", "some", "every", "reduce"}
-            if method in _col_methods:
-                calls = []
-                cur_expr: JSExpr = expr
-                while (
-                    isinstance(cur_expr, JSCallExpr)
-                    and not cur_expr.optional
-                    and isinstance(cur_expr.callee, JSMemberExpr)
-                    and not cur_expr.callee.optional
-                    and not cur_expr.callee.computed
-                    and cur_expr.callee.prop in _col_methods
-                ):
-                    calls.append(cur_expr)
-                    cur_expr = cur_expr.callee.obj
-                calls.reverse()
-                prev_len = len(env.diagnostics)
-                prev_seen = set(env.seen_diagnostics)
-                probe_ir, probe_t = lower_js_expr(cur_expr, env)
-                if not contains_unsupported(probe_ir) and probe_t.kind == "list" and probe_t.element_type is not None:
-                    from ..react.collection_derivation import lower_collection_expr
-
-                    lowered_col = lower_collection_expr(cur_expr, calls, env, expected_type=expected_type)
-                    if lowered_col is None:
-                        return IRUnsupportedExpr(f".{method}()", "unsupported collection expression", IRType.unknown(), reported=True), IRType.unknown()
-                    return lowered_col
-                if contains_unsupported(probe_ir):
-                    del env.diagnostics[prev_len:]
-                    env.seen_diagnostics = prev_seen
-        if env.collection_target:
-            env_call = _lower_env_api_call(expr, env, expected_type)
-            if env_call is not None:
-                return env_call
         if env.strict_pure and isinstance(callee, JSMemberExpr):
             method = static_member_key(callee)
             if method in ("some", "every", "map", "filter", "reduce", "find", "sort"):
@@ -3422,7 +2783,7 @@ def _lower_js_expr(
                         ),
                         IRType.unknown(),
                     )
-                if env.strict_pure or env.collection_target:
+                if env.strict_pure:
                     for _, a_t in lowered_args:
                         if a_t.kind not in ("int", "float"):
                             env.diag("warning", f"Math.{callee.prop}() requires numeric arguments, got '{a_t}'", expr.span)
@@ -3554,31 +2915,7 @@ def _lower_js_expr(
 
     if isinstance(expr, JSNewExpr):
         if isinstance(expr.callee, JSIdent) and expr.callee.name == "Date" and _unshadowed("Date", env):
-            if not env.collection_target:
-                return _type_error(expr, env, "JavaScript Date construction and calendar/time-zone operations are unsupported")
-            if not expr.args:
-                return IRCallExpr("date.from_now", []), IRType.date()
-            if len(expr.args) == 1:
-                arg_ir, arg_t = lower_js_expr(expr.args[0], env)
-                if contains_unsupported(arg_ir):
-                    return arg_ir, IRType.date()
-                if arg_t.kind in ("int", "float"):
-                    return IRCallExpr("date.from_ms", [arg_ir]), IRType.date()
-                if arg_t.kind == "date":
-                    return arg_ir, IRType.date()
-                if arg_t.kind == "string":
-                    if isinstance(arg_ir, IRLiteralExpr) and isinstance(arg_ir.value, str) and _is_static_utc_iso(arg_ir.value):
-                        return IRCallExpr("date.from_string_utc", [arg_ir]), IRType.date()
-                    return IRCallExpr("date.from_string_local", [arg_ir]), IRType.date()
-                return _type_error(expr, env, f"unsupported argument type '{arg_t}' for new Date()")
-            if 2 <= len(expr.args) <= 7:
-                lowered = [lower_js_expr(a, env) for a in expr.args]
-                if any(contains_unsupported(a) for a, _ in lowered):
-                    return next((a, t) for a, t in lowered if contains_unsupported(a))
-                if any(t.kind not in ("int", "float") for _, t in lowered):
-                    return _type_error(expr, env, "new Date(year, month, ...) requires numeric arguments")
-                return IRCallExpr("date.from_local_parts", [a for a, _ in lowered]), IRType.date()
-            return _type_error(expr, env, "new Date() supports 0 to 7 arguments")
+            return _type_error(expr, env, "JavaScript Date construction and calendar/time-zone operations are unsupported")
         ctor_name = expr.callee.name if isinstance(expr.callee, JSIdent) else type(expr.callee).__name__
         return _type_error(expr, env, f"new {ctor_name}() expression is not supported")
 

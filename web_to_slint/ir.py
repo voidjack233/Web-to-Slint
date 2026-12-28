@@ -37,9 +37,7 @@ class Diagnostic:
 
 IRTypeKind = Literal[
     "int",
-    "int64",
     "float",
-    "date",
     "string",
     "bool",
     "color",
@@ -85,17 +83,11 @@ class IRType:
     def int(cls) -> IRType:
         return cls("int")
 
-    @classmethod
-    def int64(cls) -> IRType:
-        return cls("int64")
 
     @classmethod
     def float(cls) -> IRType:
         return cls("float")
 
-    @classmethod
-    def date(cls) -> IRType:
-        return cls("date")
 
     @classmethod
     def string(cls) -> IRType:
@@ -234,36 +226,6 @@ class IRCallExpr:
 
 
 @dataclass
-class IRCollectionExpr:
-    """An inline materialized list or scan expression inside a function or reducer."""
-
-    source: IRExpr
-    source_type: IRType
-    fresh_source: bool
-    stages: tuple[IRCollectionStage, ...]
-
-    @property
-    def value_type(self) -> IRType:
-        return self.stages[-1].output_type
-
-
-@dataclass
-class IRListConcatExpr:
-    """Concatenation of spread lists and single elements."""
-
-    parts: list[tuple[IRExpr, bool]]
-    element_type: IRType
-
-
-@dataclass
-class IRJsonParseExpr:
-    """Typed JSON.parse(text) expression with an explicit resolved target type."""
-
-    text: IRExpr
-    value_type: IRType
-
-
-@dataclass
 class IRUnsupportedExpr:
     source: str
     reason: str
@@ -276,8 +238,6 @@ IRExpr = (
     | IRAssetExpr
     | IRStructLiteralExpr
     | IRListLiteralExpr
-    | IRListConcatExpr
-    | IRCollectionExpr
     | IRVarRefExpr
     | IRIndexExpr
     | IRFieldAccessExpr
@@ -286,7 +246,6 @@ IRExpr = (
     | IRTernaryExpr
     | IRTemplateExpr
     | IRCallExpr
-    | IRJsonParseExpr
     | IRUnsupportedExpr
 )
 
@@ -346,47 +305,6 @@ class IRIfAction:
 
 
 @dataclass
-class IRSetLocalAction:
-    """Reassign a mutable local binding inside a Rust-owned function, handler, or effect."""
-
-    name: str
-    value: IRExpr
-
-
-@dataclass
-class IRTryCatchAction:
-    """Fallible block with catch recovery (Rust backend only)."""
-
-    try_actions: list[IRAction] = field(default_factory=list)
-    catch_actions: list[IRAction] = field(default_factory=list)
-
-
-@dataclass
-class IRStorageAction:
-    """Post-commit persistent storage write (setItem / removeItem / clear)."""
-
-    op: Literal["set", "remove", "clear"]
-    key: IRExpr | None = None
-    value: IRExpr | None = None
-
-
-@dataclass
-class IRTimerScheduleAction:
-    """Schedule a one-shot timer in a Rust-hosted useEffect slot."""
-
-    slot: int
-    delay_ms: IRExpr
-    actions: list[IRAction] = field(default_factory=list)
-
-
-@dataclass
-class IRTimerCancelAction:
-    """Cancel an active one-shot timer in a Rust-hosted useEffect slot."""
-
-    slot: int
-
-
-@dataclass
 class IRUnsupportedAction:
     source: str
     reason: str
@@ -396,16 +314,11 @@ class IRUnsupportedAction:
 IRAction = (
     IRSetStateAction
     | IRLetAction
-    | IRSetLocalAction
     | IRReturnAction
     | IRSetFieldAction
     | IRCollectionMutateAction
     | IREmitCallbackAction
     | IRIfAction
-    | IRTryCatchAction
-    | IRStorageAction
-    | IRTimerScheduleAction
-    | IRTimerCancelAction
     | IRUnsupportedAction
 )
 
@@ -437,7 +350,6 @@ class IRStateDecl:
     value_type: IRType
     initial_value: IRExpr
     visibility: Literal["in-out", "private", "out"] = "in-out"
-    collection_owned: bool = False
 
 
 @dataclass
@@ -454,48 +366,6 @@ class IRDerivedDecl:
     value_type: IRType
     expression: IRExpr
     visibility: Literal["private", "out"] = "private"
-
-
-COLLECTION_ITEM = "#collection-item"
-COLLECTION_INDEX = "#collection-index"
-COLLECTION_ACCUMULATOR = "#collection-accumulator"
-
-
-@dataclass
-class IRCollectionOrder:
-    """A proven total order. An absent path uses JavaScript's default string keys."""
-
-    path: tuple[str, ...] | None
-    key_type: IRType
-    descending: IRExpr
-
-
-@dataclass
-class IRCollectionStage:
-    operation: Literal["filter", "map", "sort", "toSorted", "slice", "find", "findIndex", "some", "every", "reduce"]
-    input_type: IRType
-    output_type: IRType
-    expression: IRExpr | None = None
-    initial: IRExpr | None = None
-    order: IRCollectionOrder | None = None
-
-
-@dataclass
-class IRCollectionDerivation:
-    """A materialized list or scan result, before target allocation."""
-
-    name: str
-    source: IRExpr
-    source_type: IRType
-    fresh_source: bool
-    stages: tuple[IRCollectionStage, ...]
-    dependencies: list[IRExpr] | None
-    span: SourceSpan
-    exclusively_owned: bool = False
-
-    @property
-    def value_type(self) -> IRType:
-        return self.stages[-1].output_type
 
 
 @dataclass
@@ -569,7 +439,6 @@ class IRNode:
     dynamic_styles: dict[str, IRExpr] = field(default_factory=dict)
     conditional_styles: list[tuple[IRExpr, dict[str, str]]] = field(default_factory=list)
     events: dict[str, list[IRAction]] = field(default_factory=dict)
-    source_span: SourceSpan | None = None
 
 
 IRChild = (
@@ -600,26 +469,6 @@ class IRComponent:
 
 
 @dataclass
-class IRReducerDecl:
-    """Declares that a root state slot is owned by a Rust-translated reducer."""
-
-    state_name: str
-    span: SourceSpan | None = None
-
-
-@dataclass
-class IRHostedEffectDecl:
-    """A root useEffect executed post-commit by the Rust Driver."""
-
-    name: str
-    dependencies: list[tuple[IRExpr, IRType]] = field(default_factory=list)
-    setup: list[IRAction] = field(default_factory=list)
-    cleanup: list[IRAction] = field(default_factory=list)
-    timer_slots: int = 0
-    span: SourceSpan | None = None
-
-
-@dataclass
 class IRDocument:
     title: str
     root: IRNode
@@ -638,7 +487,3 @@ class IRDocument:
     functions: list[IRFunctionDecl] = field(default_factory=list)
     property_changes: list[IRPropertyChange] = field(default_factory=list)
     deferred_init_actions: list[IRAction] = field(default_factory=list)
-    collection_derivations: list[IRCollectionDerivation] = field(default_factory=list)
-    reducers: list[IRReducerDecl] = field(default_factory=list)
-    hosted_effects: list[IRHostedEffectDecl] = field(default_factory=list)
-    source_span: SourceSpan | None = None

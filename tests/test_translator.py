@@ -135,6 +135,26 @@ class TestLoginExampleAndCLI(unittest.TestCase):
             self.assertIn(f"Translated index.html -> {out_path}", proc.stdout)
             self.assertEqual(out_path.read_bytes(), expected)
 
+    def test_cli_and_public_api_only_offer_standalone_output(self) -> None:
+        import web_to_slint
+
+        self.assertFalse(hasattr(web_to_slint, "compile_bundle"))
+        self.assertFalse(hasattr(web_to_slint, "BundleResult"))
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "app.slint"
+            cli = [sys.executable, "-m", "web_to_slint.cli", str(EXAMPLE_HTML)]
+            for args, option in (
+                (["--target", "slint-rust"], "invalid choice"),
+                (["--out-dir", tmp], "unrecognized arguments: --out-dir"),
+            ):
+                with self.subTest(args=args):
+                    result = subprocess.run(cli + [str(output), *args], cwd=REPO_ROOT, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(option, result.stderr)
+                    self.assertFalse(output.exists())
+            subprocess.run(cli + [str(output), "--target", "slint"], cwd=REPO_ROOT, check=True, capture_output=True)
+            self.assertEqual(output.read_text(encoding="utf-8"), compile_file(EXAMPLE_HTML).code)
+
     def test_translate_backward_compatible_and_prints_diagnostics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             html_path = Path(tmp) / "sample.html"

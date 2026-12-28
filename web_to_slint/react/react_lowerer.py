@@ -24,12 +24,10 @@ from ..ir import (
     IRDocument,
     IRExpr,
     IRFunctionDecl,
-    IRHostedEffectDecl,
     IRLiteralExpr,
     IRNode,
     IRPropDecl,
     IRPropertyChange,
-    IRReducerDecl,
     IRRepeatNode,
     IRSlotNode,
     IRStateDecl,
@@ -90,7 +88,7 @@ from ..javascript.type_infer import unify_types
 from ..parser import apply_css_to_ir, resolve_dynamic_classes_on_ir
 from ..registry import Registry, strategy_for_role
 from .collection_analysis import analyze_component_collection_ownership
-from .reducer_model import desugar_reducers, resolve_reducer_hook
+from .reducer_model import desugar_reducers
 from .react_ast import (
     ReactAppModel,
     ReactChild,
@@ -100,15 +98,12 @@ from .react_ast import (
     ReactExprChild,
     ReactFragmentNode,
     ReactPropParam,
-    ReactReducerHook,
-    ReactStateHook,
     ReactTextNode,
 )
 from .effect_model import lower_effects
-from .collection_derivation import collection_candidate, lower_collection
-from .memo_model import lower_memo, memo_issues, statement_names
-from .react_types import ReactTypes, infer_react_types, prop_reference, state_initializer
-from .state_model import HandlerBatchSummary, HandlerStateEnv, ReducerBinding, lower_react_event_handler
+from .memo_model import is_materialized_filter_map, lower_memo, memo_issues, statement_names
+from .react_types import ReactTypes, infer_react_types, prop_reference
+from .state_model import HandlerBatchSummary, HandlerStateEnv, lower_react_event_handler
 
 _UNITLESS_CSS_PROPS = frozenset(
     {
@@ -877,7 +872,6 @@ class _ComponentLowerer:
         types: ReactTypes,
         params: dict[str, list[ReactPropParam]],
         diagnostics: list[Diagnostic],
-        materialize_collections: bool,
     ):
         self.model = model
         self.registry = registry
@@ -891,10 +885,6 @@ class _ComponentLowerer:
         self.component_deferred_inits: dict[str, list[IRAction]] = {}
         self.component_functions: dict[str, list[IRFunctionDecl]] = {}
         self.diagnostics = diagnostics
-        self.materialize_collections = materialize_collections
-        self.collection_derivations = []
-        self.reducer_decls: list[IRReducerDecl] = []
-        self.hosted_effects: list[IRHostedEffectDecl] = []
         self.seen_diags: set[tuple[str, str | None, int | None, int | None, str]] = set()
         self.comp_multi_cb_paths: dict[str, list[tuple[list[str], SourceSpan | None]]] = {}
 
@@ -930,16 +920,6 @@ class _ComponentLowerer:
         list[IRConstDecl],
         IRNode,
     ]:
-        if self.materialize_collections:
-            # Mutation planning can consume array elements without lowering the
-            # literal itself. Reject holes before either path can erase them.
-            def reject_sparse(value):
-                if isinstance(value, JSArrayLiteral) and value.sparse:
-                    self.diag("warning", "sparse arrays are unsupported by the Rust collection target", value.span)
-                for child in _nested_values(value):
-                    reject_sparse(child)
-
-            reject_sparse((comp.state_hooks, comp.local_stmts, comp.helpers, comp.returns, comp.effect_calls))
 
         for h_name, h_span in comp.unsupported_hooks:
             if h_name == "useEffect-location":
@@ -956,14 +936,13 @@ class _ComponentLowerer:
             )
 
         candidates = {
-            stmt.init.span: candidate for stmt in comp.local_stmts if isinstance(stmt, JSVarDecl)
-            if (candidate := collection_candidate(stmt, comp.memo_calls, extended=self.materialize_collections))
-            is not None
+            stmt.init.span for stmt in comp.local_stmts
+            if isinstance(stmt, JSVarDecl) and stmt.init is not None
+            and is_materialized_filter_map(stmt, comp.memo_calls)
         }
-        invalid_memos = memo_issues(comp, candidates if self.materialize_collections and is_root else ())
+        invalid_memos = memo_issues(comp)
         for span, issue in invalid_memos.items():
-            label = "useMemo()" if span in comp.memo_calls else "materialized collection"
-            self.diag("warning", f"{label}: {issue}", span)
+            self.diag("warning", f"useMemo(): {issue}", span)
 
         def memo_value(stmt, env, aliases):
             call = getattr(stmt, "init", None)
@@ -976,8 +955,6 @@ class _ComponentLowerer:
         state_order: list[str] = []
         state_types: dict[str, IRType] = {}
         setter_to_state: dict[str, str] = {}
-        reducer_bindings: dict[str, ReducerBinding] = {}
-        reducer_states: set[str] = set()
         scratch_decls: list[IRStateDecl] = []
         scratch_counter = 0
 
@@ -1013,7 +990,6 @@ class _ComponentLowerer:
             struct_registry=self.struct_registry,
             pure_functions=compiler,
             module_id=module_id,
-            collection_target=self.materialize_collections,
         )
         for name, path in self.model.asset_bindings.items():
             init_env.local_exprs[name] = (IRAssetExpr(self.asset_path(path)), IRType.image())
@@ -1099,18 +1075,13 @@ class _ComponentLowerer:
         # First pass for state and reducer hooks (preserving declaration order); retry untyped `useState([])`
         # after scalar states are registered so setter payloads referencing e.g. `nextId`/`draft` infer cleanly.
         ordered_hooks = sorted(
-            [*comp.state_hooks, *(comp.reducer_hooks if (self.materialize_collections and is_root) else ())],
+            comp.state_hooks,
             key=lambda h: (h.span.line, h.span.column) if h.span is not None else (0, 0),
         )
         for hook in ordered_hooks:
             while stmt is not None and hook.span is not None and stmt.span is not None and (
                 stmt.span.line, stmt.span.column
             ) < (hook.span.line, hook.span.column):
-                if self.materialize_collections and isinstance(stmt, JSVarDecl) and stmt.init is not None and stmt.init.span in candidates:
-                    # A hosted result is published after construction. It cannot
-                    # initialize native state during the initial render.
-                    stmt = next(init_stmts, None)
-                    continue
                 if isinstance(stmt, JSVarDecl) and stmt.init is not None and not isinstance(stmt.init, (ReactElementNode, ReactFragmentNode)):
                     val, t = memo_value(stmt, init_memo_env, {}) or lower_js_expr(stmt.init, init_env, struct_hint=stmt.name)
                     if not contains_unsupported(val) and self.struct_registry.is_resolved(t):
@@ -1125,51 +1096,6 @@ class _ComponentLowerer:
                             init_env.local_exprs.update({n: (e, bt) for n, e, bt, _, _ in bindings})
                 stmt = next(init_stmts, None)
 
-            if isinstance(hook, ReactReducerHook):
-                resolved = resolve_reducer_hook(hook, comp, self.model)
-                if resolved is None:
-                    self.diag("warning", f"could not resolve reducer for useReducer '{hook.state_name}' in '{comp.name}'", hook.span)
-                    continue
-                reducer_name, r_fn, owner_file = resolved
-                if r_fn.variadic or not (1 <= len(r_fn.params) <= 2):
-                    self.diag("warning", f"could not resolve reducer for useReducer '{hook.state_name}' in '{comp.name}'", hook.span)
-                    continue
-                r_hint = None
-                if r_fn.return_type is not None and r_fn.return_type.kind != "unknown":
-                    r_hint = r_fn.return_type
-                elif r_fn.param_types and r_fn.param_types[0].kind != "unknown":
-                    r_hint = r_fn.param_types[0]
-                hint = self.types.states.get((comp.name, hook.state_name), r_hint)
-                init_ir, s_type = lower_js_expr(hook.initial_expr, init_env, expected_type=hint, struct_hint=hook.state_name)
-                if hint is not None and self.struct_registry.is_resolved(hint):
-                    converted = coerce_value(init_ir, s_type, hint, self.struct_registry)
-                    if converted is not None:
-                        init_ir, s_type = converted, hint
-                    else:
-                        self.diag("warning", f"incompatible initializer for useReducer '{hook.state_name}' in '{comp.name}'", hook.span)
-                        continue
-                if contains_unsupported(init_ir) or not self.struct_registry.is_resolved(s_type):
-                    self.diag("warning", f"could not infer type for useReducer '{hook.state_name}' in '{comp.name}'", hook.span)
-                    continue
-                state_decls.append(IRStateDecl(hook.state_name, s_type, init_ir, visibility="in-out"))
-                state_order.append(hook.state_name)
-                state_types[hook.state_name] = s_type
-                reducer_states.add(hook.state_name)
-                self.reducer_decls.append(IRReducerDecl(hook.state_name, hook.span))
-                is_local = isinstance(hook.reducer, JSArrowFunc) or (
-                    isinstance(hook.reducer, JSIdent) and hook.reducer.name in comp.helpers
-                )
-                reducer_bindings[hook.dispatch_name] = ReducerBinding(
-                    state_name=hook.state_name,
-                    reducer_name=reducer_name,
-                    fn=r_fn,
-                    owner_file=owner_file,
-                    is_local=is_local,
-                    span=hook.span,
-                )
-                init_env.local_exprs[hook.state_name] = (IRVarRefExpr("state", hook.state_name), s_type)
-                continue
-
             hint = self.types.states.get((comp.name, hook.state_name), hook.type_hint)
             empty = isinstance(hook.initial_expr, JSArrayLiteral) and not hook.initial_expr.elements
             if empty and (hint is None or not self.struct_registry.is_resolved(hint)):
@@ -1178,15 +1104,14 @@ class _ComponentLowerer:
                     self.const_decls, self.struct_registry,
                 )
             if (
-                not self.materialize_collections
-                and hint == IRType.list_of(IRType.float()) and isinstance(hook.initial_expr, JSArrayLiteral)
+                hint == IRType.list_of(IRType.float()) and isinstance(hook.initial_expr, JSArrayLiteral)
                 and hook.initial_expr.elements
                 and all(isinstance(el, JSLiteral) and el.kind == "int" for el in hook.initial_expr.elements)
             ):
                 # Preserve integer model codegen until the numeric update pre-scan
                 # finds actual evidence that fractional elements are needed.
                 hint = IRType.list_of(IRType.int())
-            init_ir, s_type = lower_js_expr(state_initializer(hook, init_env), init_env, expected_type=hint, struct_hint=hook.state_name)
+            init_ir, s_type = lower_js_expr(hook.initial_expr, init_env, expected_type=hint, struct_hint=hook.state_name)
             if hint is not None and self.struct_registry.is_resolved(hint):
                 converted = coerce_value(init_ir, s_type, hint, self.struct_registry)
                 if converted is not None:
@@ -1210,19 +1135,17 @@ class _ComponentLowerer:
 
         self.component_inits[comp.name] = init_actions
 
-        if not self.materialize_collections:
-            # Standalone Slint retains its existing numeric compatibility behavior.
-            ext_structs = set(getattr(self, "external_structs", ()))
-            _promote_float_react_states(
-                comp,
-                state_decls,
-                state_types,
-                setter_to_state,
-                self.struct_registry,
-                prop_decls=prop_decls,
-                const_decls=[d for d, _, _ in self.const_decls.values()],
-                external_structs=ext_structs,
-            )
+        ext_structs = set(getattr(self, "external_structs", ()))
+        _promote_float_react_states(
+            comp,
+            state_decls,
+            state_types,
+            setter_to_state,
+            self.struct_registry,
+            prop_decls=prop_decls,
+            const_decls=[d for d, _, _ in self.const_decls.values()],
+            external_structs=ext_structs,
+        )
 
         # Build shared JSLoweringEnv for pure expressions & derived values.
         js_env = JSLoweringEnv(
@@ -1234,7 +1157,6 @@ class _ComponentLowerer:
             struct_registry=self.struct_registry,
             pure_functions=compiler,
             module_id=module_id,
-            collection_target=self.materialize_collections,
         )
         for k, (_, _, t) in self.const_decls.items():
             js_env.local_exprs[k] = (IRVarRefExpr("const", k), t)
@@ -1253,7 +1175,6 @@ class _ComponentLowerer:
         memo_aliases: dict[str, IRExpr] = {}
         local_jsx_vars: dict[str, ReactChild] = {}
         filtered_list_vars: dict[str, tuple[IRExpr, IRType, str, dict[int, Any], JSExpr, SourceSpan | None]] = {}
-        collections = []
         def add_derived(name, t, expr, *, memo=False):
             ref = IRVarRefExpr("derived", name)
             derived_decls.append(IRDerivedDecl(name, t, expr, visibility="private"))
@@ -1269,30 +1190,8 @@ class _ComponentLowerer:
             js_env.local_exprs[name] = (ref, t)
 
         for st in comp.local_stmts:
-            candidate = (
-                candidates.get(st.init.span) if isinstance(st, JSVarDecl) and st.init is not None else None
-            )
-            if candidate is not None:
-                if self.materialize_collections and is_root:
-                    collection = lower_collection(
-                        st.name, candidate, js_env, invalid_memos.get(st.init.span),
-                        reducer_states=frozenset(reducer_states),
-                    )
-                    if collection is not None:
-                        collections.append(collection)
-                        t = collection.value_type
-                        binding = (IRVarRefExpr("derived", st.name), t)
-                        js_env.local_exprs[st.name] = binding
-                        if t.kind != "list":
-                            derived_bindings[st.name] = binding
-                        continue
-                else:
-                    message = (
-                        "materialized filter().map() requires the slint-rust target"
-                        if not self.materialize_collections
-                        else "materialized filter().map() is supported only in the exported root"
-                    )
-                    self.diag("warning", message, st.span)
+            if isinstance(st, JSVarDecl) and st.init is not None and st.init.span in candidates:
+                self.diag("warning", "materialized filter().map() is unsupported in standalone Slint", st.span)
                 js_env.unsupported_locals.add(st.name)
                 continue
             memo = memo_value(st, js_env, memo_aliases)
@@ -1392,24 +1291,6 @@ class _ComponentLowerer:
             model=self.model,
             struct_registry=self.struct_registry,
         )
-        hosted_states = set(reducer_states)
-        if self.materialize_collections and is_root:
-            for state in state_decls:
-                if state.value_type.kind == "list":
-                    state.collection_owned = ownership_report.is_owned(state.name)
-
-        def collect_state_reads(item):
-            if isinstance(item, IRVarRefExpr) and item.scope == "state":
-                hosted_states.add(item.name)
-            for child in _nested_values(item):
-                collect_state_reads(child)
-
-        for collection in collections:
-            if isinstance(collection.source, IRVarRefExpr) and collection.source.scope == "state":
-                collection.exclusively_owned = ownership_report.is_owned(collection.source.name)
-            self.collection_derivations.append(collection)
-            collect_state_reads(collection)
-
         state_env = HandlerStateEnv(
             state_order=state_order,
             state_types=state_types,
@@ -1424,8 +1305,6 @@ class _ComponentLowerer:
             memo_types=memo_types,
             helpers=helpers,
             alloc_scratch=_alloc_scratch,
-            reducers=reducer_bindings,
-            reducer_states=frozenset(reducer_states),
             props_object_name=comp.props_object_name,
             ownership=ownership_report,
         )
@@ -1463,9 +1342,6 @@ class _ComponentLowerer:
                         expr.span,
                     )
                     return IRUnsupportedExpr(".filter().length", "filtered length unsupported", IRType.int(), reported=True), IRType.int()
-                if isinstance(expr, JSIdent) and expr.name in reducer_bindings and expr.name not in extra_loop:
-                    self.diag("warning", f"useReducer dispatch '{expr.name}' must be called directly with one action", expr.span)
-                    return IRUnsupportedExpr(expr.name, "bare dispatch used as value", IRType.unknown(), reported=True), IRType.unknown()
                 if isinstance(expr, JSIdent) and expr.name in self.model.asset_bindings:
                     fmt = self.asset_path(self.model.asset_bindings[expr.name])
                     return IRAssetExpr(fmt), IRType.image()
@@ -1535,11 +1411,6 @@ class _ComponentLowerer:
                             [],
                         )
                     ]
-                if self.materialize_collections and lhs_t.kind == "float":
-                    return [IRConditionalNode(
-                        IRCallExpr("bool.from_float", [lhs_ir]), then_nodes,
-                        [IRNode("#text", "text_node", ConversionStrategy.DIRECT, dynamic_text=lhs_ir)],
-                    )]
                 if lhs_t.kind in ("int", "float"):
                     zero_lit = IRLiteralExpr(0 if lhs_t.kind == "int" else 0.0, lhs_t)
                     zero_txt = IRNode(
@@ -1595,9 +1466,7 @@ class _ComponentLowerer:
                     zero_lit = IRLiteralExpr(0 if lhs_t.kind == "int" else 0.0, lhs_t)
                     return [
                         IRConditionalNode(
-                            IRCallExpr("bool.from_float", [lhs_ir])
-                            if self.materialize_collections and lhs_t.kind == "float"
-                            else IRBinaryExpr("!=", lhs_ir, zero_lit),
+                            IRBinaryExpr("!=", lhs_ir, zero_lit),
                             [
                                 IRNode(
                                     tag="#text",
@@ -1890,9 +1759,6 @@ class _ComponentLowerer:
                         elif isinstance(pv, JSIdent) and pv.name in setter_to_state:
                             arg = JSIdent("value", pv.span)
                             handler = JSArrowFunc(["value"], JSCallExpr(pv, [arg], pv.span), pv.span)
-                        elif isinstance(pv, JSIdent) and pv.name in reducer_bindings:
-                            arg = JSIdent("action", pv.span)
-                            handler = JSArrowFunc(["action"], JSCallExpr(pv, [arg], pv.span), pv.span)
                         if isinstance(handler, (JSArrowFunc, JSFuncDecl)):
                             if len(handler.params) > len(sig.params):
                                 self.diag("warning", f"handler for '{pk}' on '<{node.tag}>' requires {len(handler.params)} arguments, callback provides {len(sig.params)}", handler.span)
@@ -2028,7 +1894,6 @@ class _ComponentLowerer:
                     isinstance(val_ir, IRVarRefExpr)
                     and val_ir.scope == "state"
                     and not val_ir.field_path
-                    and val_ir.name not in hosted_states
                 )
                 if not has_onchange:
                     if val_ir is not None:
@@ -2058,7 +1923,6 @@ class _ComponentLowerer:
                     isinstance(chk_ir, IRVarRefExpr)
                     and chk_ir.scope == "state"
                     and not chk_ir.field_path
-                    and chk_ir.name not in hosted_states
                 )
                 if not has_onchange:
                     if chk_ir is not None:
@@ -2244,7 +2108,6 @@ class _ComponentLowerer:
                     dynamic_classes=dyn_classes,
                     dynamic_styles=dyn_styles,
                     events=events,
-                    source_span=node.span if self.materialize_collections else None,
                 )
             ]
 
@@ -2277,7 +2140,6 @@ class _ComponentLowerer:
         changes = lower_effects(
             comp, js_env, state_env, state_decls, derived_decls, init_actions, deferred_init,
             lambda message, span: self.diag("warning", message, span),
-            hosted_out=self.hosted_effects if (is_root and self.materialize_collections) else None,
         )
         self.component_changes[comp.name] = changes
         self.component_deferred_inits[comp.name] = deferred_init
@@ -2308,7 +2170,7 @@ class _ComponentLowerer:
         self.component_functions[comp.name] = reachable_functions(
             compiler.declarations, (
                 prop_decls, all_state, derived_decls, used_consts, init_actions, deferred_init,
-                changes, root_node, collections, self.hosted_effects if is_root else (),
+                changes, root_node,
             ),
         )
         return prop_decls, all_state, derived_decls, callback_decls, used_consts, root_node
@@ -2322,7 +2184,6 @@ def lower_react_app_to_ir(
     extra_css: list[str | Path] | None = None,
     assume_hover: bool = True,
     base_url: str = "/",
-    materialize_collections: bool = False,
     asset_path: Callable[[Path], str] | None = None,
 ) -> IRDocument:
     """Lower a shared ReactAppModel into a framework-agnostic Reactive IRDocument."""
@@ -2343,14 +2204,13 @@ def lower_react_app_to_ir(
             )
         )
 
-    skip_reducer_desugar = {model.root_component} if (materialize_collections and model.root_component) else frozenset()
-    model = desugar_reducers(model, _diag, skip_components=skip_reducer_desugar)
+    model = desugar_reducers(model, _diag)
     struct_registry = StructRegistry(share_equivalent_models=True)
     for s_name, s_fields in model.type_aliases.items():
         struct_registry.add_named_schema(s_name, s_fields)
     const_decls: dict[str, tuple[IRConstDecl, IRExpr, IRType]] = {}
 
-    const_env = JSLoweringEnv(struct_registry=struct_registry, collection_target=materialize_collections)
+    const_env = JSLoweringEnv(struct_registry=struct_registry)
     for k, path in model.asset_bindings.items():
         const_env.local_exprs[k] = (IRAssetExpr(asset_path(path)), IRType.image())
     for c_name, (c_expr, _) in model.module_constants.items():
@@ -2373,7 +2233,7 @@ def lower_react_app_to_ir(
 
     bindings = {k: (IRVarRefExpr("const", k), t) for k, (_, _, t) in const_decls.items()}
     bindings.update({k: (IRAssetExpr(asset_path(v)), IRType.image()) for k, v in model.asset_bindings.items()})
-    types = infer_react_types(model, params, struct_registry, bindings, warn, collection_target=materialize_collections)
+    types = infer_react_types(model, params, struct_registry, bindings, warn)
     lowerer = _ComponentLowerer(
         model=model,
         registry=reg,
@@ -2383,7 +2243,6 @@ def lower_react_app_to_ir(
         types=types,
         params=params,
         diagnostics=diagnostics,
-        materialize_collections=materialize_collections,
     )
 
     ir_components: list[IRComponent] = []
@@ -2446,15 +2305,11 @@ def lower_react_app_to_ir(
         web_root=model.web_root,
         public_dir=model.public_dir,
         base_url=base_url,
-        collection_derivations=lowerer.collection_derivations,
-        reducers=lowerer.reducer_decls,
-        hosted_effects=lowerer.hosted_effects,
-        source_span=model.components[model.root_component].span if model.root_component in model.components else None,
     )
 
     for value in (ir_doc.root, ir_doc.components, ir_doc.props, ir_doc.state, ir_doc.derived,
-                  ir_doc.callbacks, ir_doc.constants, ir_doc.init_actions, ir_doc.functions, ir_doc.property_changes, ir_doc.deferred_init_actions,
-                  ir_doc.collection_derivations, ir_doc.hosted_effects):
+                  ir_doc.callbacks, ir_doc.constants, ir_doc.init_actions, ir_doc.functions,
+                  ir_doc.property_changes, ir_doc.deferred_init_actions):
         _find_used_structs(value, used_structs, struct_registry)
     ir_doc.structs = [st for st in struct_registry.all_structs() if st.name in used_structs]
     shapes: dict[tuple, str] = {}

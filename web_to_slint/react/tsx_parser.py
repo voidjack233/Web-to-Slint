@@ -199,8 +199,6 @@ def _parse_ts_type_node(
         }.get(kind, IRType.unknown()), None
     if t == "type_identifier":
         name = _node_text(node).strip()
-        if name == "Date":
-            return IRType.date(), None
         if type_value_aliases is not None and name in type_value_aliases:
             resolved = type_value_aliases[name]
             callback = cb_aliases.get(name, {}).get("#call") if resolved.kind == "void" else None

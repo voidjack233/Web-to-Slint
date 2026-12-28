@@ -836,22 +836,19 @@ def gather_switch_case_stmts(cases: list[JSSwitchCase], start_idx: int) -> list[
 
 
 has_nested_switch_break = _has_nested_break
-resolve_reducer_hook = _resolve_reducer
 
 
 def desugar_reducers(
     model: ReactAppModel,
     diag: Callable[[str, SourceSpan | None], None],
-    *,
-    skip_components: set[str] | frozenset[str] = frozenset(),
 ) -> ReactAppModel:
     """Desugar ``useReducer`` hooks across all components before type inference."""
-    if not any(comp.reducer_hooks for name, comp in model.components.items() if name not in skip_components):
+    if not any(comp.reducer_hooks for comp in model.components.values()):
         return model
 
     new_components: dict[str, ReactComponentDef] = {}
     for comp_name, comp in model.components.items():
-        if not comp.reducer_hooks or comp_name in skip_components:
+        if not comp.reducer_hooks:
             new_components[comp_name] = comp
             continue
 
