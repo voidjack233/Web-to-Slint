@@ -307,6 +307,7 @@ class JSForOfStmt:
     iterable: JSExpr
     body: list[JSStmt]
     span: SourceSpan
+    binding_kind: str | None = None
 
 
 @dataclass(frozen=True)
@@ -381,6 +382,12 @@ def _load_ts_parser():
             "Install with: pip install 'web-to-slint[javascript]'"
         ) from exc
     return Parser(Language(tsjs.language()))
+
+
+def for_of_binding(node, left) -> str | None:
+    if left.type != "identifier" or any(c.type == "await" for c in node.children):
+        return None
+    return next((c.type for c in node.children if c.type in ("const", "let", "var")), None)
 
 
 def _span_of(node, filename: str) -> SourceSpan:
@@ -897,7 +904,7 @@ def _convert_expr(node, filename: str, diagnostics: list[Diagnostic]) -> JSExpr:
                     args.append(_convert_expr(arg, filename, diagnostics))
         return JSNewExpr(_convert_expr(ctor, filename, diagnostics), args, span)
     if t == "regex":
-        return JSUnsupportedExpr(_node_text(node)[:80], "regular expression literals are not supported", span)
+        return JSUnsupportedExpr(_node_text(node), "regular expression literal requires a supported native operation", span)
 
     return JSUnsupportedExpr(_node_text(node)[:80], f"unsupported JavaScript expression '{t}'", span)
 
@@ -1099,6 +1106,7 @@ def _convert_stmt(node, filename: str, diagnostics: list[Diagnostic]) -> list[JS
                         _convert_expr(right, filename, diagnostics),
                         _convert_stmt_block(body, filename, diagnostics),
                         span,
+                        for_of_binding(node, left),
                     )
                 ]
         return [JSUnsupportedStmt(_node_text(node)[:80], "for..in loop is not supported", span)]

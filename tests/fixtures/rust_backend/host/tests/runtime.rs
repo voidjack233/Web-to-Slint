@@ -2368,3 +2368,75 @@ mod env_apis_bundle {
         check_env_apis_app!("bnd");
     }
 }
+
+macro_rules! check_app_integration {
+    () => {{
+        i_slint_backend_testing::init_no_event_loop();
+        let app = ui::App::new().unwrap();
+        generated::attach(&app).unwrap();
+        app.window().set_size(PhysicalSize::new(1000, 650));
+        app.show().unwrap();
+        let click = |label: &str| {
+            ElementHandle::find_by_accessible_label(&app, label)
+                .next().unwrap_or_else(|| panic!("missing button {label}"))
+                .mock_single_click(PointerEventButton::Left);
+            mock_elapsed_time(Duration::ZERO);
+        };
+        assert!(app.get_w2s_snapshot().ui_value_0);
+        let mut oracle = include_str!("app_integration_oracle.txt").lines();
+        for label in ["Convert", "State", "Omitted", "Undefined", "Null", "Present", "Spread failure",
+                      "Load", "Empty", "Wrong shape", "Malformed"] {
+            click(label);
+            assert_eq!(app.get_w2s_snapshot().value_0, oracle.next().unwrap(), "{label}");
+            let snapshot = app.get_w2s_snapshot();
+            assert_eq!(snapshot.derived_1, snapshot.value_0);
+            assert_eq!(snapshot.derived_2, snapshot.value_0);
+            if label == "State" {
+                assert!(!app.get_w2s_snapshot().ui_value_0);
+            }
+        }
+        click("Nested");
+        assert_eq!(app.get_w2s_snapshot().value_1.exact, oracle.next().unwrap());
+        assert!(oracle.next().is_none());
+        click("Reopen");
+        let before = app.get_w2s_snapshot();
+        assert!(app.get_w2s_snapshot().ui_value_0);
+        click("Reject");
+        assert_eq!(app.get_w2s_snapshot().value_0, before.value_0);
+        assert!(app.get_w2s_snapshot().ui_value_0);
+        click("Close only");
+        assert_eq!(app.get_w2s_snapshot().value_0, before.value_0);
+        assert!(!app.get_w2s_snapshot().ui_value_0);
+        click("Close only");
+        assert_eq!(app.get_w2s_snapshot().value_0, before.value_0);
+        assert!(app.get_w2s_snapshot().ui_value_0);
+    }};
+}
+
+mod app_integration_source {
+    use super::*;
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/app_integration_source.rs"));
+    }
+    #[path = "../../app_integration_source/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn guarded_schema_and_builtins_match_node() {
+        check_app_integration!();
+    }
+}
+
+mod app_integration_bundle {
+    use super::*;
+    mod ui {
+        include!(concat!(env!("OUT_DIR"), "/app_integration_bundle.rs"));
+    }
+    #[path = "../../app_integration_bundle/rust/mod.rs"]
+    mod generated;
+
+    #[test]
+    fn minified_guarded_schema_and_builtins_match_node() {
+        check_app_integration!();
+    }
+}

@@ -599,6 +599,7 @@ class HandlerStateEnv:
     ownership: CollectionOwnershipReport | None = None
     tainted_states: set[str] = field(default_factory=set)
     tainted_collection_states: set[str] = field(default_factory=set)
+    functional_updates: set[str] = field(default_factory=set)
     local_counter: int = 0
 
     def init_snapshot(self) -> None:
@@ -613,6 +614,7 @@ class HandlerStateEnv:
         self.last_summary = HandlerBatchSummary()
         self.tainted_states = set()
         self.tainted_collection_states = set()
+        self.functional_updates = set()
         self.local_counter = 0
 
     def next_local(self, prefix: str) -> str:
@@ -2188,6 +2190,7 @@ def _lower_stmts(
                                     )
                                 continue
                         if isinstance(arg0, JSArrowFunc):
+                            state_env.functional_updates.add(target_state)
                             upd = _eval_updater_body(
                                 arg0,
                                 cur_pending[target_state],
@@ -2607,7 +2610,7 @@ def _flush_pending_states(
             elem_t = c_t.element_type or IRType.unknown()
             actions.extend(_emit_collection_plan(s, elem_t, col_mut[s], emit_counter))
         else:
-            actions.append(IRSetStateAction(s, pending_mut[s]))
+            actions.append(IRSetStateAction(s, pending_mut[s], functional=s in state_env.functional_updates))
     return actions
 
 

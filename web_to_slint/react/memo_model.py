@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import fields, is_dataclass, replace
 
 from ..ir import (
-    IRCallExpr, IRFieldAccessExpr, IRIfAction, IRIndexExpr, IRLetAction, IRLiteralExpr,
+    COLLECTION_ACCUMULATOR, COLLECTION_INDEX, COLLECTION_ITEM, IRCallExpr, IRCollectionExpr,
+    IRFieldAccessExpr, IRForOfAction, IRIfAction, IRIndexExpr, IRLetAction, IRLetValueExpr, IRLiteralExpr, IRLocalCollectionAction, IRSetLocalAction, IRTryCatchAction,
     IRStructLiteralExpr, IRTernaryExpr, IRType, IRUnsupportedExpr, IRVarRefExpr,
 )
 from ..javascript.expression_lowerer import JSLoweringEnv, contains_unsupported, lower_js_expr
@@ -200,12 +201,29 @@ def _uncovered_reads(expr, dependencies, stable_values, aliases, compiler):
             scan(value.condition, bindings)
             scan(value.when_true, bindings, suffix)
             scan(value.when_false, bindings, suffix)
+        elif isinstance(value, IRLetValueExpr):
+            scan(value.value, bindings)
+            locals = {**bindings, ("local", value.name): (value.value, bindings)}
+            scan(value.result, locals, suffix)
+        elif isinstance(value, IRCollectionExpr):
+            scan(value.source, bindings)
+            local = bind_iteration(bindings, COLLECTION_ITEM, COLLECTION_INDEX, COLLECTION_ACCUMULATOR)
+            for stage in value.stages:
+                scan(stage.initial, bindings)
+                scan(stage.expression, local)
+                if stage.order is not None:
+                    scan(stage.order.descending, bindings)
         elif isinstance(value, IRCallExpr) and value.callee in functions:
             fn = functions[value.callee]
             actions(fn.body, {("event", p): (a, bindings) for (p, _), a in zip(fn.params, value.args)}, suffix)
         else:
             for child in _children(value):
                 scan(child, bindings)
+
+    def bind_iteration(bindings, *names):
+        # The iterable is already scanned. Its iteration variables aren't render captures.
+        placeholder = IRLiteralExpr(0, IRType.int()), {}
+        return {**bindings, **{("local", name): placeholder for name in names}}
 
     def actions(body, bindings, suffix):
         for action in body:
@@ -215,6 +233,16 @@ def _uncovered_reads(expr, dependencies, stable_values, aliases, compiler):
                 scan(action.condition, bindings)
                 actions(action.then_actions, bindings, suffix)
                 actions(action.else_actions, bindings, suffix)
+            elif isinstance(action, IRForOfAction):
+                scan(action.iterable, bindings)
+                actions(action.body, bind_iteration(bindings, action.name), suffix)
+            elif isinstance(action, IRTryCatchAction):
+                actions(action.try_actions, bindings, suffix)
+                actions(action.catch_actions, bindings, suffix)
+            elif isinstance(action, IRSetLocalAction):
+                scan(action.value, bindings)
+            elif isinstance(action, IRLocalCollectionAction):
+                scan(action.args, bindings)
             else:
                 scan(action.value, bindings, suffix)
 

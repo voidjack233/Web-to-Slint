@@ -217,6 +217,11 @@ where
         for raw_key, (rust_field, ft) in fields[sname].items():
             key_lit = _escape_rust_str(raw_key)
             val_ref = f"self.{rust_field}"
+            if ft.kind == "undefined":
+                continue
+            if ft.kind == "null":
+                lines.append(f"        map.serialize_entry({key_lit}, &Option::<()>::None)?;")
+                continue
             if ft.kind == "nullable" and ft.element_type is not None:
                 if ft.absence == {"null", "undefined"}:
                     lines.append(f"        match &{val_ref} {{")
@@ -276,6 +281,8 @@ where
                 lines.append(f"    let _fv = obj.get({key_lit}).ok_or(\"JSON missing required field\")?;")
                 lines.append(f"    let {rust_field} = {dec}?;")
             struct_inits.append(f"        {rust_field},")
+            if ft.optional_property:
+                struct_inits.append(f"        own_{rust_field}: obj.contains_key({key_lit}),")
         lines.append(f"    Ok({rname} {{")
         lines.extend(struct_inits)
         lines.append("    })")
@@ -288,3 +295,104 @@ where
 def json_parse_call(t: IRType, raw_expr: str, domain: dict[str, str]) -> str:
     dec = _json_decode_expr(t, "&_val", domain)
     return f"js_json_parse_value({raw_expr}).and_then(|_val| {dec})"
+
+
+JSON_INSPECTION_HELPERS = """
+type JsonValue = Option<serde_json::Value>;
+
+fn js_json_property(value: JsonValue, key: String, maybe_inherited: bool) -> Result<JsonValue, &'static str> {
+    use serde_json::Value;
+    match value {
+        Some(Value::Object(mut object)) => Ok(object.remove(&key)),
+        Some(Value::Array(array)) if key == "length" => Ok(Some(Value::from(array.len() as u64))),
+        Some(Value::Array(_) | Value::String(_) | Value::Number(_)) if maybe_inherited =>
+            Err("unsupported access to a potentially inherited JavaScript built-in"),
+        Some(Value::Array(array)) => Ok(js_json_array_index(&key).and_then(|i| array.into_iter().nth(i))),
+        Some(Value::String(text)) if key == "length" => Ok(Some(Value::from(text.encode_utf16().count() as u64))),
+        Some(Value::String(_)) if js_json_array_index(&key).is_some() =>
+            Err("JSON string index may require a UTF-16 surrogate"),
+        Some(Value::Null) | None => Err("JSON cannot read a property of null or undefined"),
+        _ => Ok(None),
+    }
+}
+
+fn js_json_array_index(key: &str) -> Option<usize> {
+    let index = key.parse::<usize>().ok()?;
+    (index.to_string() == key).then_some(index)
+}
+
+fn js_json_has_property(key: String, value: JsonValue) -> Result<bool, &'static str> {
+    use serde_json::Value;
+    match value {
+        Some(Value::Object(object)) => Ok(object.contains_key(&key)),
+        Some(Value::Array(array)) => Ok(key == "length" || js_json_array_index(&key).is_some_and(|i| i < array.len())),
+        _ => Err("JSON property check requires an object"),
+    }
+}
+
+fn js_json_has_own(value: JsonValue, key: String) -> Result<bool, &'static str> {
+    use serde_json::Value;
+    match value {
+        Some(Value::String(text)) => Ok(key == "length"
+            || js_json_array_index(&key).is_some_and(|i| i < text.encode_utf16().count())),
+        Some(Value::Number(_) | Value::Bool(_)) => Ok(false),
+        _ => js_json_has_property(key, value),
+    }
+}
+
+fn js_json_is_array(value: JsonValue) -> bool {
+    matches!(value, Some(serde_json::Value::Array(_)))
+}
+
+fn js_json_is_absent(value: JsonValue, null: bool, strict: bool) -> bool {
+    match value {
+        None => !strict || !null,
+        Some(serde_json::Value::Null) => !strict || null,
+        _ => false,
+    }
+}
+
+fn js_json_typeof(value: JsonValue) -> String {
+    use serde_json::Value;
+    String::from(match value {
+        None => "undefined",
+        Some(Value::Bool(_)) => "boolean",
+        Some(Value::Number(_)) => "number",
+        Some(Value::String(_)) => "string",
+        _ => "object",
+    })
+}
+
+fn js_json_truthy(value: JsonValue) -> bool {
+    use serde_json::Value;
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => value,
+        Some(Value::Number(value)) => value.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::String(value)) => !value.is_empty(),
+        _ => true,
+    }
+}
+
+fn js_json_as_array(value: JsonValue) -> Result<Vec<JsonValue>, &'static str> {
+    match value {
+        Some(serde_json::Value::Array(values)) => Ok(values.into_iter().map(Some).collect()),
+        _ => Err("JSON type mismatch: expected array"),
+    }
+}
+
+fn js_json_as_string(value: JsonValue) -> Result<String, &'static str> {
+    match value {
+        Some(serde_json::Value::String(text)) => Ok(text),
+        _ => Err("JSON type mismatch: expected string"),
+    }
+}
+
+fn js_json_as_number(value: JsonValue) -> Result<f64, &'static str> {
+    value.as_ref().and_then(serde_json::Value::as_f64).ok_or("JSON type mismatch: expected number")
+}
+
+fn js_json_as_boolean(value: JsonValue) -> Result<bool, &'static str> {
+    value.as_ref().and_then(serde_json::Value::as_bool).ok_or("JSON type mismatch: expected boolean")
+}
+"""

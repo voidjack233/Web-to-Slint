@@ -40,6 +40,10 @@ IRTypeKind = Literal[
     "int64",
     "float",
     "date",
+    "json",
+    "set",
+    "map",
+    "record",
     "string",
     "bool",
     "color",
@@ -63,6 +67,7 @@ class IRType:
     element_type: IRType | None = None
     struct_name: str | None = None
     absence: frozenset[str] = frozenset()
+    optional_property: bool = field(default=False, compare=False, repr=False)
 
     def __str__(self) -> str:
         if self.kind == "struct":
@@ -175,6 +180,17 @@ class IRAssetExpr:
 class IRStructLiteralExpr:
     struct_name: str
     fields: dict[str, IRExpr] = field(default_factory=dict)
+    presence: dict[str, IRExpr] = field(default_factory=dict)
+
+
+@dataclass
+class IRLetValueExpr:
+    """Evaluate a Rust-owned expression once and bind it in the result."""
+
+    name: str
+    value_type: IRType
+    value: IRExpr
+    result: IRExpr
 
 
 @dataclass
@@ -275,6 +291,7 @@ IRExpr = (
     IRLiteralExpr
     | IRAssetExpr
     | IRStructLiteralExpr
+    | IRLetValueExpr
     | IRListLiteralExpr
     | IRListConcatExpr
     | IRCollectionExpr
@@ -302,6 +319,7 @@ IRAssignTarget = IRVarRefExpr | IRFieldAccessExpr | IRIndexExpr
 class IRSetStateAction:
     state_name: str
     value: IRExpr
+    functional: bool = field(default=False, compare=False, repr=False)
 
 
 @dataclass
@@ -343,6 +361,27 @@ class IRIfAction:
     condition: IRExpr
     then_actions: list[IRAction] = field(default_factory=list)
     else_actions: list[IRAction] = field(default_factory=list)
+
+
+@dataclass
+class IRForOfAction:
+    """Iterate a typed, immutable array in source order inside Rust logic."""
+
+    name: str
+    iterable: IRExpr
+    iterable_type: IRType
+    body: list[IRAction]
+
+
+@dataclass
+class IRLocalCollectionAction:
+    """Mutation of a fresh non-escaping Map, Set, or Record local."""
+
+    name: str
+    operation: str
+    args: list[IRExpr]
+    path: tuple[str, ...] = ()
+    compound: str | None = None
 
 
 @dataclass
@@ -396,12 +435,14 @@ class IRUnsupportedAction:
 IRAction = (
     IRSetStateAction
     | IRLetAction
+    | IRLocalCollectionAction
     | IRSetLocalAction
     | IRReturnAction
     | IRSetFieldAction
     | IRCollectionMutateAction
     | IREmitCallbackAction
     | IRIfAction
+    | IRForOfAction
     | IRTryCatchAction
     | IRStorageAction
     | IRTimerScheduleAction
@@ -468,6 +509,7 @@ class IRCollectionOrder:
     path: tuple[str, ...] | None
     key_type: IRType
     descending: IRExpr
+    collation: Literal["decimal-lexical", "decimal-numeric"] | None = None
 
 
 @dataclass

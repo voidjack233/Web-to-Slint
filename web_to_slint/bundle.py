@@ -66,18 +66,23 @@ def compile_bundle(
     from . import compile_ir
     from .react import parse_react_entry_file, parse_react_from_html
     from .react.react_lowerer import lower_react_app_to_ir
+    from .react.tsx_parser import _DYNAMIC_RECORD_TYPES
     from .vite import extract_vite_base_url
 
     source = Path(entry_path).resolve()
     destination = Path(output_dir)
     output = destination.parent.resolve() / destination.name
     diagnostics: list[Diagnostic] = []
-    if source.suffix.lower() in (".tsx", ".jsx", ".ts", ".js", ".mjs"):
-        resolved_base = base_url or "/"
-        model = parse_react_entry_file(source, base_url=resolved_base)
-    else:
-        resolved_base = base_url or extract_vite_base_url(source.parent, diagnostics=diagnostics) or "/"
-        model = parse_react_from_html(source.read_text(encoding="utf-8"), source.parent, base_url=resolved_base)
+    record_types = _DYNAMIC_RECORD_TYPES.set(True)
+    try:
+        if source.suffix.lower() in (".tsx", ".jsx", ".ts", ".js", ".mjs"):
+            resolved_base = base_url or "/"
+            model = parse_react_entry_file(source, base_url=resolved_base)
+        else:
+            resolved_base = base_url or extract_vite_base_url(source.parent, diagnostics=diagnostics) or "/"
+            model = parse_react_from_html(source.read_text(encoding="utf-8"), source.parent, base_url=resolved_base)
+    finally:
+        _DYNAMIC_RECORD_TYPES.reset(record_types)
 
     assets: dict[str, bytes] = {}
     asset_names: dict[Path, str] = {}
@@ -164,6 +169,7 @@ def compile_ir_bundle(
                 }
                 for c in plan.collections
             },
+            **({"ui_state": plan.ui_fields} if plan.ui_fields else {}),
             **({"derived": {
                 d.name: {
                     "field": plan.derived_fields[d.name],
@@ -173,8 +179,8 @@ def compile_ir_bundle(
                         "derived": d.dependencies.derived,
                     },
                 }
-                for d in plan.hosted_derived
-            }} if plan.hosted_derived else {}),
+                for d in plan.hosted_derived if d.name in plan.derived_fields
+            }} if plan.derived_fields else {}),
         },
         **({"reducers": [r.state_name for r in plan.reducers]} if plan.reducers else {}),
         **({"environment": "rust/env.rs"} if caps.uses_environment else {}),

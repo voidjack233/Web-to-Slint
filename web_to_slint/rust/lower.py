@@ -6,8 +6,8 @@ from dataclasses import dataclass, replace
 
 from ..ir import (
     Diagnostic, IRBinaryExpr, IRCallExpr, IRCollectionExpr, IRCollectionMutateAction, IRFieldAccessExpr,
-    IRHostedEffectDecl, IRIfAction, IRIndexExpr, IRJsonParseExpr, IRLetAction, IRListConcatExpr,
-    IRListLiteralExpr, IRLiteralExpr, IRReturnAction, IRSetFieldAction, IRSetLocalAction,
+    IRForOfAction, IRHostedEffectDecl, IRIfAction, IRIndexExpr, IRJsonParseExpr, IRLetAction, IRLetValueExpr, IRListConcatExpr,
+    IRListLiteralExpr, IRLiteralExpr, IRLocalCollectionAction, IRReturnAction, IRSetFieldAction, IRSetLocalAction,
     IRSetStateAction, IRStorageAction, IRStructLiteralExpr, IRTemplateExpr, IRTernaryExpr,
     IRTimerCancelAction, IRTimerScheduleAction, IRTryCatchAction, IRType, IRUnaryExpr, IRVarRefExpr,
 )
@@ -18,7 +18,7 @@ from .collections import _lower_chain, lower_collections
 from .date import emit_date_helpers
 from .emitter import expr_code
 from .json import emit_json_helpers, json_parse_call
-from .radix import emit_radix_helper, emit_str_pad_helpers, emit_str_slice_helper
+from .radix import emit_radix_helper, emit_str_pad_helpers, emit_str_slice_helper, emit_str_split_helper
 
 
 def _field(target, name):
@@ -63,6 +63,8 @@ class RustLowerer:
         self.serial = 0
         self.uses_nullable_enum = False
         self.uses_js_trim = False
+        self.uses_js_number_parse = False
+        self.uses_js_regex = False
         self.uses_js_rem = False
         self.uses_js_replace_all = False
         self.uses_js_math_round = False
@@ -80,13 +82,20 @@ class RustLowerer:
         self.uses_i64_to_i32 = False
         self.uses_max_rows = False
         self.uses_date = False
+        self.uses_date_locale_month_day = False
         self.uses_json = False
+        self.uses_json_inspection = False
         self.json_stringify_structs: list[str] = []
         self.json_parse_structs: list[str] = []
         self.uses_js_radix = False
+        self.uses_js_str_split = False
         self.uses_js_str_slice = False
         self.uses_js_str_pad = False
         self.uses_try_catch = False
+        self.uses_property_type_error = False
+        self.uses_record = False
+        self.uses_splice = False
+        self.uses_decimal_locale = False
         self.caps = plan.capabilities
         self.uses_env = plan.capabilities.uses_environment
         self.uses_env_bounded = False
@@ -128,16 +137,24 @@ class RustLowerer:
                 return r.Type("JsDate")
             case "bool":
                 return r.Type("bool")
+            case "null" | "undefined":
+                return r.Type("()")
             case "string":
                 return r.Type("String")
-            case "list" if it.element_type is not None:
+            case "json":
+                self.uses_json = True
+                return r.Type("Option", (r.Type("serde_json::Value"),))
+            case "record" if it.element_type is not None:
+                self.uses_record = True
+                return r.Type("std::collections::BTreeMap", (r.Type("String"), self.ty(it.element_type)))
+            case "list" | "set" | "map" if it.element_type is not None:
                 return _generic("Vec", self.ty(it.element_type))
             case "nullable" if it.element_type is not None:
                 if it.absence == {"null", "undefined"}:
                     self.uses_nullable_enum = True
                     return _generic("Nullable", self.ty(it.element_type))
                 return _generic("Option", self.ty(it.element_type))
-            case "struct" if it.struct_name in self.schemas and self.fields[it.struct_name]:
+            case "struct" if it.struct_name in self.schemas:
                 return r.Type(self.domain.setdefault(it.struct_name, f"Record{len(self.domain) + 1}"))
         self.fail(f"unsupported value type '{it}'")
 
@@ -174,6 +191,22 @@ class RustLowerer:
             return (repr(target_expr), index_expr.scope, index_expr.name)
         return None
 
+    def _has_index_proof(self, base, index, scope):
+        key = self._index_guard_key(base, index)
+        return (
+            key is not None and key in scope.indices
+            or isinstance(base, IRVarRefExpr) and base.scope == "state" and not base.field_path
+            and isinstance(index, IRVarRefExpr) and index.scope == "local" and not index.field_path
+            and (base.name, index.name) in scope.indices
+            or isinstance(index, IRLiteralExpr) and index.value_type.kind == "int"
+            and isinstance(index.value, int) and index.value >= 0
+            and (repr(base), "lit", str(index.value)) in scope.indices
+        )
+
+    @staticmethod
+    def _owned_read(place, t):
+        return r.Method(place, "clone") if t.kind in {"struct", "string", "list", "nullable", "json", "map", "set", "record"} else place
+
     def place(self, expr, scope, *, write=False):
         if isinstance(expr, IRVarRefExpr):
             entry = scope.values.get((expr.scope, expr.name))
@@ -188,19 +221,7 @@ class RustLowerer:
             return self.member(place, t, expr.field)
         if isinstance(expr, IRIndexExpr):
             base, index = expr.target, expr.index
-            legacy_ok = (
-                isinstance(base, IRVarRefExpr) and base.scope == "state" and not base.field_path
-                and isinstance(index, IRVarRefExpr) and index.scope == "local" and not index.field_path
-                and (base.name, index.name) in scope.indices
-            )
-            key = self._index_guard_key(base, index)
-            general_ok = key is not None and key in scope.indices
-            lit_ok = (
-                isinstance(index, IRLiteralExpr) and index.value_type.kind == "int"
-                and isinstance(index.value, int) and index.value >= 0
-                and (repr(base), "lit", str(index.value)) in scope.indices
-            )
-            if not (legacy_ok or general_ok or lit_ok):
+            if not self._has_index_proof(base, index, scope):
                 self.fail("array indexing requires a compiler-proven in-bounds collection update")
             array, t = self.place(base, scope)
             if write and self._owned_source(base):
@@ -230,11 +251,15 @@ class RustLowerer:
         return False
 
     def _register_json_type(self, t: IRType, *, for_stringify: bool = False, for_parse: bool = False, seen=frozenset()):
+        if t.kind in {"json", "map", "set", "record", "null", "int64"} or (for_parse and t.kind == "date"):
+            self.fail(f"JSON serialization or typed decoding of '{t}' is outside the supported subset")
         self.ty(t)
         if t.kind in ("list", "nullable") and t.element_type is not None:
             self._register_json_type(t.element_type, for_stringify=for_stringify, for_parse=for_parse, seen=seen)
         elif t.kind == "struct" and t.struct_name in self.fields and t.struct_name not in seen:
             for _, ft in self.fields[t.struct_name].values():
+                if for_stringify and not for_parse and ft.kind in ("null", "undefined"):
+                    continue
                 self._register_json_type(ft, for_stringify=for_stringify, for_parse=for_parse, seen=seen | {t.struct_name})
             if for_stringify and t.struct_name not in self.json_stringify_structs:
                 self.json_stringify_structs.append(t.struct_name)
@@ -278,7 +303,7 @@ class RustLowerer:
             case IRCallExpr(callee, args):
                 if callee in (
                     "math.floor", "math.ceil", "math.round", "math.trunc",
-                    "math.sqrt", "math.pow", "math.sign", "int64.to_float",
+                    "math.sqrt", "math.pow", "math.sign", "int64.to_float", "num.from_string", "json.as_number",
                     "env.clock.now_ms", "env.random.next_f64",
                     "date.now", "date.utc", "date.parse_utc", "date.parse_local", "date.get_time",
                     "date.get_utc_full_year", "date.get_utc_month", "date.get_utc_date", "date.get_utc_day",
@@ -359,12 +384,48 @@ class RustLowerer:
                 return IRType.float()
             if expr.callee in (
                 "env.json.stringify", "num.to_radix_string", "str.slice", "str.pad_start", "str.pad_end",
-                "list.join", "date.to_iso_string", "date.to_utc_string", "date.to_date_string",
+                "list.join", "date.to_iso_string", "date.to_utc_string", "date.to_date_string", "date.locale_month_day_utc",
             ):
                 return IRType.string()
+            if expr.callee in ("str.locale_decimal_numeric", "str.locale_decimal_lexical"):
+                return IRType.int()
             if expr.callee == "str.split":
                 return IRType.list_of(IRType.string())
         return None
+
+    @staticmethod
+    def _set_element_matches(needle, elem, needle_t=None):
+        needle_t = needle_t or elem
+        if elem.kind == needle_t.kind == "float":
+            is_nan = r.Binary(r.Method(r.Name("element"), "is_nan"), "&&", r.Method(needle, "is_nan"))
+            check = r.Binary(r.Binary(r.Name("*element"), "==", needle), "||", is_nan)
+        elif {elem.kind, needle_t.kind} == {"int", "float"}:
+            left = r.Name("*element")
+            if elem.kind == "int":
+                left = r.Call("f64::from", (left,))
+            if needle_t.kind == "int":
+                needle = r.Call("f64::from", (needle,))
+            check = r.Binary(left, "==", needle)
+        elif elem.kind == "string":
+            check = r.Binary(r.Method(r.Name("element"), "as_str"), "==", needle)
+        else:
+            check = r.Binary(r.Name("*element"), "==", needle)
+        return check
+
+    def set_contains(self, values, needle, elem, needle_t=None):
+        check = self._set_element_matches(needle, elem, needle_t)
+        return r.Method(r.Method(values, "iter"), "any", (r.Closure(("element",), (r.Return(check),)),))
+
+    @staticmethod
+    def _map_put(map_value, entry, key_field):
+        current = r.Field(r.Name("current"), key_field)
+        key = r.Field(entry, key_field)
+        find = r.Method(r.Method(map_value, "iter_mut"), "find", (
+            r.Closure(("current",), (r.Return(r.Binary(current, "==", key)),)),
+        ))
+        return r.IfLet("Some(current)", find, (r.Assign(r.Name("*current"), entry),), (
+            r.Evaluate(r.Method(map_value, "push", (entry,))),
+        ))
 
     def _cache_unequal(self, old_expr, new_expr, t):
         if t.kind == "float":
@@ -431,6 +492,8 @@ class RustLowerer:
         match expr:
             case IRLiteralExpr(value, t):
                 self.ty(t)
+                if t.kind in ("null", "undefined"):
+                    return r.Name("()"), t
                 if t.kind == "int":
                     if expected == IRType.float():
                         return r.Literal(float(value)), IRType.float()
@@ -453,21 +516,54 @@ class RustLowerer:
                 base, t = self.place(expr, scope)
                 if isinstance(expr, IRVarRefExpr) and expr.scope == "state" and expr.name in self.sources:
                     base = r.Method(base, "as_ref")
-                return (r.Method(base, "clone") if t.kind in {"struct", "string", "list", "nullable"} else base), t
+                return self._owned_read(base, t), t
+            case IRFieldAccessExpr(IRIndexExpr(array, index), field) if not self._has_index_proof(array, index, scope):
+                # Reading a field of an absent array slot throws in JavaScript.
+                if isinstance(array, IRVarRefExpr) and array.scope != "const":
+                    values, t = self.place(array, scope)
+                else:
+                    values, t = self.expression(array, scope)
+                position = self.value(index, scope, IRType.int())
+                checked = r.Method(r.Call("usize::try_from", (position,)), "unwrap_or", (r.Name("usize::MAX"),))
+                row = self._require_property(r.Method(values, "get", (checked,)))
+                member, ft = self.member(row, t.element_type, field)
+                return self._owned_read(member, ft), ft
             case IRFieldAccessExpr(target, field):
                 base, t = self.expression(target, scope)
                 return self.member(base, t, field)
+            case IRLetValueExpr(name, t, value, result):
+                init = self.value(value, scope, t)
+                local = self.new_local()
+                inner = Scope({**scope.values, ("local", name): (r.Name(local), t)}, scope.indices)
+                tail, result_t = self.expression(result, inner, expected=expected)
+                return r.Block((r.Let(local, init, self.ty(t)),), tail), result_t
             case IRStructLiteralExpr("", fields):
                 return self._nullable_ctor(fields, scope, expected)
-            case IRStructLiteralExpr(name, fields):
+            case IRStructLiteralExpr(name, fields, presence):
                 t = IRType.struct_ref(name)
                 target = self.ty(t)
-                if fields.keys() != self.fields[name].keys():
-                    self.fail(f"structured value '{name}' needs every field initialized")
-                return r.StructValue(target.path, tuple(
-                    (self.fields[name][key][0], self.value(value, scope, self.fields[name][key][1]))
-                    for key, value in fields.items()
-                )), t
+                schema = self.fields[name]
+                if fields.keys() - schema.keys() or any(
+                    not ft.optional_property and key not in fields for key, (_, ft) in schema.items()
+                ):
+                    self.fail(f"structured value '{name}' needs every required field initialized")
+                values = [
+                    (physical, self.value(fields[key], scope, ft) if key in fields
+                     else r.Name("Nullable::Undefined" if ft.absence == {"null", "undefined"} else "None"))
+                    for key, (physical, ft) in schema.items()
+                ]
+                values.extend(
+                    (f"own_{physical}", self.value(presence[key], scope, IRType.bool()) if key in presence
+                     else r.Literal(key in fields))
+                    for key, (physical, ft) in schema.items() if ft.optional_property
+                )
+                return r.StructValue(target.path, tuple(values)), t
+            case IRCallExpr("object.has_field", [base, IRLiteralExpr(key, _)]):
+                value, t = self.expression(base, scope)
+                physical, ft = self.fields[t.struct_name][key]
+                if not ft.optional_property:
+                    self.fail("object presence requires a presence-aware field")
+                return r.Field(value, f"own_{physical}"), IRType.bool()
             case IRListLiteralExpr(items, element) if element is not None:
                 return r.Vector(tuple(self.value(item, scope, element) for item in items)), IRType.list_of(element)
             case IRListConcatExpr(parts, element):
@@ -623,10 +719,135 @@ class RustLowerer:
                 return r.Try(r.Call("js_json_stringify", (r.Unary("&", val),))), IRType.string()
             case IRJsonParseExpr(text, value_type):
                 self.uses_json = True
+                if value_type.kind == "json":
+                    raw = self.value(text, scope, IRType.string())
+                    return r.Call("Some", (r.Try(r.Call("js_json_parse_value", (
+                        r.Method(raw, "as_str"),
+                    ))),)), value_type
                 self._register_json_type(value_type, for_parse=True)
                 raw = self.value(text, scope, IRType.string())
                 raw_code = f"({expr_code(raw)}).as_str()"
                 return r.Try(r.Name(json_parse_call(value_type, raw_code, self.domain))), value_type
+            case IRCallExpr(callee, args) if callee.startswith("regex."):
+                self.uses_js_regex = True
+                op = callee.removeprefix("regex.")
+                limit = 2 if op == "fixed_test" else 3
+                strings = tuple(r.Method(self.value(arg, scope, IRType.string()), "as_str") for arg in args[:limit])
+                flag = (self.value(args[3], scope, IRType.bool()),) if len(args) == 4 else ()
+                return r.Call("regex_" + op, (*strings, *flag)), IRType.bool() if op == "fixed_test" else IRType.string()
+            case IRCallExpr("map.from", [arg]):
+                values, t = self.expression(arg, scope)
+                key_field = self.fields[t.element_type.struct_name]["key"][0]
+                result = r.Name("result")
+                return r.Block((
+                    r.Let("result", r.Call("Vec::new"), self.ty(t), mutable=True),
+                    r.For("item", values, (self._map_put(result, r.Name("item"), key_field),)),
+                ), result), IRType("map", element_type=t.element_type)
+            case IRCallExpr("record.from", [arg]):
+                values, t = self.expression(arg, scope)
+                fields = self.fields[t.element_type.struct_name]
+                record_t = IRType("record", element_type=fields["value"][1])
+                key = r.Field(r.Name("item"), fields["key"][0])
+                payload = r.Field(r.Name("item"), fields["value"][0])
+                result = r.Name("result")
+                return r.Block((
+                    r.Let("items", values, self.ty(t)),
+                    r.Let("result", r.Call("std::collections::BTreeMap::new"), self.ty(record_t), mutable=True),
+                    r.For("item", r.Name("items"), (
+                        self._check_record_key(key),
+                        r.Evaluate(r.Method(result, "insert", (key, payload))),
+                    )),
+                ), result), record_t
+            case IRCallExpr(callee, args) if callee in ("record.get", "record.require", "record.has", "record.in"):
+                source, key = args if callee != "record.in" else reversed(args)
+                values, t = self.place(source, scope) if isinstance(source, IRVarRefExpr) and source.scope != "const" else self.expression(source, scope)
+                key_value = self.value(key, scope, IRType.string())
+                record = r.Name("record")
+                key = r.Name("key")
+                arg = r.Method(key, "as_str")
+                record_decl = r.Let("record", r.Unary("&", values))
+                key_decl = r.Let("key", key_value)
+                if callee in ("record.has", "record.in"):
+                    own = r.Method(record, "contains_key", (arg,))
+                    if callee == "record.has":
+                        return r.Block((record_decl, key_decl), own), IRType.bool()
+                    inherited = r.Call("js_record_inherited_key", (arg,))
+                    return r.Block((key_decl, record_decl), r.Binary(own, "||", inherited)), IRType.bool()
+                found = r.Method(r.Method(record, "get", (arg,)), "cloned")
+                if callee == "record.require":
+                    return r.Block((record_decl, key_decl, self._check_record_key(key)),
+                                   self._require_property(found)), t.element_type
+                return r.Block((record_decl, key_decl, self._check_record_key(key)), found), IRType.nullable(
+                    t.element_type, "undefined",
+                )
+            case IRCallExpr(callee, [source, key]) if callee in ("map.get", "map.has"):
+                rows, t = self.expression(source, scope)
+                key = self.value(key, scope, IRType.string())
+                fields = self.fields[t.element_type.struct_name]
+                found = r.Method(r.Method(r.Name("rows"), "into_iter"), "find", (
+                    r.Closure(("entry",), (r.Return(r.Binary(r.Field(r.Name("entry"), fields["key"][0]),
+                                                           "==", r.Name("key"))),)),
+                ))
+                result = r.Method(found, "is_some") if callee == "map.has" else r.Method(found, "map", (
+                    r.Closure(("entry",), (r.Return(r.Field(r.Name("entry"), fields["value"][0])),)),
+                ))
+                return r.Block((r.Let("rows", rows), r.Let("key", key)), result), (
+                    IRType.bool() if callee == "map.has" else IRType.nullable(fields["value"][1], "undefined")
+                )
+            case IRCallExpr("set.from", [arg]):
+                values, t = self.expression(arg, scope)
+                elem = t.element_type
+                contains = self.set_contains(r.Name("result"), r.Name("value"), elem)
+                return r.Block((
+                    r.Let("result", r.Call("Vec::new"), self.ty(t), mutable=True),
+                    r.For("value", values, (
+                        r.If(r.Unary("!", contains), (r.Evaluate(r.Method(r.Name("result"), "push", (r.Name("value"),))),)),
+                    )),
+                ), r.Name("result")), IRType("set", element_type=elem)
+            case IRCallExpr(callee, [arg]) if callee in ("set.size", "map.size"):
+                values, _ = self.expression(arg, scope)
+                return r.Call("count_as_int", (r.Method(values, "len"),)), IRType.int()
+            case IRCallExpr("set.no_match", args):
+                values = tuple(r.Let(f"_ignored_{i}", self.value(arg, scope)) for i, arg in enumerate(args))
+                return r.Block(values, r.Literal(False)), IRType.bool()
+            case IRCallExpr(callee, [source, item]) if callee.startswith("set.has"):
+                values, st = self.expression(source, scope)
+                needle, t = self.expression(item, scope)
+                elem = st.element_type
+                prep = [r.Let("values", values), r.Let("needle", needle)]
+                if t.kind == "json":
+                    self.uses_json = True
+                    name = callee.removeprefix("set.has_json_")
+                    method = {"number": "as_f64", "boolean": "as_bool", "string": "as_str"}[name]
+                    match = r.Method(r.Method(r.Name("needle"), "as_ref"), "and_then",
+                                     (r.Name(f"serde_json::Value::{method}"),))
+                    cmp_t = IRType.float() if name == "number" else elem
+                    contains = self.set_contains(r.Name("values"), r.Name("key"), elem, cmp_t)
+                    result = r.Method(match, "is_some_and", (r.Closure(("key",), (r.Return(contains),)),))
+                else:
+                    result = self.set_contains(r.Name("values"), r.Name("needle"), elem, t)
+                return r.Block(tuple(prep), result), IRType.bool()
+            case IRCallExpr(callee, args) if callee.startswith("json."):
+                self.uses_json_inspection = True
+                self.uses_json = True
+                json_t = IRType("json")
+                operations = {
+                    "property": (json_t, (json_t, IRType.string(), IRType.bool()), True),
+                    "has_property": (IRType.bool(), (IRType.string(), json_t), True),
+                    "has_own": (IRType.bool(), (json_t, IRType.string()), True),
+                    "is_array": (IRType.bool(), (json_t,), False),
+                    "is_absent": (IRType.bool(), (json_t, IRType.bool(), IRType.bool()), False),
+                    "truthy": (IRType.bool(), (json_t,), False),
+                    "typeof": (IRType.string(), (json_t,), False),
+                    "as_array": (IRType.list_of(json_t), (json_t,), True),
+                    "as_string": (IRType.string(), (json_t,), True),
+                    "as_number": (IRType.float(), (json_t,), True),
+                    "as_boolean": (IRType.bool(), (json_t,), True),
+                }
+                op = callee.removeprefix("json.")
+                t, params, fallible = operations[op]
+                value = r.Call("js_json_" + op, tuple(self.value(a, scope, pt) for a, pt in zip(args, params)))
+                return (r.Try(value) if fallible else value), t
             case IRCallExpr("num.to_radix_string", [val, radix]):
                 self.uses_js_radix = True
                 self.uses_js_float_to_string = True
@@ -647,13 +868,15 @@ class RustLowerer:
                 return r.Try(r.Call("js_str_pad", (
                     r.Method(s, "as_str"), tl, r.Method(pad, "as_str"), r.Literal(callee == "str.pad_start"),
                 ))), IRType.string()
+            case IRCallExpr(callee, args) if callee in ("str.locale_decimal_numeric", "str.locale_decimal_lexical"):
+                self.uses_decimal_locale = True
+                strings = tuple(r.Method(self.value(arg, scope, IRType.string()), "as_str") for arg in args)
+                order = r.Try(r.Call("js_decimal_locale_compare", (*strings, r.Literal(callee.endswith("_numeric")))))
+                return r.Cast(order, r.Type("i32")), IRType.int()
             case IRCallExpr("str.split", [target, sep]):
-                s = self.value(target, scope, IRType.string())
-                sp = self.value(sep, scope, IRType.string())
-                return r.Method(
-                    r.Method(r.Method(s, "split", (r.Method(sp, "as_str"),)), "map", (r.Name("String::from"),)),
-                    "collect",
-                ), IRType.list_of(IRType.string())
+                self.uses_js_str_split = True
+                values = tuple(r.Method(self.value(arg, scope, IRType.string()), "as_str") for arg in (target, sep))
+                return r.Try(r.Call("js_str_split", values)), IRType.list_of(IRType.string())
             case IRCallExpr("list.join", [target, sep]):
                 arr = self.value(target, scope, IRType.list_of(IRType.string()))
                 sp = self.value(sep, scope, IRType.string())
@@ -729,6 +952,12 @@ class RustLowerer:
             case IRCallExpr("date.to_utc_string", [d]):
                 self.uses_date = True
                 return r.Call("js_date_to_utc_string", (self.value(d, scope, IRType.date()),)), IRType.string()
+            case IRCallExpr("date.locale_month_day_utc", [date, long_month]):
+                self.uses_date = True
+                self.uses_date_locale_month_day = True
+                return r.Call("js_date_month_day_en_us", (
+                    self.value(date, scope, IRType.date()), self.value(long_month, scope, IRType.bool()),
+                )), IRType.string()
             case IRCallExpr("date.to_date_string", [d]):
                 self.uses_date = True
                 return r.Try(r.Call("js_date_to_date_string", (r.Name("env"), self.value(d, scope, IRType.date())))), IRType.string()
@@ -772,6 +1001,11 @@ class RustLowerer:
                 if t.kind == "list":
                     return r.Call("count_as_int", (r.Method(val, "len"),)), IRType.int()
                 self.fail("only model lengths are supported in Rust transactions")
+            case IRCallExpr("num.from_string", [arg]):
+                self.uses_js_number_parse = True
+                self.uses_js_trim = True
+                value = self.value(arg, scope, IRType.string())
+                return r.Call("js_number_from_string", (r.Method(value, "as_str"),)), IRType.float()
             case IRCallExpr("str.trim", [arg]):
                 self.uses_js_trim = True
                 val = self.value(arg, scope, IRType.string())
@@ -881,8 +1115,110 @@ class RustLowerer:
                 return {(repr(source), "lit", str(idx))}
         return set()
 
+    def _require_property(self, option):
+        self.uses_property_type_error = True
+        return r.Try(r.Method(option, "ok_or", (r.Literal("TypeError: Cannot read a property of undefined"),)))
+
+    @staticmethod
+    def _check_record_key(key):
+        return r.Evaluate(r.Try(r.Call("js_record_key", (r.Method(key, "as_str"),))))
+
+    def _local_collection_write(self, name, op, args, path, compound, scope):
+        local, t = scope.values["local", name]
+        if op.endswith(".clear"):
+            return [r.Evaluate(r.Method(local, "clear"))]
+        if t.kind == "list":
+            self.uses_max_rows = True
+            if op == "list.push":
+                values = tuple(self.value(arg, scope, t.element_type) for arg in args)
+                return [r.Evaluate(r.Method(local, "extend", (r.Vector(values),))),
+                        self._check_source_size(local, ">")]
+            self.uses_splice = True
+            start = r.Name(self.new_local())
+            count = r.Name(self.new_local())
+            values = r.Name(self.new_local())
+            at = r.Name(self.new_local())
+            end = r.Name(self.new_local())
+            length = r.Method(local, "len")
+            return [
+                r.Let(start.path, self.value(args[0], scope, IRType.float())),
+                r.Let(count.path, self.value(args[1], scope, IRType.float())),
+                r.Let(values.path, r.Vector(tuple(self.value(arg, scope, t.element_type) for arg in args[2:]))),
+                r.Let(at.path, r.Call("js_splice_start", (start, length))),
+                r.Let(end.path, r.Method(r.Method(at, "saturating_add", (r.Cast(count, r.Type("usize")),)),
+                                         "min", (length,))),
+                r.Evaluate(r.Method(local, "splice", (r.Name(f"{at.path}..{end.path}"), values))),
+                self._check_source_size(local, ">"),
+            ]
+        if t.kind == "set":
+            needle = r.Name(self.new_local())
+            setup = [r.Let(needle.path, self.value(args[0], scope, t.element_type))]
+            if op == "set.add":
+                check = self.set_contains(local, needle, t.element_type)
+                setup.append(r.If(r.Unary("!", check), (r.Evaluate(r.Method(local, "push", (needle,))),)))
+            else:
+                keep = r.Unary("!", self._set_element_matches(needle, t.element_type))
+                setup.append(r.Evaluate(r.Method(local, "retain", (r.Closure(("element",), (r.Return(keep),)),))))
+            return setup
+
+        key = r.Name(self.new_local())
+        setup = [r.Let(key.path, self.value(args[0], scope, IRType.string()))]
+        if t.kind == "map":
+            fields = self.fields[t.element_type.struct_name]
+            key_field = fields["key"][0]
+            if op == "map.delete":
+                different = r.Binary(r.Field(r.Name("entry"), key_field), "!=", key)
+                keep = r.Closure(("entry",), (r.Return(different),))
+                return [*setup, r.Evaluate(r.Method(local, "retain", (keep,)))]
+            entry = r.Name(self.new_local())
+            entry_expr = r.StructValue(self.ty(t.element_type).path, (
+                (key_field, key),
+                (fields["value"][0], self.value(args[1], scope, fields["value"][1])),
+            ))
+            return [*setup, r.Let(entry.path, entry_expr), self._map_put(local, entry, key_field)]
+
+        lookup = r.Method(key, "as_str")
+        if op == "record.delete":
+            return [*setup, r.Evaluate(r.Method(local, "remove", (lookup,)))]
+        if not path:
+            value = r.Name(self.new_local())
+            return [
+                *setup, r.Let(value.path, self.value(args[1], scope, t.element_type)), self._check_record_key(key),
+                r.Evaluate(r.Method(local, "insert", (key, value))),
+            ]
+
+        def member(base):
+            ft = t.element_type
+            for field in path:
+                base, ft = self.member(base, ft, field)
+            return base, ft
+
+        target, ft = member(self._require_property(r.Method(local, "get_mut", (lookup,))))
+        value = self.value(args[1], scope, ft)
+        if compound is not None:
+            setup.append(self._check_record_key(key))
+            current, _ = member(self._require_property(r.Method(local, "get", (lookup,))))
+            old = r.Name(self.new_local())
+            setup.append(r.Let(old.path, current))
+            if ft == IRType.int():
+                method = {"+": "checked_add", "-": "checked_sub", "*": "checked_mul"}[compound]
+                checked = r.Method(old, method, (value,))
+                value = r.Try(r.Method(checked, "ok_or", (
+                    r.Literal("collection arithmetic exceeds the supported i32 range"),
+                )))
+            else:
+                value = r.Binary(old, compound, value)
+        rhs = r.Name(self.new_local())
+        setup.append(r.Let(rhs.path, value))
+        if compound is None:
+            setup.append(self._check_record_key(key))
+        setup.append(r.Assign(target, rhs))
+        if ft.optional_property:
+            setup.append(r.Assign(r.Field(target.target, f"own_{target.name}"), r.Literal(True)))
+        return setup
+
     def _mutated_locals(self, actions) -> set[str]:
-        return {node.name for node in walk(actions) if isinstance(node, IRSetLocalAction)}
+        return {node.name for node in walk(actions) if isinstance(node, (IRSetLocalAction, IRLocalCollectionAction))}
 
     @staticmethod
     def _always_returns(actions) -> bool:
@@ -907,6 +1243,8 @@ class RustLowerer:
                     out.append(r.Let(local, self.value(value, scope, t), self.ty(t), mutable=name in _mut_locals))
                     scope.values["local", name] = (r.Name(local), t)
                     scope.indices = frozenset(guard for guard in scope.indices if guard[1] != name)
+                case IRLocalCollectionAction(name, operation, args, path, compound):
+                    out.extend(self._local_collection_write(name, operation, args, path, compound, scope))
                 case IRSetLocalAction(name, value):
                     entry = scope.values.get(("local", name))
                     if entry is None:
@@ -1062,6 +1400,14 @@ class RustLowerer:
                         r.Name("_cmds"), "push",
                         (r.Call("EffectCommand::CancelTimer", (r.Literal(global_slot),)),),
                     )))
+                case IRForOfAction(name, iterable, iterable_t, body):
+                    rows = self.value(iterable, scope, iterable_t)
+                    row = self.new_local()
+                    loop_scope = Scope(dict(scope.values), scope.indices)
+                    loop_scope.values["local", name] = (r.Name(row), iterable_t.element_type)
+                    out.append(r.For(f"mut {row}" if name in _mut_locals else row, rows,
+                                     self.actions(body, loop_scope, return_type, in_try_return=in_try_return,
+                                                  _mut_locals=_mut_locals)))
                 case IRIfAction(condition, yes, no):
                     cond = self.value(condition, scope, IRType.bool())
                     yes_scope = Scope(dict(scope.values), scope.indices | self._index_guard(condition))
@@ -1123,6 +1469,8 @@ class RustLowerer:
             value = r.Call("Rc::new", (r.Name(local),))
             scope.indices = frozenset(guard for guard in scope.indices if guard[0] != place.name)
         out.append(r.Assign(target, value))
+        if t.optional_property and isinstance(target, r.Field):
+            out.append(r.Assign(r.Field(target.target, f"own_{target.name}"), r.Literal(True)))
 
     @staticmethod
     def _check_source_size(collection, comparison):
@@ -1402,6 +1750,16 @@ class RustLowerer:
             dirty = flag if dirty is None else r.Binary(dirty, "||", flag)
         view = r.Try(r.Method(r.Name("self"), "refresh", (r.Name("changes"),)))
         dirty_expr = dirty if dirty is not None else r.Literal(False)
+        if port.ui_updates:
+            types = {s.name: s.value_type for s in self.plan.semantic.state}
+            patch = []
+            for name, value in port.ui_updates.items():
+                local = self.new_local()
+                statements = (*statements, r.Let(local, self.value(value, scope, types[name])))
+                patch.append(r.Assign(_field("view", self.plan.ui_fields[name].replace("-", "_")),
+                                      r.Call("Some", (r.Name(local),))))
+            view = r.Block((r.Let("view", view, mutable=True), *patch), r.Name("view"))
+            dirty_expr = r.Literal(True)
         return r.Function(
             fn_name, parameters,
             (r.Let("changes", r.Call("Changes::default"), mutable=True),
@@ -1428,12 +1786,16 @@ class RustLowerer:
         derived_caches = tuple((f"derived_{j}", t) for j, t in enumerate(derived_cache_types))
         revisions = tuple((self.model_revision(c.name), r.Type("i32"))
                           for c in self.plan.collections if c.name in self.plan.model_rows)
+        state_types_by_name = {s.name: s.value_type for s in self.plan.semantic.state}
+        ui_values = tuple((field.replace("-", "_"), state_types_by_name[name])
+                          for name, field in self.plan.ui_fields.items())
         fields = (
             *((self.plan.collection_fields[c.name].value.replace("-", "_"), t)
               for c, t in zip(self.plan.collections, cache_types)),
             *((self.plan.derived_fields[d.name].replace("-", "_"), t)
-              for d, t in zip(self.plan.hosted_derived, derived_cache_types)),
+              for d, t in zip(self.plan.hosted_derived, derived_cache_types) if d.name in self.plan.derived_fields),
             *scalar_types, *revisions,
+            *((field, _generic("Option", self.ty(t))) for field, t in ui_values),
         )
         change_fields_list = [("initial", r.Type("bool"))] if patch_states else []
         for s in self.plan.hosted_state:
@@ -1470,8 +1832,9 @@ class RustLowerer:
                     value = r.Choose(dirty, r.Call("Some", (value,)), r.Name("None"))
                 scalar_values.append((field.replace("-", "_"), value))
         revision_values = tuple((field, _field("self", field)) for field, _ in revisions)
+        ui_unset = tuple((field, r.Name("None")) for field, _ in ui_values)
         refresh = r.Function("refresh", (("&mut self", None), ("changes", r.Type("Changes"))), (
-            *steps, r.Return(r.Call("Ok", (r.StructValue("View", (*results, *scalar_values, *revision_values)),))),
+            *steps, r.Return(r.Call("Ok", (r.StructValue("View", (*results, *scalar_values, *revision_values, *ui_unset)),))),
         ), _result(r.Type("View")))
         initial_changes = r.Call("Changes::default")
         if patch_states:
@@ -1505,7 +1868,11 @@ class RustLowerer:
             derives = ("Clone",) if struct_has_float else ("Clone", "PartialEq")
             records.append(r.Struct(
                 self.domain[source_name],
-                tuple((f"pub(super) {n}", self.ty(t)) for n, t in self.fields[source_name].values()),
+                (
+                    *((f"pub(super) {n}", self.ty(t)) for n, t in self.fields[source_name].values()),
+                    *((f"pub(super) own_{n}", r.Type("bool"))
+                      for n, t in self.fields[source_name].values() if t.optional_property),
+                ),
                 derives, "pub(super) ",
             ))
         extra_helpers = []
@@ -1540,6 +1907,22 @@ class RustLowerer:
             extra_helpers.append(r.Function("js_trim", (("value", r.Type("str", reference="&")),), (
                 r.Return(r.Method(r.Method(r.Name("value"), "trim_matches", (r.Closure(("c",), (r.Return(trim_cond),)),)), "to_string")),
             ), r.Type("String")))
+        if self.uses_splice:
+            extra_helpers.append(r.RawItem(
+                "fn js_splice_start(start: f64, length: usize) -> usize {\n"
+                "    if start < 0.0 { length.saturating_sub((-start) as usize) }\n"
+                "    else { (start as usize).min(length) }\n"
+                "}"
+            ))
+        if self.uses_record:
+            from .records import RECORD_HELPERS
+            extra_helpers.append(r.RawItem(RECORD_HELPERS))
+        if self.uses_js_regex:
+            from .regex_subset import REGEX_HELPERS
+            extra_helpers.append(r.RawItem(REGEX_HELPERS))
+        if self.uses_js_number_parse:
+            from .number_parse import NUMBER_PARSE_HELPER
+            extra_helpers.append(r.RawItem(NUMBER_PARSE_HELPER))
         if self.uses_js_rem:
             extra_helpers.append(r.Function("js_rem", (("lhs", r.Type("i32")), ("rhs", r.Type("i32"))), (
                 r.If(r.Binary(r.Name("rhs"), "==", r.Literal(0)), (
@@ -1687,7 +2070,12 @@ class RustLowerer:
             for source_name in record_sources:
                 rname = self.domain[source_name]
                 if self._type_contains_float(IRType.struct_ref(source_name)):
-                    conj = " && ".join(f"self.{fn}.w2s_cache_eq(&other.{fn})" for fn, _ in self.fields[source_name].values())
+                    conj = " && ".join((
+                        *(f"self.{field}.w2s_cache_eq(&other.{field})"
+                          for field, t in self.fields[source_name].values() if t.kind not in ("null", "undefined")),
+                        *(f"self.own_{field} == other.own_{field}"
+                          for field, t in self.fields[source_name].values() if t.optional_property),
+                    ))
                     extra_helpers.append(r.Impl(rname, (
                         r.Function("w2s_cache_eq", (("&self", None), ("other", r.Type("Self", reference="&"))), (
                             r.Return(r.Name(conj)),
@@ -1778,22 +2166,35 @@ class RustLowerer:
                 uses_jiff=self.caps.uses_jiff,
                 uses_cache_eq=self.uses_cache_eq,
             )))
+        if self.uses_date_locale_month_day:
+            from .date import DATE_LOCALE_MONTH_DAY_HELPER
+            extra_helpers.append(r.RawItem(DATE_LOCALE_MONTH_DAY_HELPER))
         if self.uses_js_radix:
             extra_helpers.append(r.RawItem(emit_radix_helper()))
+        if self.uses_decimal_locale:
+            from .string_collation import DECIMAL_COLLATION_HELPERS
+            extra_helpers.append(r.RawItem(DECIMAL_COLLATION_HELPERS))
+        if self.uses_js_str_split:
+            extra_helpers.append(r.RawItem(emit_str_split_helper()))
         if self.uses_js_str_slice:
             extra_helpers.append(r.RawItem(emit_str_slice_helper()))
         if self.uses_js_str_pad:
             extra_helpers.append(r.RawItem(emit_str_pad_helpers()))
         if self.uses_try_catch:
+            indexed_error = '        || err.starts_with("TypeError: ")\n' if self.uses_property_type_error else ""
             extra_helpers.append(r.RawItem(
                 "#[allow(dead_code)]\n"
                 "fn js_is_catchable_error(err: &str, allow_storage: bool) -> bool {\n"
                 "    err.starts_with(\"SyntaxError: \")\n"
                 "        || err.starts_with(\"RangeError: \")\n"
                 "        || err.starts_with(\"JSON \")\n"
+                f"{indexed_error}"
                 "        || (allow_storage && err.starts_with(\"StorageError: \"))\n"
                 "}"
             ))
+        if self.uses_json_inspection:
+            from .json import JSON_INSPECTION_HELPERS
+            extra_helpers.append(r.RawItem(JSON_INSPECTION_HELPERS))
         if self.uses_json:
             extra_helpers.append(r.RawItem(emit_json_helpers(
                 self.json_stringify_structs,

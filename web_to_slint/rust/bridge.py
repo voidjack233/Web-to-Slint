@@ -137,7 +137,7 @@ class BridgeLowerer:
 
         publish_types = [
             *(c.value_type for c in self.plan.collections),
-            *(d.value_type for d in self.plan.hosted_derived),
+            *(d.value_type for d in self.plan.hosted_derived if d.name in self.plan.derived_fields),
             *(s.value_type for s in self.plan.hosted_state if s.name in self.plan.scalar_fields),
         ]
         ingress_types = [t for event in self.plan.events for _, t in event.arguments]
@@ -204,7 +204,10 @@ class BridgeLowerer:
                 ))),
             )))
         for item in self.plan.hosted_derived:
-            name = self.plan.derived_fields[item.name].replace("-", "_")
+            projection = self.plan.derived_fields.get(item.name)
+            if projection is None:
+                continue
+            name = projection.replace("-", "_")
             projected = r.Field(r.Name("view"), name)
             prepare.append(r.IfLet("Some(value)", projected, (
                 r.Assign(r.Field(snapshot, name), self._boundary(item.value_type, r.Method(r.Name("value"), "as_ref"), borrowed=True)),
@@ -220,6 +223,14 @@ class BridgeLowerer:
                     )))
                 else:
                     prepare.append(r.Assign(target, self._boundary(state.value_type, value)))
+        if self.plan.ui_fields:
+            state_types = {s.name: s.value_type for s in self.plan.semantic.state}
+            for name, field in self.plan.ui_fields.items():
+                member = _rust_member(self.symbols.struct_fields[self.plan.snapshot.name][field])
+                projected = r.Field(r.Name("view"), field.replace("-", "_"))
+                prepare.append(r.IfLet("Some(value)", projected, (
+                    r.Assign(r.Field(snapshot, member), self._boundary(state_types[name], r.Name("value"))),
+                )))
         publish = r.Function("publish", (("ui", r.Type(ui_app, reference="&")), ("view", r.Type("logic::View"))), (
             *prepare, r.Evaluate(r.Method(r.Name("ui"), "set_" + property_name, (snapshot,))),
         ))

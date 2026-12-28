@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,7 @@ from ..javascript.script_ast import (
     _node_text,
     _parse_number,
     _span_of,
+    for_of_binding,
     has_array_holes,
     has_optional_chain,
     combine_js_surrogates,
@@ -154,6 +156,9 @@ def collapse_jsx_text(raw: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+_DYNAMIC_RECORD_TYPES = ContextVar("w2s_dynamic_record_types", default=False)
+
+
 def _parse_ts_type_node(
     node: Any,
     type_aliases: dict[str, dict[str, IRType]],
@@ -240,6 +245,13 @@ def _parse_ts_type_node(
         name_node = node.child_by_field_name("name")
         args_node = node.child_by_field_name("type_arguments")
         gname = _node_text(name_node).strip() if name_node is not None else ""
+        if (_DYNAMIC_RECORD_TYPES.get() and gname == "Record" and args_node is not None and len(args_node.named_children) == 2
+                and _node_text(args_node.named_children[0]).strip() == "string"):
+            value_t, _ = _parse_ts_type_node(
+                args_node.named_children[1], type_aliases, cb_aliases,
+                inline_counter=inline_counter, type_value_aliases=type_value_aliases,
+            )
+            return IRType("record", element_type=value_t), None
         if gname in ("Array", "ReadonlyArray", "Partial") and args_node is not None and args_node.named_children:
             elem_t, _ = _parse_ts_type_node(
                 args_node.named_children[0],
@@ -253,7 +265,8 @@ def _parse_ts_type_node(
             if elem_t.struct_name in type_aliases:
                 name = f"#Partial_{elem_t.struct_name}"
                 type_aliases.setdefault(name, {
-                    k: IRType.nullable(ft, "undefined") for k, ft in type_aliases[elem_t.struct_name].items()
+                    k: replace(IRType.nullable(ft, "undefined"), optional_property=_DYNAMIC_RECORD_TYPES.get())
+                        for k, ft in type_aliases[elem_t.struct_name].items()
                 })
                 return IRType.struct_ref(name), None
         return IRType.unknown(), None
@@ -373,7 +386,7 @@ def _extract_object_type_members(
                 type_value_aliases=type_value_aliases,
             )
             fields[prop_name] = (
-                IRType.nullable(ft, "undefined")
+                replace(IRType.nullable(ft, "undefined"), optional_property=_DYNAMIC_RECORD_TYPES.get())
                 if cb_sig is None and any(c.type == "?" for c in ch.children)
                 else ft
             )
@@ -1266,7 +1279,8 @@ class _TSXConverter:
             right = node.child_by_field_name("right")
             body = node.child_by_field_name("body")
             if is_for_of and left is not None and right is not None and body is not None:
-                return [JSForOfStmt(_node_text(left).strip(), self.convert_expr(right), self.convert_block(body), span)]
+                return [JSForOfStmt(_node_text(left).strip(), self.convert_expr(right), self.convert_block(body),
+                                    span, for_of_binding(node, left))]
             return [JSUnsupportedStmt(_node_text(node)[:80], "for..in loop is not supported", span)]
 
         if t == "import_statement":

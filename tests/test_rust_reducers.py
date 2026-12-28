@@ -314,7 +314,7 @@ function r(s, a) { return s + 1; }
 export default function App() {
   const [n, d] = useReducer(r, 0);
   const [open, setOpen] = useState(false);
-  return <button onClick={() => { d('inc'); setOpen(!open); }}>{n}</button>;
+  return <button onClick={() => { d('inc'); setOpen(previous => !previous); }}>{n}</button>;
 }
 """,
                 "mix Rust state writes",

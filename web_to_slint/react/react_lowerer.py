@@ -47,6 +47,7 @@ from ..javascript.expression_lowerer import (
     contains_unsupported,
     lower_js_condition,
     lower_js_expr,
+    to_bool_expr,
 )
 from ..javascript.function_lowerer import FunctionCompiler, reachable_functions
 from ..javascript.script_ast import (
@@ -1560,6 +1561,16 @@ class _ComponentLowerer:
                             [zero_txt],
                         )
                     ]
+                if self.materialize_collections and lhs_t.kind == "nullable" and lhs_t.element_type.kind in (
+                    "bool", "string", "int", "struct", "list",
+                ):
+                    truth, _ = to_bool_expr(lhs_ir, lhs_t, js_env, expr.left.span)
+                    # Only a present numeric zero renders anything on the falsy path.
+                    otherwise = []
+                    if lhs_t.element_type.kind == "int":
+                        zero = IRNode("#text", "text_node", ConversionStrategy.DIRECT, text="0")
+                        otherwise.append(IRConditionalNode(has_value(lhs_ir), [zero], []))
+                    return [IRConditionalNode(truth, then_nodes, otherwise)]
                 self.diag(
                     "warning",
                     f"ambiguous truthiness for JSX '&&' operand of type '{lhs_t.kind}'; not lowered",
@@ -1609,6 +1620,15 @@ class _ComponentLowerer:
                             else_nodes,
                         )
                     ]
+                if self.materialize_collections and lhs_t.kind == "nullable" and lhs_t.element_type.kind in (
+                    "bool", "string", "int",
+                ):
+                    truth, _ = to_bool_expr(lhs_ir, lhs_t, js_env, expr.left.span)
+                    shown = []
+                    if lhs_t.element_type.kind != "bool":
+                        shown.append(IRNode("#text", "text_node", ConversionStrategy.DIRECT,
+                                            dynamic_text=field_expr(lhs_ir, "value")))
+                    return [IRConditionalNode(truth, shown, else_nodes)]
                 self.diag(
                     "warning",
                     f"ambiguous truthiness for JSX '||' operand of type '{lhs_t.kind}'; not lowered",
@@ -2345,7 +2365,7 @@ def lower_react_app_to_ir(
 
     skip_reducer_desugar = {model.root_component} if (materialize_collections and model.root_component) else frozenset()
     model = desugar_reducers(model, _diag, skip_components=skip_reducer_desugar)
-    struct_registry = StructRegistry(share_equivalent_models=True)
+    struct_registry = StructRegistry(share_equivalent_models=True, rust_collections=materialize_collections)
     for s_name, s_fields in model.type_aliases.items():
         struct_registry.add_named_schema(s_name, s_fields)
     const_decls: dict[str, tuple[IRConstDecl, IRExpr, IRType]] = {}

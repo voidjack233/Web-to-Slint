@@ -260,7 +260,7 @@ export default function App() {
         with self.assertRaisesRegex(TargetError, "clock"):
             compile_ir_bundle(derived_ir, output_dir=self.work / "bad_der", frontend_numeric=True)
 
-    def test_diagnoses_comma_sequence_and_untyped_nested_nullable_action(self) -> None:
+    def test_diagnoses_comma_sequence_and_accepts_nested_nullable_action(self) -> None:
         comma_app = self.work / "comma.tsx"
         comma_app.write_text(
             """
@@ -300,5 +300,6 @@ export default function App() {
 """,
             encoding="utf-8",
         )
-        with self.assertRaisesRegex(TargetError, "unresolved type for action field 'row'"):
-            compile_bundle(nested_app, output_dir=self.work / "out_nested")
+        result = compile_bundle(nested_app, output_dir=self.work / "out_nested")
+        self.assertIn(".extend(", result.files["rust/logic.rs"])
+        self.assertIn("f64::NAN", result.files["rust/logic.rs"])

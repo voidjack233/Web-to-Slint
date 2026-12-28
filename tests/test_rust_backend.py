@@ -103,7 +103,7 @@ D.createRoot(document.getElementById("root")).render(J.jsx(c,{}));
         original = self.source().read_text()
         for old, new, error in [
             ("[rows, query]);", "[rows]);", "dependency array omits query"),
-            ("setQuery('b')", "{ setQuery('b'); setPopup(true); }", "mix Rust state writes"),
+            ("setQuery('b')", "{ setQuery('b'); setPopup(value => !value); }", "mix Rust state writes"),
             ("shown.length}</button>", "rows.length}</button>", "escapes its owning transaction"),
             (".filter(row =>", ".filter((row, index, input) =>", "original array argument"),
             ("const shown", "const sorted = rows.sort(); const shown", "shared in-place"),
@@ -114,6 +114,18 @@ D.createRoot(document.getElementById("root")).render(J.jsx(c,{}));
                     compile_bundle(self.source(original.replace(old, new, 1)), output_dir=output)
                 self.assertTrue(exc.exception.diagnostics[0].source)
                 self.assertFalse(output.exists())
+
+    def test_terminal_ui_patch_preserves_slint_state_ownership(self):
+        source = self.source().read_text().replace(
+            "setQuery('b')", "{ setQuery('b'); setPopup(!popup); }", 1,
+        )
+        result = compile_bundle(self.source(source), output_dir=self.path / "generated")
+        self.assertEqual(result.plan.state_owners["popup"], "slint")
+        self.assertEqual(result.plan.state_owners["query"], "rust")
+        manifest = json.loads(result.files["manifest.json"])
+        self.assertEqual(manifest["snapshot"]["ui_state"], result.plan.ui_fields)
+        self.assertIn("in-out property <W2sSnapshot> w2s-snapshot", result.files["ui.slint"])
+        self.assertIn("root.w2s-snapshot.ui-value-0", result.files["ui.slint"])
 
     def test_plain_derivation_and_lifecycle_boundary(self):
         original = self.source().read_text()

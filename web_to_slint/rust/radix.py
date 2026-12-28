@@ -134,6 +134,18 @@ fn js_number_to_radix(value: f64, radix_f: f64) -> Result<String, &'static str> 
 }"""
 
 
+def emit_str_split_helper() -> str:
+    return """fn js_str_split(value: &str, separator: &str) -> Result<Vec<String>, &'static str> {
+    if !separator.is_empty() {
+        return Ok(value.split(separator).map(String::from).collect());
+    }
+    if value.chars().any(|c| c.len_utf16() != 1) {
+        return Err("empty separator would produce unrepresentable UTF-16 surrogates");
+    }
+    Ok(value.chars().map(|c| c.to_string()).collect())
+}"""
+
+
 def emit_str_slice_helper() -> str:
     return """#[allow(dead_code)]
 fn js_str_slice(s: &str, start_f: f64, end_opt: Option<f64>) -> Result<String, &'static str> {

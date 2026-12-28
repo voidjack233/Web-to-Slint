@@ -656,3 +656,17 @@ fn js_date_parse_utc(raw: &str) -> JsDate {{
     }}
 }}
 {jiff_helpers}"""
+
+
+DATE_LOCALE_MONTH_DAY_HELPER = """
+fn js_date_month_day_en_us(date: JsDate, long_month: bool) -> String {
+    let Some(ms) = date.0 else { return String::from("Invalid Date"); };
+    let (_, month, day) = es_ymd_from_day(ms.div_euclid(ES262_MS_PER_DAY));
+    const LONG_MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ];
+    let name = if long_month { LONG_MONTHS[month as usize] } else { ES_MONTHS[month as usize] };
+    format!("{} {}", name, day)
+}
+"""

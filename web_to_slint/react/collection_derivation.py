@@ -8,7 +8,7 @@ from ..ir import (
     IRCollectionStage, IRListConcatExpr, IRLiteralExpr, IRReturnAction, IRTernaryExpr, IRType,
     IRUnaryExpr, IRVarRefExpr,
 )
-from ..javascript.expression_lowerer import contains_unsupported, lower_js_expr, to_bool_expr
+from ..javascript.expression_lowerer import _json_guard_scopes, builtin_callback_arity, contains_unsupported, lower_js_expr, to_bool_expr
 from ..javascript.script_ast import (
     JSArrayLiteral, JSArrowFunc, JSCallExpr, JSExpr, JSIdent, JSMemberExpr, JSReturnStmt, JSSpreadElement,
 )
@@ -88,20 +88,37 @@ def _rename_stage_refs(value, mapping):
     return value
 
 
-def _callback(call, env, bindings):
+def _callback(call, env, bindings, row_guards=()):
     fn = env.pure_functions.lookup(call.args[0], env)
-    if fn is None or fn[1].variadic or len(fn[1].params) > len(bindings):
+    arity = builtin_callback_arity(call.args[0], env) if fn is None else len(fn[1].params)
+    if arity is None or (fn is not None and fn[1].variadic) or arity > len(bindings):
         return None
     # Give nested stages distinct placeholder names so FunctionCompiler never
     # conflates an inner callback's element/index with an enclosing stage's.
     fresh_bindings = [(_next_stage_name(name), t) for name, t in bindings]
     back_map = {fresh: orig for (fresh, _), (orig, _) in zip(fresh_bindings, bindings)}
     scoped = _scoped(env, fresh_bindings)
-    args = [JSIdent(name, call.span) for name, _ in fresh_bindings[:len(fn[1].params)]]
-    result = env.pure_functions.call(JSCallExpr(call.args[0], args, call.span), scoped, None)
+    args = [JSIdent(name, call.span) for name, _ in fresh_bindings[:arity]]
+    invoke = JSCallExpr(call.args[0], args, call.span)
+    result = lower_js_expr(invoke, scoped) if fn is None else env.pure_functions.call(invoke, scoped, None, row_guards=row_guards)
     if result is None or contains_unsupported(result[0]):
         return None
     return _rename_stage_refs(result[0], back_map), result[1]
+
+
+def _filter_guards(expr, env, element, prior):
+    if element.kind != "json" or not isinstance(expr, JSArrowFunc) or not expr.params or expr.param_patterns:
+        return prior
+    body = expr.body
+    if isinstance(body, list):
+        if len(body) != 1 or not isinstance(body[0], JSReturnStmt) or body[0].value is None:
+            return prior
+        body = body[0].value
+    name = expr.params[0]
+    probe = _scoped(env, [(name, element)])
+    probe = replace(probe, json_narrowing={(name, *path): t for path, t in prior})
+    yes, _ = _json_guard_scopes(body, probe)
+    return tuple(sorted((path[1:], t) for path, t in yes.json_narrowing.items() if path[0] == name))
 
 
 def _ordering(call, env, item_type):
@@ -116,8 +133,8 @@ def _ordering(call, env, item_type):
     if result is None or not isinstance(result[0], IRCallExpr):
         return None
     invocation = result[0]
-    fn = next(fn for fn in env.pure_functions.declarations if fn.name == invocation.callee)
-    if len(fn.params) < 2 or len(fn.body) != 1 or not isinstance(fn.body[0], IRReturnAction):
+    fn = next((fn for fn in env.pure_functions.declarations if fn.name == invocation.callee), None)
+    if fn is None or len(fn.params) < 2 or len(fn.body) != 1 or not isinstance(fn.body[0], IRReturnAction):
         return None
     left_param, right_param = [name for name, _ in fn.params[:2]]
     if invocation.args[:2] != [IRVarRefExpr("local", ITEM), IRVarRefExpr("local", _RIGHT)]:
@@ -149,6 +166,10 @@ def _ordering(call, env, item_type):
         return expr
 
     def order(value):
+        if isinstance(value, IRCallExpr) and value.callee in ("str.locale_decimal_numeric", "str.locale_decimal_lexical"):
+            relation = match_fields(*value.args)
+            if relation is not None:
+                return *relation, value.callee.replace("str.locale_decimal_", "decimal-")
         if isinstance(value, IRBinaryExpr) and value.op == "-":
             relation = match_fields(value.left, value.right)
             if relation is not None:
@@ -192,11 +213,14 @@ def _ordering(call, env, item_type):
         key = next((f.field_type for f in schema.fields if f.name == field), None) if schema else None
         if key is None:
             return None
-    if key.kind not in ({"int", "float"} if kind == "numeric" else {"int", "float", "string"}):
+    allowed = {"string"} if kind.startswith("decimal-") else (
+        {"int", "float"} if kind == "numeric" else {"int", "float", "string"}
+    )
+    if key.kind not in allowed:
         return None
     if isinstance(descending, bool):
         descending = IRLiteralExpr(descending, IRType.bool())
-    return IRCollectionOrder(path, key, descending)
+    return IRCollectionOrder(path, key, descending, kind if kind.startswith("decimal-") else None)
 
 
 def lower_collection_stages(
@@ -244,6 +268,7 @@ def lower_collection_stages(
     allowed_types = _DEFAULT_KEYS | {"struct", "nullable"} | ({"list"} if allow_expr_source else set())
     stages = []
     owned_temp = fresh
+    row_guards = ()
     for call in calls:
         op = call.callee.prop
         if t.kind != "list":
@@ -269,7 +294,7 @@ def lower_collection_stages(
                 if contains_unsupported(initial) or accumulator_type.kind not in allowed_types:
                     return fail(".reduce() needs a typed primitive or structured initializer", call.span)
                 bindings.insert(0, (ACCUMULATOR, accumulator_type))
-            result = _callback(call, env, bindings)
+            result = _callback(call, env, bindings, row_guards if op != "reduce" else ())
             if result is None:
                 return fail(f".{op}() needs a pure callback; the original array argument is unsupported", call.span)
             expression, result_type = result
@@ -277,6 +302,7 @@ def lower_collection_stages(
                 if result_type.kind not in allowed_types:
                     return fail(".map() requires a structured or primitive projection", call.span)
                 t = IRType.list_of(result_type)
+                row_guards = ()
             elif op == "reduce":
                 registry = env.struct_registry
                 if registry.shape(result_type) != registry.shape(accumulator_type):
@@ -297,6 +323,8 @@ def lower_collection_stages(
                 if result_type.kind not in _DEFAULT_KEYS | {"nullable", "null", "undefined"}:
                     return fail(f".{op}() requires a pure scalar predicate", call.span)
                 expression, _ = to_bool_expr(expression, result_type, env, call.span)
+                if op == "filter":
+                    row_guards = _filter_guards(call.args[0], env, element, row_guards)
                 t = {
                     "filter": t, "find": IRType.nullable(element, "undefined"),
                     "findIndex": IRType.int(), "some": IRType.bool(), "every": IRType.bool(),

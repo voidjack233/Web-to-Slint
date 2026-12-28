@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 from ..ir import Diagnostic, IRType
 from .struct_types import StructRegistry
 from .script_ast import (
@@ -28,6 +30,7 @@ def unify_types(
     context: str = "expression",
     *,
     registry: StructRegistry | None = None,
+    merge_missing: bool = False,
 ) -> IRType:
     """Unify two inferred IRTypes, promoting int+float -> float."""
     if left.kind == "unknown":
@@ -51,18 +54,28 @@ def unify_types(
         else:
             payloads.append(t)
     if absences and payloads:
-        payload = payloads[0] if len(payloads) == 1 else unify_types(*payloads, registry=registry)
+        payload = payloads[0] if len(payloads) == 1 else unify_types(*payloads, registry=registry, merge_missing=merge_missing)
         return IRType.nullable(payload, *absences)
     if left.kind == right.kind == "list" and left.element_type and right.element_type:
-        elem = unify_types(left.element_type, right.element_type, registry=registry)
+        elem = unify_types(left.element_type, right.element_type, registry=registry, merge_missing=merge_missing)
         if elem.kind != "unknown":
             return IRType.list_of(elem)
     if registry is not None and left.kind == right.kind == "struct":
         a, b = registry.get(left.struct_name), registry.get(right.struct_name)
         if a is not None and b is not None:
             b_fields = {f.name: f.field_type for f in b.fields}
-            if {f.name for f in a.fields} == b_fields.keys():
-                merged = {f.name: unify_types(f.field_type, b_fields[f.name], registry=registry) for f in a.fields}
+            a_fields = {f.name: f.field_type for f in a.fields}
+            if a_fields.keys() == b_fields.keys() or merge_missing:
+                merged = {}
+                for name in dict.fromkeys((*a_fields, *b_fields)):
+                    first = a_fields.get(name, IRType("undefined"))
+                    second = b_fields.get(name, IRType("undefined"))
+                    t = unify_types(first, second, registry=registry, merge_missing=merge_missing)
+                    optional = (
+                        first.optional_property or second.optional_property
+                        or name not in a_fields or name not in b_fields
+                    )
+                    merged[name] = replace(t, optional_property=optional)
                 if all(t.kind != "unknown" for t in merged.values()):
                     return IRType.struct_ref(registry.register_inferred(a.name, merged))
     if diagnostics is not None:

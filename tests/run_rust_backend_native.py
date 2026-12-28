@@ -38,13 +38,14 @@ def main():
         float_collections = work / "float_collections"
         numeric_integration = work / "numeric_integration"
         env_apis = work / "env_apis"
-        for sub in (collection_ops, reducer, semantics, frontend_numeric, float_collections, numeric_integration, env_apis):
+        app_integration = work / "app_integration"
+        for sub in (collection_ops, reducer, semantics, frontend_numeric, float_collections, numeric_integration, env_apis, app_integration):
             for file in ("main.tsx", "index.html"):
                 shutil.copyfile(work / file, sub / file)
         for prefix, fixture in (
             ("", work), ("ops_", collection_ops), ("reducer_", reducer), ("sem_", semantics),
             ("num_frontend_", frontend_numeric), ("float_collections_", float_collections),
-            ("num_integration_", numeric_integration), ("env_apis_", env_apis),
+            ("num_integration_", numeric_integration), ("env_apis_", env_apis), ("app_integration_", app_integration),
         ):
             subprocess.run(
                 [work / "node_modules/.bin/vite", "build", "--configLoader", "native",
@@ -52,7 +53,11 @@ def main():
                 cwd=fixture, check=True,
             )
             for name, path in (("source", "App.tsx"), ("bundle", "dist/index.html")):
-                compile_bundle(fixture / path, output_dir=host / (prefix + name)).write()
+                bundle = compile_bundle(fixture / path, output_dir=host / (prefix + name))
+                if prefix == "app_integration_":
+                    assert len(bundle.plan.ui_fields) == 1
+                    assert all(bundle.plan.state_owners[state] == "slint" for state in bundle.plan.ui_fields)
+                bundle.write()
                 # Inline test modules resolve relative Rust paths from these directories.
                 (host / "tests" / (prefix + name)).mkdir()
             oracle_env = None

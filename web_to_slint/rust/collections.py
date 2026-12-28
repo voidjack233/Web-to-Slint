@@ -109,8 +109,9 @@ def lower_collections(lowerer, scope):
 
         cached = r.Method(r.Method(slot, "as_deref"), "expect", (r.Literal("derived cache was initialized"),))
         scope.values["derived", item.name] = (r.Unary("*", cached), item.value_type)
-        field = lowerer.plan.derived_fields[item.name].replace("-", "_")
-        results.append((field, r.Choose(changed, r.Method(slot, "clone"), r.Name("None"))))
+        if projection := lowerer.plan.derived_fields.get(item.name):
+            field = projection.replace("-", "_")
+            results.append((field, r.Choose(changed, r.Method(slot, "clone"), r.Name("None"))))
 
     calculations = {
         **{c.name: (emit_collection, i, c) for i, c in enumerate(lowerer.plan.collections)},
@@ -184,7 +185,13 @@ def _sort(lowerer, scope, order, element, rows):
         return value
 
     left, right = key("left"), key("right")
-    if order.key_type.kind == "string":
+    if order.collation is not None:
+        lowerer.uses_decimal_locale = True
+        compare = r.Call("decimal_collation", (
+            r.Method(left, "as_str"), r.Method(right, "as_str"),
+            r.Literal(order.collation == "decimal-numeric"),
+        ))
+    elif order.key_type.kind == "string":
         compare = r.Method(r.Method(left, "encode_utf16"), "cmp", (r.Method(right, "encode_utf16"),))
     elif order.key_type.kind == "float":
         compare = r.Method(r.Method(left, "partial_cmp", (r.Unary("&", right),)), "expect",
@@ -199,6 +206,13 @@ def _sort(lowerer, scope, order, element, rows):
     ))
     # Empty and singleton arrays never call a comparator.
     validation = ()
+    if order.collation is not None:
+        invalid = r.Closure(("row",), (r.Return(r.Unary(
+            "!", r.Call("is_decimal_collation_key", (r.Method(key("row"), "as_str"),)),
+        )),))
+        validation = (r.If(r.Method(r.Method(rows, "iter"), "any", (invalid,)), (
+            r.Return(r.Call("Err", (r.Literal("localeCompare() supports ASCII decimal strings up to 128 digits"),))),
+        )),)
     if order.key_type.kind == "float":
         is_nan = r.Closure(("row",), (r.Return(r.Method(key("row"), "is_nan")),))
         validation = (r.If(r.Method(r.Method(rows, "iter"), "any", (is_nan,)), (

@@ -10,7 +10,7 @@ from .ir import (
     Diagnostic, IRAction, IRBinaryExpr, IRCallExpr, IRCollectionDerivation, IRCollectionExpr,
     IRCollectionMutateAction, IRCollectionStage, IRComponentInstance, IRConditionalNode, IRDerivedDecl, IRDocument,
     IREmitCallbackAction, IRExpr, IRCallbackDecl, IRCallbackHandler, IRFieldAccessExpr, IRHostedEffectDecl,
-    IRIfAction, IRIndexExpr, IRJsonParseExpr, IRListConcatExpr, IRLiteralExpr, IRNode, IRPropDecl,
+    IRForOfAction, IRIfAction, IRIndexExpr, IRJsonParseExpr, IRLetValueExpr, IRListConcatExpr, IRLiteralExpr, IRLocalCollectionAction, IRNode, IRPropDecl,
     IRReducerDecl, IRRepeatNode, IRSetFieldAction, IRSetLocalAction, IRSetStateAction, IRStateDecl,
     IRStorageAction, IRStruct, IRStructField, IRStructLiteralExpr, IRTernaryExpr, IRTimerCancelAction,
     IRTimerScheduleAction, IRTryCatchAction, IRType, IRUnaryExpr, IRVarRefExpr, SourceSpan,
@@ -47,6 +47,7 @@ class EventPort:
     span: SourceSpan | None = None
     call_args: list[IRExpr] | None = None
     rows: tuple[RowCapture, ...] = ()
+    ui_updates: dict[str, IRExpr] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,7 @@ class TargetPlan:
     evaluation_order: tuple[str, ...] = ()
     float_collections: frozenset[str] = frozenset()
     model_state_projections: frozenset[str] = frozenset()
+    ui_fields: dict[str, str] = field(default_factory=dict)
 
     @property
     def collection(self) -> IRCollectionDerivation:
@@ -104,17 +106,26 @@ class TargetPlan:
 
 
 SCALARS = {"bool", "int", "float", "string"}
+_DICTIONARIES = {"record", "map", "set"}
+_DICTIONARY_READS = {
+    "record.get", "record.require", "record.has", "record.in",
+    "map.get", "map.has", "map.size", "set.has", "set.size",
+}
 
 _RUST_NUMERIC_BUILTINS = frozenset({
     "int64.from_int", "int64.to_string", "int64.to_float", "int64.to_int",
     "math.trunc", "math.pow", "math.sqrt", "math.sign",
     "math.is_nan", "math.is_finite", "math.is_integer", "math.is_safe_integer",
     "bool.from_float",
-    "num.to_radix_string",
+    "num.to_radix_string", "num.from_string", "set.from", "set.size", "set.has",
+    "set.no_match", "set.has_json_number", "set.has_json_boolean", "set.has_json_string",
+    "regex.fixed_test", "regex.replace_run", "regex.replace_edges",
+    "map.from", "map.get", "map.has", "map.size",
+    "record.from", "record.get", "record.require", "record.has", "record.in", "object.has_field",
 })
 
 _RUST_ENV_BUILTIN_PREFIXES = ("env.", "date.", "num.")
-_RUST_EXTRA_STRING_BUILTINS = frozenset({"str.slice", "str.pad_start", "str.pad_end", "str.split", "list.join"})
+_RUST_EXTRA_STRING_BUILTINS = frozenset({"str.slice", "str.pad_start", "str.pad_end", "str.split", "list.join", "str.locale_decimal_numeric", "str.locale_decimal_lexical"})
 
 
 def walk(value):
@@ -171,7 +182,7 @@ def _needs_rust_eval(
     for item in walk(expr):
         if numeric is not None and numeric(item):
             return True
-        if isinstance(item, (IRCollectionExpr, IRListConcatExpr, IRJsonParseExpr, IRTryCatchAction, IRSetLocalAction, IRStorageAction, IRTimerScheduleAction, IRTimerCancelAction)):
+        if isinstance(item, (IRCollectionExpr, IRListConcatExpr, IRJsonParseExpr, IRLetValueExpr, IRTryCatchAction, IRForOfAction, IRLocalCollectionAction, IRSetLocalAction, IRStorageAction, IRTimerScheduleAction, IRTimerCancelAction)):
             return True
         if isinstance(item, IRBinaryExpr) and item.op == "**":
             return True
@@ -335,6 +346,44 @@ def allocate_targets(
             float_collections.update(c.name for c in affected)
             remaining = [c for c in remaining if c.name not in float_collections]
 
+    def terminal_ui_writes(actions, candidates, observed=frozenset(), rust_written=frozenset()):
+        def staged_scalar(value):
+            if isinstance(value, IRLiteralExpr):
+                return True
+            if isinstance(value, IRVarRefExpr):
+                return value.scope in ("local", "event") or value.scope == "state" and value.name not in rust_written
+            if isinstance(value, IRUnaryExpr) and value.op == "!":
+                return staged_scalar(value.operand)
+            if isinstance(value, IRTernaryExpr):
+                return all(map(staged_scalar, (value.condition, value.when_true, value.when_false)))
+            return False
+
+        end = len(actions)
+        updates = {}
+        while end:
+            action = actions[end - 1]
+            if (not isinstance(action, IRSetStateAction)
+                    or action.state_name not in candidates or action.state_name in observed):
+                break
+            state = states[action.state_name]
+            t = state.value_type
+            if (t.kind not in {"bool", "int", "string"} or not staged_scalar(action.value)
+                    or (action.functional and not isinstance(action.value, IRLiteralExpr))
+                    or not isinstance(state.initial_value, IRLiteralExpr)):
+                break
+            updates.setdefault(action.state_name, action.value)
+            end -= 1
+        return end, updates
+
+    def required_state_writes(handler, known_rust):
+        writes = state_writes(handler)
+        app_writes = writes & (reducer_states | known_rust)
+        if app_writes:
+            actions = handler.actions if isinstance(handler, IRCallbackHandler) else handler
+            _, terminal = terminal_ui_writes(actions, writes - app_writes, rust_written=app_writes)
+            return writes - terminal.keys()
+        return writes
+
     numeric_states = {
         name for name, decl in states.items()
         if frontend_numeric and (contains_float(decl.value_type) or has_numeric(decl.initial_value))
@@ -345,7 +394,7 @@ def allocate_targets(
                 handlers = node.events if isinstance(node, IRNode) else node.event_handlers
                 for handler in handlers.values():
                     if has_numeric(handler):
-                        numeric_states.update(state_writes(handler))
+                        numeric_states.update(required_state_writes(handler, numeric_states))
     ui_fields: dict[str, IRDerivedDecl] = {}
     model_aliases: dict[tuple[str, tuple[str, ...]], str] = {}
     wrapped_models: set[str] = set()
@@ -388,19 +437,24 @@ def allocate_targets(
         return IRLiteralExpr(defaults[t.kind], t)
 
     def project_ui(expr, t, active, *, text=False):
-        if not has_numeric(expr):
+        numeric_projection = has_numeric(expr)
+        lookup_projection = any(isinstance(item, IRCallExpr) and item.callee in _DICTIONARY_READS for item in walk(expr))
+        if not numeric_projection and not lookup_projection:
             return expr
         # A binding with loop or component-local inputs needs a distinct runtime
         # invocation for each instance, so it cannot be a root snapshot field.
         if any(isinstance(ref, IRVarRefExpr) and ref.scope not in {"state", "derived", "const"}
                and not (ref.scope == "local" and ref.name in {COLLECTION_ITEM, COLLECTION_INDEX, COLLECTION_ACCUMULATOR})
                for ref in walk((expr, active))):
+            if lookup_projection:
+                fail("dictionary UI lookups require root state or closed inputs")
             fail("floating-point UI computations require root state or closed inputs")
         if text:
             expr = IRCallExpr("str", [expr])
         if active is not None:
             expr = IRTernaryExpr(active, expr, inactive_value(t))
-        name = f"w2s-numeric-{len(ui_fields) + 1}"
+        prefix = "lookup" if lookup_projection else "numeric"
+        name = f"w2s-{prefix}-{len(ui_fields) + 1}"
         while ("derived", name) in typed_refs or name in states:
             name += "-generated"
         typed_refs["derived", name] = t
@@ -470,7 +524,7 @@ def allocate_targets(
             for handler in handlers.values():
                 if any(isinstance(ref, IRVarRefExpr) and ref.scope in ("loop_item", "loop_index")
                        and ref.name in row_bindings for ref in walk(handler)):
-                    numeric_states.update(state_writes(handler))
+                    numeric_states.update(required_state_writes(handler, numeric_states))
         if isinstance(node, IRNode):
             return replace(
                 node, children=[lower_ui(child, active, row_bindings) for child in node.children],
@@ -561,7 +615,7 @@ def allocate_targets(
         ir = replace(ir, root=root, derived=[*ir.derived, *ui_fields.values()], collection_derivations=collections)
     def has_env_or_rust_builtin(value, seen_fns=frozenset()):
         for item in walk(value):
-            if isinstance(item, (IRJsonParseExpr, IRTryCatchAction, IRSetLocalAction, IRStorageAction, IRTimerScheduleAction, IRTimerCancelAction)):
+            if isinstance(item, (IRJsonParseExpr, IRLetValueExpr, IRTryCatchAction, IRForOfAction, IRLocalCollectionAction, IRSetLocalAction, IRStorageAction, IRTimerScheduleAction, IRTimerCancelAction)):
                 return True
             if isinstance(item, IRCallExpr):
                 if (
@@ -585,7 +639,7 @@ def allocate_targets(
                 handlers = node.events if isinstance(node, IRNode) else node.event_handlers
                 for handler in handlers.values():
                     if has_env_or_rust_builtin(handler):
-                        env_states.update(state_writes(handler))
+                        env_states.update(required_state_writes(handler, numeric_states | env_states))
     hosted_effects = list(ir.hosted_effects)
     for eff in hosted_effects:
         env_states.update(state_writes((eff.setup, eff.cleanup)))
@@ -624,6 +678,11 @@ def allocate_targets(
         )
 
     def reject_int64_boundary(t, context_desc: str, location=None):
+        for kind in ("record", "map", "set"):
+            if contains_kind(t, kind):
+                fail(f"Rust-local {kind.title()} cannot be exposed directly to Slint ({context_desc})", location)
+        if contains_kind(t, "null"):
+            fail(f"null-only type cannot be exposed directly to Slint ({context_desc}); add a nullable payload type", location)
         if contains_int64(t):
             fail(f"internal int64 type cannot be exposed directly to Slint ({context_desc}); convert explicitly in Rust", location)
         if contains_date(t):
@@ -822,8 +881,10 @@ def allocate_targets(
             for ref in walk(d.expression):
                 if isinstance(ref, IRVarRefExpr) and ref.scope == "derived" and ref.name in derived_by_name:
                     host_derived(derived_by_name[ref.name])
-        if not supported(d.value_type):
-            fail(f"Rust derived value '{d.name}' uses unsupported type '{d.value_type}'")
+        t = d.value_type
+        native_dictionary = t.kind in _DICTIONARIES and t.element_type is not None and supported(t.element_type)
+        if not native_dictionary and not supported(t):
+            fail(f"Rust derived value '{d.name}' uses unsupported type '{t}'")
         reads, read_paths = collect_reads_in(d.expression, span)
         deps_obj = CollectionDependencies(
             tuple(name for name in states if ("state", name) in reads),
@@ -925,6 +986,9 @@ def allocate_targets(
         )
 
     for d in ir.derived:
+        if d.value_type.kind in _DICTIONARIES:
+            host_derived(d)
+            continue
         reject_int64_boundary(d.value_type, f"derived value '{d.name}'")
         if _needs_rust_eval(d.expression, fn_map, set(known), set(), int64_states,
                            numeric if frontend_numeric else None):
@@ -1020,6 +1084,11 @@ def allocate_targets(
     events: list[EventPort] = []
     event_nodes: list[tuple[dict, str, EventPort, bool]] = []
     hosted_scratch = set()
+    coordinated_state: set[str] = set()
+    lifecycle_state = {
+        ref.name for ref in walk((lifecycle, change_sources))
+        if isinstance(ref, IRVarRefExpr) and ref.scope == "state"
+    } | state_writes(lifecycle)
 
     def _infer_iterable_elem_type(iterable: IRExpr, loop_env: dict[str, tuple[IRType, bool]]) -> tuple[IRType, bool] | None:
         if isinstance(iterable, IRVarRefExpr):
@@ -1174,8 +1243,19 @@ def allocate_targets(
                         fail("floating-point action requires Rust-owned state", location)
                     continue
                 scratch = {name for name in writes - owned if name in states and states[name].visibility == "private"}
-                if writes - owned - scratch:
-                    fail("one handler cannot mix Rust state writes and independent Slint state writes", location)
+                independent = writes - owned - scratch
+                ui_updates = {}
+                if independent:
+                    # Slint keeps these values in its snapshot. Rust carries only a
+                    # terminal patch, so reentrant events publish it at commit.
+                    end, ui_updates = terminal_ui_writes(actions, independent, lifecycle_state, owned | scratch) if frontend_numeric else (
+                        len(actions), {},
+                    )
+                    if set(ui_updates) != independent or state_writes(actions[:end]) & independent:
+                        fail("one handler cannot mix Rust state writes and independent Slint state writes "
+                             "except for terminal scalar UI updates with no lifecycle observer", location)
+                    coordinated_state.update(ui_updates)
+                    actions = actions[:end]
                 hosted_scratch.update(scratch)
                 if isinstance(node, IRNode) and event not in {"click", "input", "change", "submit"}:
                     fail(f"Rust transaction from '{event}' needs a supported native event signature", location)
@@ -1205,7 +1285,7 @@ def allocate_targets(
                     {nm: cb_param_types[i] for i, nm in enumerate(raw_handler.params) if i < len(cb_param_types)}
                     if is_cb_handler else {}
                 )
-                for item in walk(actions):
+                for item in walk((actions, ui_updates)):
                     if isinstance(item, IREmitCallbackAction):
                         fail("a Rust transaction cannot interleave an external callback with state updates", location)
                     if not isinstance(item, IRVarRefExpr):
@@ -1307,6 +1387,7 @@ def allocate_targets(
                     location,
                     call_args=[orig for _, _, orig in arguments.values()],
                     rows=tuple(captures.values()),
+                    ui_updates=_replace_refs(ui_updates, ref_rewrites) if ref_rewrites else ui_updates,
                 )
                 events.append(port)
                 event_nodes.append((handlers, event, port, is_cb_handler))
@@ -1320,7 +1401,20 @@ def allocate_targets(
             for f in fields(node):
                 _collect_event_sites(getattr(node, f.name), loop_env, row_env)
 
+    def carries_presence(t, seen=frozenset()):
+        if t.element_type is not None:
+            return carries_presence(t.element_type, seen)
+        if t.kind == "struct" and t.struct_name in schemas and t.struct_name not in seen:
+            return any(
+                f.field_type.optional_property or carries_presence(f.field_type, seen | {t.struct_name})
+                for f in schemas[t.struct_name].fields
+            )
+        return False
+
     _collect_event_sites(ir.root, {}, {})
+    for event in events:
+        if any(carries_presence(t) for _, t in event.arguments):
+            fail("a Slint callback argument cannot carry JavaScript own-property presence", event.span)
 
     # Use the existing Slint symbol allocator for final spelling. Generated source
     # names are kept distinct from source declarations even before normalization.
@@ -1370,13 +1464,17 @@ def allocate_targets(
             output_fields.append(IRStructField(fields_for_result.value, collection.value_type))
         collection_fields[collection.name] = fields_for_result
     derived_fields: dict[str, str] = {}
-    for idx, item in enumerate(hosted_derived, 1):
-        field_name = f"derived-{idx}"
+    for item in hosted_derived:
+        if item.value_type.kind in _DICTIONARIES:
+            continue
+        field_name = f"derived-{len(derived_fields) + 1}"
         derived_fields[item.name] = field_name
         output_fields.append(IRStructField(field_name, item.value_type))
+    coordinated_fields = {name: f"ui-value-{i}" for i, name in enumerate(n for n in states if n in coordinated_state)}
     snapshot = IRStruct(snapshot_name, [
         IRStructField("ready", IRType.bool()), *output_fields,
         *(IRStructField(field, states[name].value_type) for name, field in scalar_fields.items()),
+        *(IRStructField(field, states[name].value_type) for name, field in coordinated_fields.items()),
     ])
     ready = IRLiteralExpr(False, IRType.bool())
     snapshot_ref = IRVarRefExpr("prop", snapshot_property)
@@ -1434,14 +1532,18 @@ def allocate_targets(
             if value.scope == "loop_item" and value.name in wrapped:
                 path = ("revision",) if value.field_path == ("#w2s-revision",) else ("payload", *value.field_path)
                 return IRVarRefExpr(value.scope, value.name, path)
-            if value.scope == "state" and value.name in scalar_fields:
-                return IRVarRefExpr("prop", snapshot_property, (scalar_fields[value.name], *value.field_path))
+            if value.scope == "state":
+                projection = scalar_fields.get(value.name) or coordinated_fields.get(value.name)
+                if projection is not None:
+                    return IRVarRefExpr("prop", snapshot_property, (projection, *value.field_path))
             if value.scope == "state" and value.name in int64_states:
                 fail(f"internal int64 state '{value.name}' cannot be exposed directly to Slint; convert explicitly in Rust")
             if value.scope == "const" and value.name in int64_consts:
                 fail(f"internal int64 constant '{value.name}' cannot be exposed directly to Slint; convert explicitly in Rust")
             if value.scope == "state" and value.name in sources | hosted_scratch:
                 fail(f"Rust state '{value.name}' escapes its owning transaction or projection")
+            if value.scope == "derived" and value.name in hosted_derived_names and known[value.name].kind in _DICTIONARIES:
+                fail("a Rust-owned dictionary requires a typed lookup projection before crossing into Slint")
             if value.scope == "derived" and value.name in collection_fields and known[value.name].kind == "list":
                 fail("materialized collection may only feed a repeater, its length, or another collection operation")
             return value
@@ -1449,6 +1551,9 @@ def allocate_targets(
             if id(value) in replacements:
                 return rewrite(replacements[id(value)], wrapped)
             return [rewrite(item, wrapped) for item in value]
+        if isinstance(value, IRSetStateAction) and value.state_name in coordinated_fields:
+            return IRSetFieldAction(IRVarRefExpr("prop", snapshot_property, (coordinated_fields[value.state_name],)),
+                                    rewrite(value.value, wrapped))
         if isinstance(value, (IRSetStateAction, IRSetFieldAction, IRCollectionMutateAction)):
             if state_writes(value) & (owned | hosted_scratch):
                 fail("Rust-owned state is written outside its owning transaction")
@@ -1460,7 +1565,7 @@ def allocate_targets(
 
     hosted = owned | hosted_scratch
     props = rewrite(ir.props)
-    state = rewrite([s for s in ir.state if s.name not in hosted])
+    state = rewrite([s for s in ir.state if s.name not in hosted | coordinated_state])
     derived = rewrite([d for d in ir.derived if d.name not in hosted_derived_names])
     root = rewrite(ir.root)
     # Drop pure functions reachable only from Rust. The original declarations stay in
@@ -1493,16 +1598,19 @@ def allocate_targets(
         props=[*props, IRPropDecl(snapshot_property, IRType.struct_ref(snapshot_name),
                                  IRStructLiteralExpr(snapshot_name, {
                                      "ready": ready,
+                                     **{field: states[name].initial_value for name, field in coordinated_fields.items()},
                                      **{f.empty: IRLiteralExpr(True, IRType.bool())
                                         for f in collection_fields.values() if f.empty is not None},
-                                 }))],
+                                 }), visibility="in-out" if coordinated_fields else "in")],
         derived=[
             *derived,
+            *(IRDerivedDecl(name, states[name].value_type, IRFieldAccessExpr(snapshot_ref, field), visibility="out")
+              for name, field in coordinated_fields.items()),
             *(IRDerivedDecl(name, IRType.list_of(IRType.struct_ref(model_rows[name].name)) if name in model_rows else known[name],
                             IRFieldAccessExpr(snapshot_ref, f.value))
               for name, f in collection_fields.items()),
             *(IRDerivedDecl(d.name, d.value_type, IRFieldAccessExpr(snapshot_ref, derived_fields[d.name]))
-              for d in hosted_derived),
+              for d in hosted_derived if d.name in derived_fields),
         ],
         callbacks=[
             *ir.callbacks, IRCallbackDecl(attachment_callback, [], IRType.bool()),
@@ -1514,6 +1622,8 @@ def allocate_targets(
         ir, slint, hosted_state, reducers, ordered, hosted_derived, events,
         walk, state_writes, fail, hosted_effects=hosted_effects,
     )
+    if coordinated_fields and (capabilities.uses_environment or hosted_effects):
+        fail("coordinated Slint state writes require a transaction without hosted lifecycle or environment hooks")
     if capabilities.uses_environment:
         slint_constants = [
             c for c in slint.constants
@@ -1529,6 +1639,7 @@ def allocate_targets(
         derived_fields=derived_fields,
         tracked_state_fields={k: tuple(sorted(v)) for k, v in tracked_fields.items() if v},
         capabilities=capabilities, model_rows=model_rows, evaluation_order=tuple(evaluation_order),
+        ui_fields=coordinated_fields,
         float_collections=frozenset(float_collections),
         model_state_projections=frozenset(
             state.name for state in published_states

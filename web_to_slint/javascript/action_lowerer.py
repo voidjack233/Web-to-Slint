@@ -252,6 +252,7 @@ def _substitute_stmt(stmt: JSStmt, param_map: dict[str, JSExpr]) -> JSStmt:
             _substitute_expr(stmt.iterable, param_map),
             [_substitute_stmt(s, param_map) for s in stmt.body],
             stmt.span,
+            stmt.binding_kind,
         )
     return stmt
 
